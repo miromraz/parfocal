@@ -47,6 +47,7 @@ pub struct Gpu {
     pub bilinear: vk::Pipeline,
     pub malvar: vk::Pipeline,
     pub fast: [vk::Pipeline; 3],
+    pub convert: vk::Pipeline,
 }
 
 impl Gpu {
@@ -160,6 +161,7 @@ impl Gpu {
                 bilinear: Default::default(),
                 malvar: Default::default(),
                 fast: Default::default(),
+                convert: Default::default(),
             };
             result.init().map_err(vk_err)?;
             return Ok(result);
@@ -200,6 +202,7 @@ impl Gpu {
         }
         let isp = include_bytes!("../shaders/isp.spv");
         self.stats = self.pipeline(include_bytes!("../shaders/stats.spv"), None)?;
+        self.convert = self.pipeline(include_bytes!("../shaders/convert.spv"), None)?;
         self.bilinear = self.pipeline(isp, Some(0))?;
         self.malvar = self.pipeline(isp, Some(1))?;
         for i in 0..3 {
@@ -237,7 +240,7 @@ impl Drop for Gpu {
             let d = &self.dev;
             d.destroy_command_pool(self.commands, None);
             d.destroy_descriptor_pool(self.descriptors, None);
-            for p in [self.stats, self.bilinear, self.malvar].into_iter().chain(self.fast) {
+            for p in [self.stats, self.convert, self.bilinear, self.malvar].into_iter().chain(self.fast) {
                 d.destroy_pipeline(p, None);
             }
             d.destroy_pipeline_layout(self.layout, None);

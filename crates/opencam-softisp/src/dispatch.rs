@@ -15,6 +15,8 @@ pub struct Dispatch<'a> {
     pub params: [[u32; 4]; 8],
     pub demosaic: Demosaic,
     pub meter: Option<Rect>,
+    /// The source is a finished NV12 picture, not a raw frame.
+    pub processed: bool,
 }
 
 fn meter_window([x, y, w, h]: [u32; 4], r: Rect) -> Option<[u32; 4]> {
@@ -180,13 +182,19 @@ impl Slot {
                 d.cmd_push_constants(cmd, gpu.layout, COMPUTE, 0, data);
             };
             d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, gpu.layout, 0, &[self.set], &[]);
-            push(&meter);
-            d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, gpu.stats);
-            d.cmd_dispatch(cmd, w.div_ceil(16 * step), h.div_ceil(8 * step), 1);
-            push(&frame.params);
-            d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
-            let shift = frame.params[4][3];
-            d.cmd_dispatch(cmd, width.div_ceil(16 >> shift), height.div_ceil(8 >> shift), 1);
+            if frame.processed {
+                push(&frame.params);
+                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, gpu.convert);
+                d.cmd_dispatch(cmd, width.div_ceil(4 * 8), height.div_ceil(2 * 8), 1);
+            } else {
+                push(&meter);
+                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, gpu.stats);
+                d.cmd_dispatch(cmd, w.div_ceil(16 * step), h.div_ceil(8 * step), 1);
+                push(&frame.params);
+                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
+                let shift = frame.params[4][3];
+                d.cmd_dispatch(cmd, width.div_ceil(16 >> shift), height.div_ceil(8 >> shift), 1);
+            }
             transfer(false);
             d.cmd_pipeline_barrier(
                 cmd,

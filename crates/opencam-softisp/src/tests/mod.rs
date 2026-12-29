@@ -193,7 +193,7 @@ fn shaders_match_sources() {
         assert_eq!(e.kind(), ErrorKind::NotFound);
         return;
     }
-    for shader in ["isp", "stats"] {
+    for shader in ["isp", "stats", "convert"] {
         let path = std::env::temp_dir().join(format!("opencam-{}-{shader}.spv", std::process::id()));
         let result = Command::new("glslangValidator")
             .current_dir("shaders")
@@ -207,6 +207,68 @@ fn shaders_match_sources() {
         std::fs::remove_file(path).unwrap();
         let checked = std::fs::read(format!("shaders/{shader}.spv")).unwrap();
         assert!(built == checked, "regenerate {shader}.spv with shaders/regen.sh (glslang 15.2.0)");
+    }
+}
+
+/// Load a finished picture in place of raw frames.
+fn picture(isp: &mut VulkanIsp, f: PixelFormat, bytes: &[u8]) {
+    if isp.gpu.memory_fd.is_some() {
+        let dma = isp.allocate_dmabuf(f.size).unwrap();
+        support::write_dma(&dma, bytes).unwrap();
+        isp.import_processed(&[dma], f).unwrap();
+    } else {
+        let mut b = Buffer::new(&isp.gpu, f.size as usize, Memory::Host).unwrap();
+        b.write(bytes).unwrap();
+        (isp.raw, isp.crop) = (Some(Pool { buffers: vec![b], format: f, code: PROCESSED }), None);
+    }
+}
+
+#[test]
+fn finished_pictures_are_converted() {
+    let mut isp = device();
+    let f = output_format(64, 48, NV12).unwrap();
+    // Brightness rises to the right and down, and each chroma plane along one axis.
+    let mut bytes = vec![];
+    (0..48).for_each(|y| bytes.extend((0..64).map(|x| (3 * x + y) as u8)));
+    (0..24).for_each(|y| bytes.extend((0..32).flat_map(|x| [100 + x as u8, 100 + 2 * y as u8])));
+    picture(&mut isp, f, &bytes);
+
+    // The same size and format is a copy.
+    output(&mut isp, f, 1, false);
+    isp.submit(7, 0, 0, &IspParams::default()).unwrap();
+    let stats = finish(&mut isp);
+    assert_eq!((stats.sequence, stats.mean_luma()), (7, None));
+    assert_eq!(pixels(&isp, 0), bytes);
+
+    // Enlarged twice, every value is where a linear ramp has it. (0, 0) shows (8, 8).
+    isp.set_crop(Some(Rect { left: 8, top: 8, width: 32, height: 24 })).unwrap();
+    let near = |got: u8, want: f32| assert!((f32::from(got) - want).abs() <= 0.51, "{got} instead of {want}");
+    let luma = |x: usize, y: usize| 3.0 * (7.75 + x as f32 / 2.0) + 7.75 + y as f32 / 2.0;
+    // In pixels of the source, chroma samples are at 1, 3, 5 and so on.
+    let blue = |x: f32| 100.0 + ((8.0 + x / 2.0) - 1.0) / 2.0;
+    let red = |y: f32| 100.0 + 2.0 * ((8.0 + y / 2.0) - 1.0) / 2.0;
+    let run = |isp: &mut VulkanIsp, fourcc| {
+        output(isp, output_format(64, 48, fourcc).unwrap(), 1, false);
+        isp.submit(8, 0, 0, &IspParams::default()).unwrap();
+        finish(isp);
+        pixels(isp, 0)
+    };
+    let (nv12, yuyv, argb) = (run(&mut isp, NV12), run(&mut isp, YUYV), run(&mut isp, ARGB8888));
+    for (x, y) in [(0, 0), (6, 2), (30, 16), (62, 46)] {
+        near(nv12[y * 64 + x], luma(x, y));
+        near(nv12[(48 + y / 2) * 64 + x], blue(x as f32 + 1.0));
+        near(nv12[(48 + y / 2) * 64 + x + 1], red(y as f32 + 1.0));
+        let pair = &yuyv[y * 128 + 2 * x..][..4];
+        near(pair[0], luma(x, y));
+        near(pair[1], blue(x as f32 + 1.0));
+        near(pair[2], luma(x + 1, y));
+        near(pair[3], red(y as f32 + 0.5));
+        let (l, b, r) = (luma(x, y), blue(x as f32 + 0.5) - 128.0, red(y as f32 + 0.5) - 128.0);
+        let pixel = &argb[(y * 64 + x) * 4..][..4];
+        near(pixel[0], (l + 1.772 * b).clamp(0.0, 255.0));
+        near(pixel[1], (l - 0.344136 * b - 0.714136 * r).clamp(0.0, 255.0));
+        near(pixel[2], (l + 1.402 * r).clamp(0.0, 255.0));
+        assert_eq!(pixel[3], 255);
     }
 }
 

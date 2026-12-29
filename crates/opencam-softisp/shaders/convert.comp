@@ -1,0 +1,83 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "raw.glsl"
+
+// Crop, scale and convert NV12 from a hardware image processor. src.w is not used.
+// Each invocation makes four pixels in two lines, so every output word has one writer.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 1, std430) buffer Image { uint outWords[]; };
+
+float luma(ivec2 p) {
+    uvec2 xy = uvec2(clamp(p, ivec2(0), ivec2(src.xy) - 1));
+    return float(byteAt(xy.y * src.z + xy.x));
+}
+
+vec2 chroma(ivec2 p) {
+    uvec2 xy = uvec2(clamp(p, ivec2(0), ivec2(src.xy / 2u) - 1));
+    uint i = (src.y + xy.y) * src.z + 2u * xy.x;
+    return vec2(byteAt(i), byteAt(i + 1u));
+}
+
+// Positions count from the corner of the picture, so the first pixel's centre is 0.5.
+float lumaAt(vec2 pos) {
+    pos -= .5;
+    ivec2 p = ivec2(floor(pos));
+    vec2 f = pos - vec2(p);
+    return mix(mix(luma(p), luma(p + ivec2(1, 0)), f.x),
+               mix(luma(p + ivec2(0, 1)), luma(p + ivec2(1, 1)), f.x), f.y);
+}
+
+vec2 chromaAt(vec2 pos) {
+    pos = pos * .5 - .5;
+    ivec2 p = ivec2(floor(pos));
+    vec2 f = pos - vec2(p);
+    return mix(mix(chroma(p), chroma(p + ivec2(1, 0)), f.x),
+               mix(chroma(p + ivec2(0, 1)), chroma(p + ivec2(1, 1)), f.x), f.y);
+}
+
+uint byteCode(float v) { return uint(clamp(v + .5, 0., 255.)); }
+
+void main() {
+    uvec2 id = gl_GlobalInvocationID.xy * uvec2(4, 2);
+    if (any(greaterThanEqual(id, dst.xy))) return;
+    bool same = crop.zw == dst.xy && (crop.x & 3u) == 0u && (crop.y & 1u) == 0u && (src.z & 3u) == 0u;
+    if (same && dst.w == 0u) {
+        uint from = (crop.y + id.y) * src.z + crop.x + id.x;
+        outWords[(id.y * dst.z + id.x) >> 2] = packedRaw[from >> 2];
+        outWords[((id.y + 1u) * dst.z + id.x) >> 2] = packedRaw[(from + src.z) >> 2];
+        from = (src.y + (crop.y + id.y) / 2u) * src.z + crop.x + id.x;
+        outWords[((dst.y + id.y / 2u) * dst.z + id.x) >> 2] = packedRaw[from >> 2];
+        return;
+    }
+    vec2 scale = vec2(crop.zw) / vec2(dst.xy);
+    for (uint line = 0u; line < 2u; line++) {
+        uvec2 at = id + uvec2(0, line);
+        if (at.y >= dst.y) return;
+        vec4 y;
+        for (uint i = 0u; i < 4u; i++)
+            y[i] = lumaAt(vec2(crop.xy) + (vec2(at + uvec2(i, 0)) + .5) * scale);
+        uint row = at.y * dst.z;
+        if (dst.w == 0u) {
+            outWords[(row + at.x) >> 2] =
+                byteCode(y.x) | (byteCode(y.y) << 8) | (byteCode(y.z) << 16) | (byteCode(y.w) << 24);
+            if (line == 0u) {
+                vec2 a = chromaAt(vec2(crop.xy) + vec2(at + 1u) * scale);
+                vec2 b = chromaAt(vec2(crop.xy) + vec2(at + uvec2(3, 1)) * scale);
+                outWords[((dst.y + at.y / 2u) * dst.z + at.x) >> 2] =
+                    byteCode(a.x) | (byteCode(a.y) << 8) | (byteCode(b.x) << 16) | (byteCode(b.y) << 24);
+            }
+        } else if (dst.w == 1u) {
+            for (uint i = 0u; i < 4u; i += 2u) {
+                vec2 c = chromaAt(vec2(crop.xy) + (vec2(at) + vec2(float(i) + 1., .5)) * scale);
+                outWords[(row + 2u * (at.x + i)) >> 2] =
+                    byteCode(y[i]) | (byteCode(c.x) << 8) | (byteCode(y[i + 1u]) << 16) | (byteCode(c.y) << 24);
+            }
+        } else {
+            for (uint i = 0u; i < 4u && at.x + i < dst.x; i++) {
+                vec2 c = chromaAt(vec2(crop.xy) + (vec2(at + uvec2(i, 0)) + .5) * scale) - 128.;
+                vec3 bgr = y[i] + vec3(1.772 * c.x, -.344136 * c.x - .714136 * c.y, 1.402 * c.y);
+                outWords[(row >> 2) + at.x + i] = packUnorm4x8(vec4(bgr / 255., 1.));
+            }
+        }
+    }
+}

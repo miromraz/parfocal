@@ -75,8 +75,19 @@ pub trait SoftIsp: Send {
 
     fn import_raw(&mut self, buffers: &[DmaBuf], format: PixelFormat, bayer: BayerOrder) -> Result<(), Self::Error>;
 
+    /// Pictures of a hardware image processor instead of raw frames: NV12 in the colours
+    /// described at [NV12]. They are only cropped, scaled and converted. Of the
+    /// parameters only the crop counts, and the statistics are empty.
+    fn import_processed(&mut self, buffers: &[DmaBuf], format: PixelFormat) -> Result<(), Self::Error>;
+
     /// Buffers that the consumer allocated: NV12, YUYV or ARGB8888.
     fn import_output(&mut self, buffers: &[DmaBuf], format: PixelFormat) -> Result<(), Self::Error>;
+
+    /// Select a region of the source, in its pixels, after importing it. Applies from the next
+    /// submission. None selects the full frame. Each dimension can shrink by up to 16x
+    /// or, with [Demosaic::Bilinear], grow by up to 16x.
+    /// Odd origins retain sensor parity. Filtering may use neighbours outside the crop.
+    fn set_crop(&mut self, crop: Option<Rect>) -> Result<(), Self::Error>;
 
     /// Start processing. Leave both buffers alone until [`SoftIsp::finish`] returns.
     fn submit(&mut self, sequence: u32, raw: u32, output: u32, params: &IspParams) -> Result<(), Self::Error>;
@@ -111,6 +122,9 @@ pub const YUYV: FourCc = FourCc(u32::from_le_bytes(*b"YUYV"));
 /// DRM ARGB8888. Bytes B G R A, opaque, sRGB. V4L2 ARGB32 (BA24) is also accepted.
 pub const ARGB8888: FourCc = FourCc(u32::from_le_bytes(*b"AR24"));
 const ARGB32: FourCc = FourCc(u32::from_le_bytes(*b"BA24"));
+
+/// Marks a pool of finished pictures where raw pools have their Bayer order.
+const PROCESSED: u32 = 4;
 
 fn output_code(code: FourCc) -> io::Result<u32> {
     match code {
@@ -271,29 +285,6 @@ impl VulkanIsp {
         Ok(result)
     }
 
-    /// Select a region in raw coordinates after import_raw. Applies from the next
-    /// submission. None selects the full frame. Each dimension can shrink by up to 16x
-    /// or, with [Demosaic::Bilinear], grow by up to 16x.
-    /// Odd origins retain sensor parity. Filtering may use neighbours outside the crop.
-    pub fn set_crop(&mut self, crop: Option<Rect>) -> io::Result<()> {
-        if let Some(c) = crop {
-            let f = self.raw.as_ref().ok_or_else(|| Error::other("import raw buffers before cropping"))?.format;
-            if c.left < 0
-                || c.top < 0
-                || c.width < 2
-                || c.height < 2
-                || c.width > f.width
-                || c.height > f.height
-                || c.left as u32 > f.width - c.width
-                || c.top as u32 > f.height - c.height
-            {
-                return Err(Error::other("invalid ISP crop"));
-            }
-        }
-        self.crop = crop;
-        Ok(())
-    }
-
     /// Upload the optional full-sensor shading grid once between submissions.
     pub fn set_lens_shading(&mut self, grid: Option<&LensShading>) -> io::Result<()> {
         self.idle()?;
@@ -336,6 +327,16 @@ impl VulkanIsp {
         if c.width > 16 * o.width || c.height > 16 * o.height || o.width > 16 * c.width || o.height > 16 * c.height {
             return Err(Error::other("each ISP output dimension must be 1/16 to 16 times the crop"));
         }
+        let (from, to) = ([f.width, f.height, f.stride, src.code], [o.width, o.height, o.stride, dst.code]);
+        let window = [c.left as u32, c.top as u32, c.width, c.height];
+        if src.code == PROCESSED {
+            if o.stride % 4 != 0 || (dst.code != 2 && o.width % 4 != 0) {
+                return Err(Error::other("finished pictures need output lines of whole words"));
+            }
+            let mut params = [[0; 4]; 8];
+            params[..3].copy_from_slice(&[from, to, window]);
+            return Ok(params);
+        }
         // The first sample can land before the crop. Malvar would need a third halo pixel.
         if p.demosaic == Demosaic::Malvar && (o.width > c.width || o.height > c.height) {
             return Err(Error::other("Malvar demosaicing does not support enlargement"));
@@ -361,9 +362,9 @@ impl VulkanIsp {
             _ => 2,
         };
         Ok([
-            [f.width, f.height, f.stride, src.code],
-            [o.width, o.height, o.stride, dst.code],
-            [c.left as u32, c.top as u32, c.width, c.height],
+            from,
+            to,
+            window,
             black,
             gain,
             row(p.colour_matrix[0], self.grid_size[0]),
@@ -399,10 +400,40 @@ impl SoftIsp for VulkanIsp {
         Ok(())
     }
 
+    fn import_processed(&mut self, buffers: &[DmaBuf], format: PixelFormat) -> io::Result<()> {
+        self.idle()?;
+        if format.fourcc != NV12 {
+            return Err(Error::other("finished pictures have to be NV12"));
+        }
+        check_output(format)?;
+        self.raw = Some(Pool::import(&self.gpu, buffers, format, PROCESSED, self.output.as_ref())?);
+        self.crop = None;
+        Ok(())
+    }
+
     fn import_output(&mut self, buffers: &[DmaBuf], format: PixelFormat) -> io::Result<()> {
         self.idle()?;
         check_output(format)?;
         self.output = Some(Pool::import(&self.gpu, buffers, format, output_code(format.fourcc)?, self.raw.as_ref())?);
+        Ok(())
+    }
+
+    fn set_crop(&mut self, crop: Option<Rect>) -> io::Result<()> {
+        if let Some(c) = crop {
+            let f = self.raw.as_ref().ok_or_else(|| Error::other("import raw buffers before cropping"))?.format;
+            if c.left < 0
+                || c.top < 0
+                || c.width < 2
+                || c.height < 2
+                || c.width > f.width
+                || c.height > f.height
+                || c.left as u32 > f.width - c.width
+                || c.top as u32 > f.height - c.height
+            {
+                return Err(Error::other("invalid ISP crop"));
+            }
+        }
+        self.crop = crop;
         Ok(())
     }
 
@@ -422,6 +453,7 @@ impl SoftIsp for VulkanIsp {
             params: self.params(src, dst, params)?,
             demosaic: params.demosaic,
             meter: params.meter,
+            processed: src.code == PROCESSED,
         };
         let slot = self.pending.front().map_or(0, |p| 1 - p.slot);
         let sync = self.slots[slot].submit(&self.gpu, frame)?;
