@@ -12,12 +12,14 @@ mod abi;
 mod dmabuf;
 mod format;
 mod media;
+mod meta;
 mod subdev;
 mod video;
 
 pub use dmabuf::{DmaBuf, Mapping};
 pub use format::{BayerOrder, FourCc, MbusFormat, Rect};
 pub use media::{function, DeviceInfo, Entity, Link, MediaDevice, MediaTopology, Pad, PadId, RawTopology, Request};
+pub use meta::MetaQueue;
 pub use subdev::{control, selection, ControlInfo, Subdev, Which};
 pub use video::{BufferPool, Frame, PixelFormat, VideoNode};
 
