@@ -61,7 +61,8 @@ impl Stream<'_> {
     fn next(&mut self, controls: &FrameControls) -> Result<f64> {
         let frame = wait(self.backend)?;
         self.backend.set_controls(controls)?;
-        if frame.corrupt || self.last.is_some_and(|last| frame.sequence != last + 1) {
+        let short = frame.bytes_used < self.config.format.stride * self.config.format.height;
+        if frame.corrupt || short || self.last.is_some_and(|last| frame.sequence != last + 1) {
             return Err("a frame was lost or damaged, try again".into());
         }
         self.last = Some(frame.sequence);

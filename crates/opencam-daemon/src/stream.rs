@@ -1,22 +1,25 @@
 //! One camera from sensor to finished picture: CAMSS, the Vulkan ISP and the 3A loop.
 
 use crate::{CameraStream, Mode};
-use opencam_3a::{ControlLoop, Exposure, Manual, SensorRange, Settings, Tuning};
+use opencam_3a::{ControlLoop, Exposure, Manual, Processing, SensorRange, Settings, Tuning};
 use opencam_discovery::{Camera, MediaGraph};
 use opencam_pipeline::{
     camss::{CamssBackend, CamssDevice},
-    FrameControls, PipelineBackend, SensorState, StreamConfig, StreamUse,
+    Error, FrameControls, PipelineBackend, SensorState, StreamConfig, StreamUse,
 };
 use opencam_softisp::{output_format, Demosaic, IspParams, SoftIsp, VulkanIsp, ARGB8888, NV12, YUYV};
 use opencam_v4l2::{DmaBuf, Frame, Rect};
 use std::{
     cell::RefCell,
     collections::VecDeque,
-    io,
+    io, mem,
     os::fd::BorrowedFd,
     path::PathBuf,
     rc::Rc,
-    sync::{Arc, Weak},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Weak,
+    },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -33,6 +36,8 @@ const GPU_STUCK: Duration = Duration::from_secs(1);
 /// Frames in the ISP at once.
 const PROCESSING: usize = 2;
 const RESTARTS: u32 = 3;
+/// A camera that was just closed can need this long to let go of shared hardware.
+const CLOSING: Duration = Duration::from_millis(2500);
 
 /// Opens the media device when the first camera starts and closes it after the last one.
 #[derive(Debug)]
@@ -63,7 +68,7 @@ pub struct Finished {
     pub timestamp_ns: i64,
 }
 
-/// What the automatic control currently does.
+/// What the last finished frame was taken with.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Status {
     pub exposure_us: f64,
@@ -84,6 +89,8 @@ pub struct SoftIspCamera {
     /// Exposure of the last stream and its line time, a good start for the next one.
     exposure: Option<(Exposure, f64)>,
     running: Option<Running>,
+    /// Waits for a start that was cancelled, and closes the hardware after it.
+    leaving: Option<JoinHandle<()>>,
 }
 
 /// The types are parameters so that tests can make each part fail.
@@ -94,16 +101,28 @@ struct Running<C = CamssBackend, I = VulkanIsp> {
     /// Starts capture. That takes two seconds for sensors with a long register list, and
     /// other cameras must go on meanwhile.
     worker: Option<JoinHandle<io::Result<Parts<C, I>>>>,
+    cancelled: Arc<AtomicBool>,
     outputs: Vec<DmaBuf>,
     /// Output buffers that neither the ISP nor a client uses.
     free: VecDeque<u32>,
-    /// Frames in the ISP with their output buffers and start times, oldest first.
-    processing: VecDeque<(Frame, u32, Instant)>,
+    /// Frames in the ISP, oldest first.
+    processing: VecDeque<Submitted>,
+    /// How the last finished frame was taken.
+    used: Option<Processing>,
+    /// A focus request that came while capture was starting.
+    focus_wanted: bool,
     last_frame: Instant,
     restarts: u32,
     /// The sensor counts from 0 after a restart. Clients see one continuous count.
     first_sequence: u32,
     next_sequence: u32,
+}
+
+struct Submitted {
+    frame: Frame,
+    output: u32,
+    since: Instant,
+    used: Processing,
 }
 
 struct Parts<C, I> {
@@ -123,7 +142,7 @@ struct Started {
 
 impl SoftIspCamera {
     pub fn new(device: Rc<SharedDevice>, graph: Arc<MediaGraph>, camera: Camera, tuning: Option<Tuning>) -> Self {
-        Self { device, graph, camera, tuning, manual: Manual::default(), exposure: None, running: None }
+        Self { device, graph, camera, tuning, manual: Manual::default(), exposure: None, running: None, leaving: None }
     }
 
     pub fn manual(&self) -> Manual {
@@ -137,22 +156,22 @@ impl SoftIspCamera {
         }
     }
 
-    /// `None` while the camera is off or starting.
+    /// `None` until the first frame after each start.
     pub fn status(&self) -> Option<Status> {
-        let Parts { isp, started, .. } = self.running.as_ref()?.parts.as_ref()?;
-        let Started { control, line_ns, .. } = started;
-        let e = control.exposure();
+        let r = self.running.as_ref()?;
+        let (Parts { isp, started, .. }, used) = (r.parts.as_ref()?, r.used?);
         Some(Status {
-            exposure_us: f64::from(e.lines) * line_ns / 1000.0,
-            gain: e.gain,
-            white_balance: control.white_balance(),
-            focus: control.focus(),
+            exposure_us: f64::from(used.exposure.lines) * started.line_ns / 1000.0,
+            gain: used.exposure.gain * used.digital_gain,
+            white_balance: used.white_balance,
+            focus: used.focus,
             gpu_ms: isp.last_gpu_ms(),
         })
     }
 
     pub fn trigger_focus(&mut self) {
         if let Some(r) = &mut self.running {
+            r.focus_wanted = r.parts.is_none();
             r.control(ControlLoop::trigger_focus);
         }
     }
@@ -172,6 +191,9 @@ impl SoftIspCamera {
             r.parts = Some(join(worker)?);
             r.last_frame = Instant::now();
             r.control(|c| c.set_manual(self.manual));
+            if mem::take(&mut r.focus_wanted) {
+                r.control(ControlLoop::trigger_focus);
+            }
         }
         let mut finished = vec![];
         let failure = match r.advance(self.tuning.as_ref(), &mut finished) {
@@ -194,12 +216,17 @@ impl SoftIspCamera {
     pub fn restart(&mut self) -> io::Result<()> {
         let Some(mut r) = self.running.take() else { return Ok(()) };
         // The GPU must not touch raw buffers that are about to go away.
-        r.drain()?;
+        if let Err(e) = r.drain() {
+            // Nobody knows which buffers a stuck GPU still uses, so this stream is over.
+            let _ = r.close();
+            return Err(e);
+        }
         // A restart that still runs is as good as another one.
         if let Some(Parts { isp, mut capture, started }) = r.parts.take() {
             self.exposure = Some((started.control.exposure(), started.line_ns));
             r.first_sequence = r.next_sequence;
-            let job = self.job(r.mode);
+            r.used = None;
+            let job = self.job(r.mode, r.cancelled.clone());
             r.worker = Some(thread::Builder::new().name("opencam-start".into()).spawn(move || {
                 capture.teardown().map_err(io::Error::other)?;
                 job.run(isp, capture)
@@ -209,7 +236,7 @@ impl SoftIspCamera {
         Ok(())
     }
 
-    fn job(&self, mode: Mode) -> Job {
+    fn job(&self, mode: Mode, cancelled: Arc<AtomicBool>) -> Job {
         Job {
             graph: self.graph.clone(),
             camera: self.camera.clone(),
@@ -217,6 +244,7 @@ impl SoftIspCamera {
             manual: self.manual,
             exposure: self.exposure,
             mode,
+            cancelled,
         }
     }
 }
@@ -233,29 +261,53 @@ struct Job {
     manual: Manual,
     exposure: Option<(Exposure, f64)>,
     mode: Mode,
+    cancelled: Arc<AtomicBool>,
 }
 
 impl Job {
     fn run(self, mut isp: VulkanIsp, mut backend: CamssBackend) -> io::Result<Parts<CamssBackend, VulkanIsp>> {
-        // Some power supplies need a moment after the previous stream. The first attempt
-        // has closed every device again before the second one starts.
-        let started = capture(&mut backend, &mut isp, &self).or_else(|e| {
-            eprintln!("{}: {e}, trying again", self.camera.id);
+        let deadline = Instant::now() + CLOSING;
+        let mut retried = false;
+        loop {
+            let e = match capture(&mut backend, &mut isp, &self) {
+                Ok(started) => return Ok(Parts { isp, capture: backend, started }),
+                Err(e) => e,
+            };
             backend.teardown().map_err(io::Error::other)?;
+            if self.check().is_err() {
+                return Err(e);
+            }
+            let closing = e.kind() == io::ErrorKind::ResourceBusy && Instant::now() < deadline;
+            if !closing {
+                if mem::replace(&mut retried, true) {
+                    return Err(e);
+                }
+                eprintln!("{}: {e}, trying again", self.camera.id);
+            }
+            // Some power supplies need a moment after the previous stream.
             thread::sleep(Duration::from_millis(100));
-            capture(&mut backend, &mut isp, &self)
-        })?;
-        Ok(Parts { isp, capture: backend, started })
+        }
+    }
+
+    /// An error once nobody waits for this start any more.
+    fn check(&self) -> io::Result<()> {
+        if self.cancelled.load(Ordering::Relaxed) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "closed while starting"));
+        }
+        Ok(())
     }
 }
 
 /// Configure and start capture, and point the ISP at the new raw buffers.
 fn capture(backend: &mut CamssBackend, isp: &mut VulkanIsp, job: &Job) -> io::Result<Started> {
+    job.check()?;
     let mode = job.mode;
     let min_size = (mode.format.width, mode.format.height);
-    let config = backend
-        .configure_streams(&job.graph, &job.camera, StreamUse::Preview { min_size })
-        .map_err(io::Error::other)?;
+    let config =
+        backend.configure_streams(&job.graph, &job.camera, StreamUse::Preview { min_size }).map_err(|e| match e {
+            Error::Busy(_) => io::Error::new(io::ErrorKind::ResourceBusy, e),
+            _ => io::Error::other(e),
+        })?;
     let bayer = config.bayer.ok_or_else(|| io::Error::other("the backend does not deliver raw frames"))?;
     let state = backend.sensor_state().map_err(io::Error::other)?;
     let range = sensor_range(&config, &state).ok_or_else(|| io::Error::other("the sensor timing is unknown"))?;
@@ -281,6 +333,8 @@ fn capture(backend: &mut CamssBackend, isp: &mut VulkanIsp, job: &Job) -> io::Re
     for index in 0..count {
         backend.queue_request(index, &FrameControls::default()).map_err(io::Error::other)?;
     }
+    // The slowest step, and it cannot be interrupted.
+    job.check()?;
     backend.start().map_err(io::Error::other)?;
     let size = config.format.stride * config.format.height;
     Ok(Started { control, line_ns: range.line_ns, size })
@@ -330,7 +384,7 @@ pub fn output_modes(raw: &[(u32, u32)]) -> Vec<Mode> {
     // Larger readouts only add noise and take a third of a second in the ISP.
     const MAX_PIXELS: u32 = 20_000_000;
     let fits = |&(w, h): &(u32, u32)| raw.iter().any(|r| r.0 >= w && r.1 >= h);
-    let largest = raw.iter().filter(|r| r.0.saturating_mul(r.1) <= MAX_PIXELS).max_by_key(|r| r.0 * r.1);
+    let largest = raw.iter().filter(|r| (1..=MAX_PIXELS).contains(&r.0.saturating_mul(r.1))).max_by_key(|r| r.0 * r.1);
     let still = largest.map(|&(w, h)| (w & !63, (h * (w & !63) / w) & !1)).filter(|s| !COMMON.contains(s));
     let sizes = COMMON.into_iter().filter(fits).map(|size| (size, 30)).chain(still.map(|size| (size, 15)));
     sizes
@@ -359,11 +413,11 @@ impl<C, I> Running<C, I> {
     }
 }
 
-impl<C: PipelineBackend, I: SoftIsp<Error = io::Error>> Running<C, I> {
+impl<C: PipelineBackend, I: SoftIsp<Error = io::Error> + Send + 'static> Running<C, I> {
     fn advance(&mut self, tuning: Option<&Tuning>, finished: &mut Vec<Finished>) -> io::Result<()> {
         self.collect(finished)?;
         let Some(Parts { isp, capture, started }) = &mut self.parts else { return Ok(()) };
-        if self.processing.front().is_some_and(|p| p.2.elapsed() > GPU_STUCK) {
+        if self.processing.front().is_some_and(|p| p.since.elapsed() > GPU_STUCK) {
             return Err(io::Error::new(io::ErrorKind::TimedOut, "the GPU does not finish"));
         }
         let mut frames = vec![];
@@ -389,18 +443,18 @@ impl<C: PipelineBackend, I: SoftIsp<Error = io::Error>> Running<C, I> {
         }
         for &frame in &good[skip..] {
             let output = self.free[0];
-            let p = started.control.processing(frame.sequence);
+            let used = started.control.processing(frame.sequence);
             let full_scale = |t: &Tuning| t.black_level.map(|b| f32::from(b) / ((1u32 << t.bit_depth) - 1) as f32);
             let params = IspParams {
                 black_level: tuning.map_or([0.0; 4], full_scale),
-                digital_gain: p.digital_gain,
-                white_balance: p.white_balance,
-                colour_matrix: p.colour_matrix,
+                digital_gain: used.digital_gain,
+                white_balance: used.white_balance,
+                colour_matrix: used.colour_matrix,
                 demosaic: Demosaic::Bilinear,
             };
             isp.submit(frame.sequence, frame.index, output, &params)?;
             self.free.pop_front();
-            self.processing.push_back((frame, output, Instant::now()));
+            self.processing.push_back(Submitted { frame, output, since: Instant::now(), used });
         }
         self.collect(finished)
     }
@@ -409,9 +463,10 @@ impl<C: PipelineBackend, I: SoftIsp<Error = io::Error>> Running<C, I> {
     fn collect(&mut self, finished: &mut Vec<Finished>) -> io::Result<()> {
         let Some(Parts { isp, capture, started }) = &mut self.parts else { return Ok(()) };
         while let Some(stats) = isp.finish()? {
-            let (frame, buffer, _) =
+            let Submitted { frame, output: buffer, used, .. } =
                 self.processing.pop_front().ok_or_else(|| io::Error::other("the ISP finished an unknown frame"))?;
-            started.control.measured(&stats);
+            started.control.measured(&stats, &used);
+            self.used = Some(used);
             let sequence = self.first_sequence.wrapping_add(frame.sequence);
             self.next_sequence = sequence.wrapping_add(1);
             // Before `requeue`, which can fail. The picture is good in any case.
@@ -428,7 +483,7 @@ impl<C: PipelineBackend, I: SoftIsp<Error = io::Error>> Running<C, I> {
         let deadline = Instant::now() + Duration::from_secs(1);
         while !self.processing.is_empty() {
             if parts.isp.finish()?.is_some() {
-                self.free.extend(self.processing.pop_front().map(|(_, output, _)| output));
+                self.free.extend(self.processing.pop_front().map(|p| p.output));
             } else if Instant::now() > deadline {
                 return Err(io::Error::new(io::ErrorKind::TimedOut, "the GPU does not finish"));
             } else {
@@ -436,6 +491,18 @@ impl<C: PipelineBackend, I: SoftIsp<Error = io::Error>> Running<C, I> {
             }
         }
         Ok(())
+    }
+
+    /// Close the hardware. Returns the last exposure and its line time.
+    fn close(self) -> (Option<(Exposure, f64)>, io::Result<()>) {
+        let Some(Parts { isp, mut capture, started }) = self.parts else { return (None, Ok(())) };
+        let stopped = capture.teardown().map_err(io::Error::other);
+        if !self.processing.is_empty() {
+            // The ISP waits for its work when it is dropped, forever if the GPU hangs. It
+            // holds on to all buffers of that work.
+            let _ = thread::Builder::new().name("opencam-gpu".into()).spawn(move || drop(isp));
+        }
+        (Some((started.control.exposure(), started.line_ns)), stopped)
     }
 }
 
@@ -449,15 +516,25 @@ impl CameraStream for SoftIspCamera {
         self.stop();
         let mut isp = VulkanIsp::new()?;
         let outputs = isp.allocate_output(OUTPUT_BUFFERS, mode.format)?;
-        let (backend, job) = (CamssBackend::new(self.device.get()?), self.job(mode));
-        let worker = thread::Builder::new().name("opencam-start".into()).spawn(move || job.run(isp, backend))?;
+        let cancelled = Arc::<AtomicBool>::default();
+        let (backend, job) = (CamssBackend::new(self.device.get()?), self.job(mode, cancelled.clone()));
+        let leaving = self.leaving.take();
+        let worker = thread::Builder::new().name("opencam-start".into()).spawn(move || {
+            if let Some(previous) = leaving {
+                let _ = previous.join();
+            }
+            job.run(isp, backend)
+        })?;
         self.running = Some(Running {
             mode,
             parts: None,
             worker: Some(worker),
+            cancelled,
             free: (0..outputs.len() as u32).collect(),
             outputs,
             processing: VecDeque::new(),
+            used: None,
+            focus_wanted: false,
             last_frame: Instant::now(),
             restarts: 0,
             first_sequence: 0,
@@ -472,7 +549,7 @@ impl CameraStream for SoftIspCamera {
 
     fn release(&mut self, buffer: u32) -> io::Result<()> {
         let Some(r) = &mut self.running else { return Ok(()) };
-        let known = (buffer as usize) < r.outputs.len() && !r.processing.iter().any(|p| p.1 == buffer);
+        let known = (buffer as usize) < r.outputs.len() && !r.processing.iter().any(|p| p.output == buffer);
         if !known || r.free.contains(&buffer) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "a client returned a buffer it does not have"));
         }
@@ -482,16 +559,18 @@ impl CameraStream for SoftIspCamera {
 
     fn stop(&mut self) {
         let Some(mut r) = self.running.take() else { return };
-        // ponytail: waits for a start that still runs, up to two seconds. A detached worker
-        // would need a way to tell the next start that the hardware is free.
-        let started = r.worker.take().map_or(Ok(()), |w| join(w).map(|parts| r.parts = Some(parts)));
-        let drained = started.and_then(|()| r.drain());
-        let stopped = drained.and_then(|()| {
-            let Some(parts) = &mut r.parts else { return Ok(()) };
-            self.exposure = Some((parts.started.control.exposure(), parts.started.line_ns));
-            parts.capture.teardown().map_err(io::Error::other)
-        });
-        if let Err(e) = stopped {
+        r.cancelled.store(true, Ordering::Relaxed);
+        if let Some(worker) = r.worker.take() {
+            // The driver can take two seconds to return. Dropping what the start made
+            // closes the hardware.
+            let wait = move || drop(worker.join());
+            self.leaving = thread::Builder::new().name("opencam-stop".into()).spawn(wait).ok();
+            return;
+        }
+        let drained = r.drain();
+        let (exposure, stopped) = r.close();
+        self.exposure = exposure.or(self.exposure);
+        if let Err(e) = drained.and(stopped) {
             eprintln!("{}: while stopping: {e}", self.camera.id);
         }
     }
@@ -499,8 +578,11 @@ impl CameraStream for SoftIspCamera {
 
 impl Drop for SoftIspCamera {
     fn drop(&mut self) {
-        // A start that still runs would keep the media device busy.
         self.stop();
+        // Otherwise the media device stays busy, and at exit its links stay changed.
+        if let Some(leaving) = self.leaving.take() {
+            let _ = leaving.join();
+        }
     }
 }
 
@@ -510,6 +592,7 @@ mod tests {
     use opencam_3a::FrameStats;
     use opencam_pipeline::ControlTiming;
     use opencam_v4l2::{BayerOrder, PixelFormat};
+    use std::sync::mpsc;
 
     #[test]
     fn offered_sizes_fit_the_sensor() {
@@ -520,6 +603,7 @@ mod tests {
         assert_eq!(s5kgw1p, [(1920, 1080), (1280, 720), (1600, 1200), (1280, 960), (640, 480), (4608, 3456)]);
         assert_eq!(sizes(&[(1296, 972)]), [(1280, 720), (1280, 960), (640, 480)]);
         assert_eq!(sizes(&[]), []);
+        assert_eq!(sizes(&[(0, 480), (640, 0)]), []);
     }
 
     #[test]
@@ -547,6 +631,19 @@ mod tests {
         busy: VecDeque<u32>,
         works: bool,
         fail_submit: bool,
+        hang: Hang,
+    }
+
+    /// Dropping the ISP waits for this, like for a GPU that hangs.
+    #[derive(Default)]
+    struct Hang(Option<mpsc::Receiver<()>>);
+
+    impl Drop for Hang {
+        fn drop(&mut self) {
+            if let Some(hang) = &self.0 {
+                let _ = hang.recv();
+            }
+        }
     }
 
     impl PipelineBackend for FakeCapture {
@@ -650,9 +747,12 @@ mod tests {
                 },
             }),
             worker: None,
+            cancelled: Arc::default(),
             outputs: vec![],
             free: (0..OUTPUT_BUFFERS).collect(),
             processing: VecDeque::new(),
+            used: None,
+            focus_wanted: false,
             last_frame: Instant::now(),
             restarts: 0,
             first_sequence: 0,
@@ -685,9 +785,23 @@ mod tests {
         parts(&mut r).isp.works = false;
         parts(&mut r).capture.ready.extend(0..2);
         r.advance(None, &mut vec![]).unwrap();
-        r.processing[0].2 -= GPU_STUCK * 2;
+        r.processing[0].since -= GPU_STUCK * 2;
         parts(&mut r).capture.ready.push_back(2);
         assert_eq!(r.advance(None, &mut vec![]).unwrap_err().kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn a_hanging_gpu_does_not_block_closing() {
+        let mut r = running();
+        let (still_hangs, hang) = mpsc::channel();
+        parts(&mut r).isp.works = false;
+        parts(&mut r).isp.hang = Hang(Some(hang));
+        parts(&mut r).capture.ready.push_back(0);
+        r.advance(None, &mut vec![]).unwrap();
+        r.drain().unwrap_err();
+        // Without its own thread, this would wait for a message that never comes.
+        r.close().1.unwrap();
+        drop(still_hangs);
     }
 
     #[test]

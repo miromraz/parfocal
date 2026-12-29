@@ -1,7 +1,7 @@
 use crate::{sysfs::device_number, Device, Result, Roots};
 use opencam_v4l2::{function, DeviceInfo, Link, MediaDevice, MediaTopology, Pad};
 use std::{
-    collections::{BTreeMap, HashSet, VecDeque},
+    collections::BTreeMap,
     path::{Path, PathBuf},
 };
 
@@ -111,17 +111,24 @@ impl MediaGraph {
         })
     }
 
-    /// Follow links downstream, enabled or not, to the first CSI-2 PHY. This passes
-    /// through a switch that two sensors share.
+    /// The first CSI-2 PHY after a sensor. A switch that two sensors share can be in between.
     fn csiphy(&self, sensor: u32) -> Option<u32> {
-        let mut queue = VecDeque::from([sensor]);
-        let mut seen = HashSet::from([sensor]);
-        while let Some(id) = queue.pop_front() {
-            if let Some((_, number)) = self.entities.get(&id)?.name.rsplit_once("csiphy") {
-                return number.parse().ok();
+        let names = self.downstream(sensor).into_iter().filter_map(|id| Some(&self.entities.get(&id)?.name));
+        names.filter_map(|name| name.rsplit_once("csiphy")).next()?.1.parse().ok()
+    }
+
+    /// An entity and all that its links lead to, enabled or not, nearest first.
+    pub fn downstream(&self, entity: u32) -> Vec<u32> {
+        let mut found = vec![entity];
+        let mut next = 0;
+        while let Some(&id) = found.get(next) {
+            for link in self.outgoing(id) {
+                if !found.contains(&link.sink.entity) {
+                    found.push(link.sink.entity);
+                }
             }
-            queue.extend(self.outgoing(id).map(|l| l.sink.entity).filter(|&next| seen.insert(next)));
+            next += 1;
         }
-        None
+        found
     }
 }

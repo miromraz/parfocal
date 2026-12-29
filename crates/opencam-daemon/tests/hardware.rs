@@ -133,3 +133,32 @@ fn finished_pictures() {
         }
     }
 }
+
+/// Closing a camera that still starts returns at once, and the next camera gets the
+/// hardware, also when both share some.
+#[test]
+#[ignore = "needs a phone with Qualcomm CAMSS and Vulkan"]
+fn closing_during_the_start() {
+    let mut all = cameras();
+    for first in 0..all.len() {
+        for second in [first, (first + 1) % all.len()] {
+            let (_, camera, sizes) = &mut all[first];
+            camera.start(output_modes(sizes)[3]).unwrap();
+            sleep(Duration::from_millis(50));
+            let begin = Instant::now();
+            camera.stop();
+            let closed = begin.elapsed();
+            assert!(closed < Duration::from_millis(50), "closing took {closed:?}");
+
+            let (_, camera, sizes) = &mut all[second];
+            camera.start(output_modes(sizes)[3]).unwrap();
+            while camera.process().unwrap().is_empty() {
+                assert!(begin.elapsed() < Duration::from_secs(10), "no picture");
+                sleep(Duration::from_millis(1));
+            }
+            let picture = begin.elapsed().as_millis();
+            println!("{} then {}: picture after {picture} ms", all[first].0, all[second].0);
+            all[second].1.stop();
+        }
+    }
+}

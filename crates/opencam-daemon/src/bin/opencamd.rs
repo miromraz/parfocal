@@ -5,12 +5,12 @@ use opencam_3a::Tuning;
 use opencam_daemon::{
     output_modes, CameraDescription, Daemon, Finished, Frontend, PipeWireFrontend, SharedDevice, SoftIspCamera,
 };
-use opencam_discovery::{BackendKind, MediaGraph, Monitor, Profiles, Roots};
+use opencam_discovery::{BackendKind, Camera, MediaGraph, Monitor, Profiles, Roots};
 use opencam_pipeline::camss;
 use opencam_v4l2::MediaDevice;
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{BTreeMap, HashMap, HashSet},
     error::Error,
     fs, io,
     os::fd::{AsFd, AsRawFd, RawFd},
@@ -52,29 +52,40 @@ fn main() -> ExitCode {
 #[derive(PartialEq)]
 struct Published {
     description: CameraDescription,
-    /// Media device, sensor and all device nodes. They change when a driver is loaded again.
-    hardware: (PathBuf, u32, Vec<Option<PathBuf>>),
+    /// Media device, sensor, and the device nodes that this camera can use. They change
+    /// when a driver is loaded again.
+    hardware: (PathBuf, Camera, BTreeMap<u32, Option<PathBuf>>),
 }
 
-/// How often to look again, once per second, for a camera whose driver is still starting.
-const RETRIES: u32 = 5;
+/// How many times to look again after one second when something is missing, because its
+/// driver can still be starting.
+const QUICK_LOOKS: u32 = 5;
+/// After that, look this often. Nothing reports that a login made the devices accessible.
+const SLOW: Duration = Duration::from_secs(10);
 
 /// One owner per media device, also across scans.
 type Devices = HashMap<PathBuf, Rc<SharedDevice>>;
 
-/// The flag tells whether something failed that can work a moment later.
-fn find_cameras(profiles: &Profiles, devices: &mut Devices) -> Result<(Vec<(Published, SoftIspCamera)>, bool)> {
+#[derive(Default)]
+struct Scan {
+    found: Vec<(Published, SoftIspCamera)>,
+    /// Media devices, or single cameras on them, that could not be read this time.
+    unknown: Vec<(PathBuf, Option<String>)>,
+    messages: Vec<String>,
+}
+
+fn find_cameras(profiles: &Profiles, devices: &mut Devices) -> Result<Scan> {
     let roots = Roots::default();
     let board = roots.board_compatible()?;
-    let (mut found, mut incomplete) = (vec![], false);
+    let mut scan = Scan::default();
     for path in roots.nodes("media")? {
         let graph = match MediaDevice::open(&path).map_err(Into::into).and_then(|m| MediaGraph::read(&roots, &path, &m))
         {
             Ok(graph) => Arc::new(graph),
             // A device can disappear between listing and opening.
             Err(e) => {
-                eprintln!("opencamd: {}: {e}", path.display());
-                incomplete = true;
+                scan.messages.push(format!("{}: {e}", path.display()));
+                scan.unknown.push((path, None));
                 continue;
             }
         };
@@ -82,27 +93,26 @@ fn find_cameras(profiles: &Profiles, devices: &mut Devices) -> Result<(Vec<(Publ
             continue;
         }
         let device = devices.entry(path.clone()).or_insert_with(|| SharedDevice::new(path.clone()));
-        let nodes: Vec<_> = graph.entities.values().map(|e| e.devnode.clone()).collect();
         for camera in graph.cameras() {
             let resolved = profiles.resolve(&board, &graph, &camera);
             // One bad file or sensor must not take the other cameras down.
             let tuning = resolved.tuning.as_ref().and_then(|file| {
                 let text = fs::read_to_string(&file.path).map_err(|e| e.to_string());
                 text.and_then(|t| Tuning::parse(&t).map_err(|e| e.to_string()))
-                    .inspect_err(|e| eprintln!("opencamd: {}: {}: {e}", camera.id, file.path.display()))
+                    .map_err(|e| scan.messages.push(format!("{}: {}: {e}", camera.id, file.path.display())))
                     .ok()
             });
             let modes = match camss::sizes(&graph, &camera) {
                 Ok(sizes) => output_modes(&sizes),
                 // The device node can appear after the media device.
                 Err(e) => {
-                    eprintln!("opencamd: {}: {e}", camera.id);
-                    incomplete = true;
+                    scan.messages.push(format!("{}: {e}", camera.id));
+                    scan.unknown.push((path.clone(), Some(camera.id)));
                     continue;
                 }
             };
             if modes.is_empty() {
-                eprintln!("opencamd: {}: no usable raw mode", camera.id);
+                scan.messages.push(format!("{}: no usable raw mode", camera.id));
                 continue;
             }
             let description = CameraDescription {
@@ -114,11 +124,13 @@ fn find_cameras(profiles: &Profiles, devices: &mut Devices) -> Result<(Vec<(Publ
                 // The ISP exports coherent memory.
                 mappable: true,
             };
-            let new = Published { description, hardware: (path.clone(), camera.sensor, nodes.clone()) };
-            found.push((new, SoftIspCamera::new(device.clone(), graph.clone(), camera, tuning)));
+            let parts = graph.downstream(camera.sensor).into_iter().chain(camera.lens);
+            let nodes = parts.map(|id| (id, graph.entities.get(&id).and_then(|e| e.devnode.clone()))).collect();
+            let new = Published { description, hardware: (path.clone(), camera.clone(), nodes) };
+            scan.found.push((new, SoftIspCamera::new(device.clone(), graph.clone(), camera, tuning)));
         }
     }
-    Ok((found, incomplete))
+    Ok(scan)
 }
 
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -143,14 +155,20 @@ fn run(data: &std::path::Path) -> Result<()> {
     let mut frontend = PipeWireFrontend::new(move |event| handler.borrow_mut().handle(event))?;
     #[cfg(feature = "dbus")]
     let mut bus = opencam_daemon::dbus::Bus::start(&profiles);
-    let (mut published, mut devices) = (vec![], Devices::new());
-    let (mut look, mut retries, mut looked) = (true, RETRIES, Instant::now());
+    let mut cameras = Cameras::default();
+    let (mut look, mut looks) = (Some(Instant::now()), 0);
     while !STOP.load(Ordering::Relaxed) {
-        if std::mem::take(&mut look) {
-            let incomplete = update(&profiles, &daemon, &mut frontend, &mut published, &mut devices)?;
-            retries = if incomplete { retries.saturating_sub(1) } else { 0 };
-            looked = Instant::now();
+        if look.is_some_and(|at| at <= Instant::now()) {
+            let complete = cameras.update(&profiles, &daemon, &mut frontend)?;
+            looks += 1;
+            // The last parts of a new camera can come a moment after it.
+            look = match complete {
+                true if looks > 1 => None,
+                false if looks > QUICK_LOOKS => Some(Instant::now() + SLOW),
+                _ => Some(Instant::now() + Duration::from_secs(1)),
+            };
         }
+        let published = &cameras.published;
 
         let mut fds: Vec<RawFd> = vec![frontend.poll_fd().as_raw_fd(), monitor.as_fd().as_raw_fd()];
         #[cfg(feature = "dbus")]
@@ -159,7 +177,7 @@ fn run(data: &std::path::Path) -> Result<()> {
             fds.push(bus.poll_fd().as_raw_fd());
         }
         let mut streaming = false;
-        for Published { description: camera, .. } in &published {
+        for Published { description: camera, .. } in published {
             if let Some(stream) = daemon.borrow_mut().active(&camera.id) {
                 fds.extend(stream.poll_fds().map(|fd| fd.as_raw_fd()));
                 streaming = true;
@@ -174,12 +192,15 @@ fn run(data: &std::path::Path) -> Result<()> {
         }
         if let Err(e) = frontend.dispatch() {
             eprintln!("opencamd: {e}");
+            #[cfg(feature = "dbus")]
+            if let (Some(bus), Some(id)) = (&mut bus, frontend.failed_camera()) {
+                bus.failed(id, &e.to_string());
+            }
         }
         if monitor.drain()? {
-            (look, retries) = (true, RETRIES);
+            (look, looks) = (Some(Instant::now()), 0);
         }
-        look |= retries > 0 && looked.elapsed() >= Duration::from_secs(1);
-        for Published { description: camera, .. } in &published {
+        for Published { description: camera, .. } in published {
             let done = daemon.borrow_mut().active(&camera.id).map(SoftIspCamera::process);
             let result = match done {
                 Some(Ok(frames)) => frames.iter().try_for_each(|f| publish(&mut frontend, &camera.id, f)),
@@ -188,7 +209,13 @@ fn run(data: &std::path::Path) -> Result<()> {
             };
             if let Err(e) = result {
                 eprintln!("opencamd: {}: {e}", camera.name);
-                frontend.end_stream(&camera.id)?;
+                #[cfg(feature = "dbus")]
+                if let Some(bus) = &mut bus {
+                    bus.failed(&camera.id, &e.to_string());
+                }
+                if let Err(e) = frontend.end_stream(&camera.id) {
+                    eprintln!("opencamd: {}: {e}", camera.name);
+                }
             }
         }
     }
@@ -199,39 +226,74 @@ fn publish(frontend: &mut PipeWireFrontend, id: &str, f: &Finished) -> io::Resul
     frontend.publish(id, f.buffer, f.sequence, f.timestamp_ns)
 }
 
-/// Compare the cameras with the published ones, and add or remove the difference. Returns
-/// whether to look again soon.
-fn update(
-    profiles: &Profiles,
-    daemon: &Rc<RefCell<Daemon<SoftIspCamera>>>,
-    frontend: &mut PipeWireFrontend,
-    published: &mut Vec<Published>,
-    devices: &mut Devices,
-) -> Result<bool> {
-    let (mut found, incomplete) = find_cameras(profiles, devices)?;
-    let (keep, gone): (_, Vec<_>) = published.drain(..).partition(|old| found.iter().any(|(new, _)| new == old));
-    *published = keep;
-    for Published { description, .. } in gone {
-        println!("removed: {}", description.name);
-        frontend.remove_camera(&description.id)?;
-        // A driver rebind can change the device nodes under the same D-Bus object.
-        #[cfg(feature = "dbus")]
-        if let Some((_, replacement)) = found.iter_mut().find(|(new, _)| new.description == description) {
-            if let Some(old) = daemon.borrow_mut().camera(&description.id) {
-                replacement.set_manual(old.manual());
+#[derive(Default)]
+struct Cameras {
+    published: Vec<Published>,
+    devices: Devices,
+    /// What the last scan complained about. A repeated scan prints only what is new.
+    complaints: HashSet<String>,
+}
+
+impl Cameras {
+    /// Compare the hardware with the published cameras, and add or remove the difference.
+    /// Returns false when something is missing that can work later.
+    fn update(
+        &mut self,
+        profiles: &Profiles,
+        daemon: &Rc<RefCell<Daemon<SoftIspCamera>>>,
+        frontend: &mut PipeWireFrontend,
+    ) -> Result<bool> {
+        let Scan { mut found, unknown, mut messages } = find_cameras(profiles, &mut self.devices)?;
+        let mut complete = unknown.is_empty();
+        let (keep, gone): (_, Vec<_>) =
+            self.published.drain(..).partition(|old| stays(old, found.iter().map(|(new, _)| new), &unknown));
+        self.published = keep;
+        for Published { description, .. } in gone {
+            println!("removed: {}", description.name);
+            frontend.remove_camera(&description.id)?;
+            // A driver rebind can change the device nodes under the same D-Bus object.
+            #[cfg(feature = "dbus")]
+            if let Some((_, replacement)) = found.iter_mut().find(|(new, _)| new.description == description) {
+                if let Some(old) = daemon.borrow_mut().camera(&description.id) {
+                    replacement.set_manual(old.manual());
+                }
             }
+            daemon.borrow_mut().unregister(&description.id);
         }
-        daemon.borrow_mut().unregister(&description.id);
+        found.retain(|(new, _)| !self.published.contains(new));
+        for (new, stream) in found {
+            let Published { description: camera, .. } = &new;
+            let registered = daemon.borrow_mut().register(camera.id.clone(), vec![], stream);
+            if let Err(e) = registered {
+                messages.push(format!("{}: {e}", camera.id));
+                continue;
+            }
+            if let Err(e) = frontend.add_camera(camera.clone()) {
+                messages.push(format!("{}: {e}", camera.id));
+                daemon.borrow_mut().unregister(&camera.id);
+                complete = false;
+                continue;
+            }
+            println!("found: {} ({})", camera.name, camera.id);
+            self.published.push(new);
+        }
+        for message in messages.iter().filter(|m| !self.complaints.contains(*m)) {
+            eprintln!("opencamd: {message}");
+        }
+        self.complaints = messages.into_iter().collect();
+        Ok(complete)
     }
-    found.retain(|(new, _)| !published.contains(new));
-    for (new, stream) in found {
-        let description = &new.description;
-        println!("found: {} ({})", description.name, description.id);
-        daemon.borrow_mut().register(description.id.clone(), vec![], stream)?;
-        frontend.add_camera(description.clone())?;
-        published.push(new);
-    }
-    Ok(incomplete)
+}
+
+/// Whether a published camera is still there. One that could not be read may only be busy or
+/// half-way through a change next to it, so apps keep it until a scan shows that it is gone.
+fn stays<'a>(
+    old: &Published,
+    mut found: impl Iterator<Item = &'a Published>,
+    unknown: &[(PathBuf, Option<String>)],
+) -> bool {
+    let (path, id) = (&old.hardware.0, &old.description.id);
+    found.any(|new| new == old) || unknown.iter().any(|(p, i)| p == path && i.as_ref().is_none_or(|i| i == id))
 }
 
 /// Wait until one of the descriptors is readable or the time is up.
@@ -245,4 +307,34 @@ fn wait(fds: &[RawFd], timeout_ms: i32) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn published(id: &str, sensor: u32, node: &str) -> Published {
+        let camera = Camera { id: id.into(), sensor, csiphy: None, lens: None, flash: None };
+        let description = CameraDescription {
+            id: id.into(),
+            name: id.into(),
+            facing: None,
+            rotation: None,
+            modes: vec![],
+            mappable: true,
+        };
+        Published { description, hardware: ("/dev/media0".into(), camera, [(sensor, Some(node.into()))].into()) }
+    }
+
+    #[test]
+    fn a_failed_scan_removes_no_camera() {
+        let old = published("rear", 1, "/dev/v4l-subdev1");
+        let path = PathBuf::from("/dev/media0");
+        assert!(stays(&old, [&published("rear", 1, "/dev/v4l-subdev1")].into_iter(), &[]));
+        assert!(!stays(&old, [&published("rear", 1, "/dev/v4l-subdev7")].into_iter(), &[]));
+        assert!(!stays(&old, std::iter::empty(), &[]));
+        assert!(stays(&old, std::iter::empty(), &[(path.clone(), None)]));
+        assert!(stays(&old, std::iter::empty(), &[(path.clone(), Some("rear".into()))]));
+        assert!(!stays(&old, std::iter::empty(), &[(path, Some("front".into()))]));
+    }
 }

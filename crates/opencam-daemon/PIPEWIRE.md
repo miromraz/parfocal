@@ -41,7 +41,9 @@ frontend.add_camera(description)?;
   `end_stream` outside the owner borrow. This reports an error on the node,
   removes its links, drops the pool and publishes a new node. A failing
   handler takes this path automatically. Log dispatch errors and continue
-  polling. A connection reset stops all streams and starts reconnect attempts.
+  polling. Dispatch retries missing nodes, including an idle node removed
+  by the server. A connection reset stops all streams and starts reconnect
+  attempts.
 
 ## Shared output
 
@@ -77,6 +79,13 @@ a busy slot.
 
 ## Desktop clients
 
+Replacing a failed node does not guarantee an error or EOS on the old
+client. GStreamer's `pipewiresrc` can wait forever for the next frame.
+Check `gst-inspect-1.0 pipewiresrc` for `on-disconnect`. Where available,
+set `on-disconnect=error` and reopen on error. This also reports buffer
+removal during a recoverable suspension. Otherwise monitor node removal
+or the camera's D-Bus `Failed(s reason)` signal and use a frame timeout.
+
 Snapshot 51.0 uses Aperture's PipeWire GStreamer provider. Its
 `device_provider.rs` and `lib.rs` require Video/Source with plain
 video/x-raw or image/jpeg intersecting 0–30 fps. Offer a mapped mode such
@@ -101,7 +110,7 @@ session manager. Run the publisher in the same user's session.
 
 Build `cargo build -p opencam-daemon --example pipewire_test_source` and run
 `crates/opencam-daemon/tests/pipewire.sh` from the workspace. An optional
-argument names a cross-built executable. The test needs PipeWire, pw-dump,
+argument names a cross-built executable. The test needs PipeWire, pw-dump, pw-cli,
 WirePlumber 0.5, dbus-run-session, GStreamer with pipewiresrc and Python 3.
 It runs a private session with the policy profile and no camera monitors.
 By default memfds stand in for camera memory and only the mapped path is

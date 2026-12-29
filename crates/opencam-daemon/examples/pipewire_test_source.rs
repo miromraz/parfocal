@@ -123,6 +123,9 @@ fn main() -> io::Result<()> {
         }
         if let Err(e) = pw.dispatch() {
             eprintln!("dispatch: {e}");
+            if let Some(id) = pw.failed_camera() {
+                println!("FAILED {id}");
+            }
             continue;
         }
         if Instant::now() < tick {

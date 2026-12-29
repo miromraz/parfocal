@@ -11,7 +11,12 @@ Cargo installs executables alone, so the make target also installs the profiles,
 units, activation file and device rules.
 
     cargo build --locked --release -p opencam-daemon
-    make -C packaging install DESTDIR="$PWD/stage"
+    make -C packaging install SESSION_DBUS=1 DESTDIR="$PWD/stage"
+
+Use an empty staging directory. Set `SESSION_DBUS=1` only for a session
+package built with the `dbus` feature (enabled by default). For a system
+appliance or a build with `--no-default-features`, omit that make option to
+leave out session activation.
 
 For a cross build pass an absolute `BINDIR` pointing to the target's release
 directory. Install the staged tree under `/` through the package manager.
@@ -20,10 +25,12 @@ replug the devices to apply the rules. Logind gives the active seat access
 to video, subdevice, media and DRM render nodes.
 
 The torch needs separate permission because sysfs attributes have no seat
-ACL. On systems with `72-feedbackd.rules`, leave the LED under the control of
-the `feedbackd` group. Otherwise `72-opencam.rules` grants the `opencam-torch`
-group write access only to `brightness` on `white:flash` and `white:torch`.
-Check the actual group with `ls -l /sys/class/leds/*/brightness`. Add only
+ACL. `91-opencam-torch.rules` runs after both `72-feedbackd.rules` and
+Debian's `90-feedbackd.rules`. LEDs marked for feedbackd stay with its
+group. For other LEDs the rule grants the `opencam-torch` group write
+access only to `brightness` on `white:flash` and `white:torch`.
+After udev has settled, check the final group and mode with
+`ls -l /sys/class/leds/*/brightness` and membership with `id -nG`. Add only
 users who need the torch to that group and start a fresh login session.
 This group permission continues while the seat is inactive.
 
@@ -67,8 +74,12 @@ The service and root interface are `local.opencam.OpenCam1` at
 `/local/opencam/OpenCam1`. The local prefix avoids claiming a public domain.
 Session clients can control all published cameras and the torch. The
 activation file starts the same user unit. Neither a missing session bus nor
-a busy name prevents capture. Build with `--no-default-features` to omit the
-control interface and leave the D-Bus activation file out of that package.
+a busy name prevents capture. The daemon retries and republishes cameras
+and settings when the bus returns.
+
+Subscribe to ObjectManager's `InterfacesAdded` and `InterfacesRemoved`
+before calling `GetManagedObjects`. The first list can be empty during
+activation. Track objects by path and enumerate again on a new name owner.
 
     service=local.opencam.OpenCam1
     root=/local/opencam/OpenCam1
@@ -80,6 +91,8 @@ PipeWire source. `Name` is the display label. `Facing` is front, back, external
 or unknown. `Rotation` is the mounting angle in degrees or −1 if unknown.
 `Modes` contains tuples of FourCC, width, height, fps numerator and denominator.
 
+Watch the camera's `Failed(s reason)` signal for a terminal stream error,
+including a failed start. Reopen the PipeWire source to try again.
 Watch `PropertiesChanged` for `Active` and live readings. While streaming,
 changed readings are grouped at about four samples per second.
 `ExposureTime` is in microseconds, `Gain` combines sensor and ISP gain,
@@ -109,8 +122,8 @@ The root has two writable properties.
   selections can take precedence. Existing clients keep their links.
 * `Torch` (d) controls the board's profiled flash LED from 0 (off) to 1
   (maximum). Reads and writes report an error if it is missing or inaccessible.
-  Normal shutdown, including SIGTERM and SIGINT, turns off a torch lit by
-  opencamd. There is no cleanup after SIGKILL or a power failure.
+  Bus loss and normal shutdown, including SIGTERM and SIGINT, turn off
+  a torch lit by opencamd. There is no cleanup after SIGKILL or a power failure.
 
 `cargo test -p opencam-daemon --lib dbus` needs `dbus-daemon`. It starts a
 private bus and uses a fake camera. It never switches on a torch.

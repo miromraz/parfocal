@@ -150,9 +150,13 @@ impl Node {
                 }
             })
             .state_changed(|_, state, _, new| {
-                if let StreamState::Error(message) = new {
-                    state.borrow_mut().failure = Some(io::Error::other(message));
-                }
+                // Deliberate removal drops the listener before the stream.
+                let error = match new {
+                    StreamState::Unconnected => io::Error::from(io::ErrorKind::NotConnected),
+                    StreamState::Error(message) => io::Error::other(message),
+                    _ => return,
+                };
+                state.borrow_mut().failure.get_or_insert(error);
             })
             .register()
             .map_err(io::Error::other)?;
@@ -184,6 +188,7 @@ pub struct PipeWireFrontend {
     handler: Handler,
     cameras: HashMap<String, CameraDescription>,
     retry: Instant,
+    failed: Option<String>,
 }
 
 impl PipeWireFrontend {
@@ -199,6 +204,7 @@ impl PipeWireFrontend {
             handler: Rc::new(RefCell::new(handler)),
             cameras: HashMap::new(),
             retry: Instant::now(),
+            failed: None,
         };
         frontend.connect()?;
         Ok(frontend)
@@ -216,12 +222,29 @@ impl PipeWireFrontend {
                 }
             })
             .register();
-        let mut nodes = HashMap::new();
-        for (id, camera) in &self.cameras {
-            nodes.insert(id.clone(), Node::new(&core, camera, self.handler.clone())?);
-        }
-        self.connection = Some(Connection { nodes, _listener: listener, core, lost });
+        self.connection = Some(Connection { nodes: HashMap::new(), _listener: listener, core, lost });
+        self.retry = Instant::now();
+        self.restore_nodes();
         Ok(())
+    }
+
+    fn restore_nodes(&mut self) {
+        let Some(conn) = &mut self.connection else { return };
+        if conn.nodes.len() == self.cameras.len() || Instant::now() < self.retry {
+            return;
+        }
+        self.retry = Instant::now() + Duration::from_secs(1);
+        for (id, camera) in &self.cameras {
+            if conn.nodes.contains_key(id) {
+                continue;
+            }
+            match Node::new(&conn.core, camera, self.handler.clone()) {
+                Ok(node) => {
+                    conn.nodes.insert(id.clone(), node);
+                }
+                Err(e) => eprintln!("opencamd: {id}: cannot recreate node: {e}"),
+            }
+        }
     }
 
     #[cfg(feature = "dbus")]
@@ -233,9 +256,16 @@ impl PipeWireFrontend {
         self.main.loop_().fd()
     }
 
+    /// Camera whose stream ended during the last dispatch, if any.
+    pub fn failed_camera(&self) -> Option<&str> {
+        self.failed.as_deref()
+    }
+
     /// Dispatch on readability and once per frame (also when the pool is exhausted).
     /// While disconnected call periodically to retry. The poll descriptor stays valid.
     pub fn dispatch(&mut self) -> io::Result<()> {
+        self.failed = None;
+        self.restore_nodes();
         let Some(conn) = &mut self.connection else {
             if Instant::now() >= self.retry {
                 self.retry = Instant::now() + Duration::from_secs(1);
@@ -253,6 +283,9 @@ impl PipeWireFrontend {
             let result = node.state.borrow_mut().collect(&node.stream, &conn.core);
             if let Err(e) = result {
                 let id = id.clone();
+                if node.stream.state() != StreamState::Unconnected || node.state.borrow().pool.is_some() {
+                    self.failed = Some(id.clone());
+                }
                 self.end_stream(&id)?;
                 return Err(io::Error::new(e.kind(), format!("{id}: {e}")));
             }
@@ -285,12 +318,15 @@ impl Frontend for PipeWireFrontend {
         Ok(())
     }
     fn end_stream(&mut self, id: &str) -> io::Result<()> {
-        let camera = self.cameras.get(id).ok_or(io::ErrorKind::NotFound)?;
+        self.cameras.get(id).ok_or(io::ErrorKind::NotFound)?;
         if let Some(conn) = &mut self.connection {
             if let Some(node) = conn.nodes.remove(id) {
-                pool::stream_error(&node.stream);
+                if node.stream.state() != StreamState::Unconnected {
+                    pool::stream_error(&node.stream);
+                }
             }
-            conn.nodes.insert(id.into(), Node::new(&conn.core, camera, self.handler.clone())?);
+            self.retry = Instant::now();
+            self.restore_nodes();
         }
         Ok(())
     }

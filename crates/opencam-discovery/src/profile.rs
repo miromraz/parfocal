@@ -173,19 +173,13 @@ impl Profiles {
             if [&m.board, &m.soc, &m.family].into_iter().flatten().count() > 1 {
                 return Err(format!("module {}: give only one of board, soc and family", m.sensor));
             }
-            if m.rotation.is_some_and(|r| r >= 360) {
-                return Err(format!("module {}: rotation has to be below 360", m.sensor));
+            if m.rotation.is_some_and(|r| !matches!(r, 0 | 90 | 180 | 270)) {
+                return Err(format!("module {}: rotation has to be 0, 90, 180 or 270", m.sensor));
             }
             if self.modules.iter().any(|q| {
                 (&q.board, &q.soc, &q.family, &q.sensor, &q.at) == (&m.board, &m.soc, &m.family, &m.sensor, &m.at)
             }) {
                 return Err(format!("module {}: another rule has the same match", m.sensor));
-            }
-            if let Some(name) = &m.tuning {
-                let path = self.tuning_dir.join(name);
-                if !path.is_file() {
-                    return Err(format!("module {}: no tuning file {}", m.sensor, path.display()));
-                }
             }
             self.modules.push(m);
         }

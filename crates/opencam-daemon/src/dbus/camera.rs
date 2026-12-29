@@ -13,6 +13,7 @@ type Gains = (f64, f64, f64);
 type Mode = (String, u32, u32, u32, u32);
 
 pub(super) struct Camera {
+    pub incarnation: u64,
     pub description: CameraDescription,
     pub status: Option<Status>,
     pub requests: Requests,
@@ -27,7 +28,7 @@ fn gains(rgb: Option<[f32; 3]>) -> Gains {
 impl Camera {
     fn apply(&mut self, manual: Manual) -> fdo::Result<()> {
         if manual != self.manual {
-            self.requests.send(Command::Set(self.id().into(), manual))?;
+            self.requests.send(Command::Set(self.id().into(), self.incarnation, manual))?;
             self.manual = manual;
         }
         Ok(())
@@ -205,6 +206,9 @@ impl Camera {
         self.apply(Manual { focus: (position >= 0).then_some(position), ..self.manual })
     }
 
+    #[zbus(signal)]
+    pub async fn failed(emitter: &SignalEmitter<'_>, reason: &str) -> zbus::Result<()>;
+
     fn trigger_autofocus(&self) -> fdo::Result<()> {
         if !self.active() {
             return Err(fdo::Error::Failed("camera is idle".into()));
@@ -215,7 +219,7 @@ impl Camera {
         if self.manual.focus.is_some() {
             return Err(fdo::Error::Failed("return focus to automatic first".into()));
         }
-        self.requests.send(Command::Focus(self.id().into()))
+        self.requests.send(Command::Focus(self.id().into(), self.incarnation))
     }
 }
 
@@ -229,6 +233,7 @@ mod tests {
         let (commands, rx) = mpsc::sync_channel(16);
         let (wake, _reader) = UnixDatagram::pair().unwrap();
         let mut camera = Camera {
+            incarnation: 1,
             description: super::super::tests::description(),
             status: None,
             requests: Requests { commands, wake: wake.into() },

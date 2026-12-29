@@ -180,7 +180,9 @@ struct Pending {
 /// fences and publishes its own read/write fences. If the kernel lacks those
 /// ioctls, a zero-timeout DMA-BUF poll reports busy buffers as WouldBlock. If
 /// the driver lacks sync files, this same check precedes submission and a fence
-/// waiter signals an eventfd. Dropping the ISP drains all outstanding work.
+/// waiter signals an eventfd. `poll_fd` can stay `None` when neither works, so also call
+/// finish now and then without an event. Dropping the ISP waits for all outstanding work,
+/// which takes forever when the GPU hangs.
 ///
 /// Metering samples a 2x2 Bayer cell every eight pixels of the crop, before
 /// shading or gain. The 256-bin histogram includes black and saturated cells,

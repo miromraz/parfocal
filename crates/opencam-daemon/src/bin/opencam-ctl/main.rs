@@ -22,7 +22,7 @@ usage: opencam-ctl [--data DIR] list
        opencam-ctl [--data DIR] capture-raw --device CAMERA [--frames N] [--out DIR] [options]
 
 list         show each camera with its matched backend, profile and tuning
-dump-graph   show every entity, link and active format
+dump-graph   show every entity and link, and the active formats of subdevices
   --raw      print the kernel's topology in the form the unit tests read
 capture-raw  save frames as the sensor sent them: packed .bin, .toml facts and .dng
   --device   id or label from `list`
@@ -287,8 +287,7 @@ fn dump_entity(out: &mut impl Write, graph: &MediaGraph, entity: &Entity) -> Res
         writeln!(out, "    i2c: {i2c}")?;
     }
 
-    // Opening a CAMSS video node powers the pipeline up, and another program may be
-    // streaming. A subdevice can be read at any time, so only those are opened.
+    // Another program may be streaming. A subdevice can be read at any time.
     let subdev = match &entity.devnode {
         Some(node) if entity.function != function::VIDEO_IO => match Subdev::open(node) {
             Ok(subdev) => Some(subdev),

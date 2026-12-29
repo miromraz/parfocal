@@ -21,6 +21,18 @@ pub(super) fn description() -> CameraDescription {
     }
 }
 
+fn register(daemon: &mut Daemon<SoftIspCamera>, id: &str) {
+    use opencam_discovery::{Camera, MediaGraph};
+    use opencam_v4l2::{DeviceInfo, RawTopology};
+
+    let info = DeviceInfo { driver: "test".into(), model: String::new(), bus_info: String::new(), media_version: 0 };
+    // Use the sysfs entry for /dev/null as the bridge. No device is opened.
+    let graph = MediaGraph::build(&Roots::default(), (1, 3), info, RawTopology::default().parse().unwrap()).unwrap();
+    let camera = Camera { id: id.into(), sensor: 1, csiphy: None, lens: None, flash: None };
+    let stream = SoftIspCamera::new(crate::SharedDevice::new("unused".into()), Arc::new(graph), camera, None);
+    daemon.register(id.into(), vec![], stream).unwrap();
+}
+
 struct PrivateBus(Child);
 
 impl Drop for PrivateBus {
@@ -30,16 +42,21 @@ impl Drop for PrivateBus {
     }
 }
 
-#[test]
-fn private_bus() {
+fn private(address: &str) -> (PrivateBus, String) {
     let mut daemon = PrivateBus(
         Process::new("dbus-daemon")
-            .args(["--session", "--nofork", "--print-address=1"])
+            .args(["--session", "--nofork", "--print-address=1", "--address", address])
             .stdout(Stdio::piped())
             .spawn()
             .unwrap(),
     );
     let address = BufReader::new(daemon.0.stdout.take().unwrap()).lines().next().unwrap().unwrap();
+    (daemon, address)
+}
+
+#[test]
+fn private_bus() {
+    let (_daemon, address) = private("unix:tmpdir=/tmp");
     async_io::block_on(future::or(exercise(&address), async {
         Timer::after(Duration::from_secs(8)).await;
         panic!("private bus timed out");
@@ -51,8 +68,11 @@ async fn exercise(address: &str) -> zbus::Result<()> {
     let service = Manager::name();
     let service = service.as_str();
     let fake = description();
-    let mut bus = Bus::spawn(Builder::address(address)?, None).unwrap();
-    bus.publish(&mut Daemon::default(), std::iter::once(&fake));
+    let mut daemon = Daemon::default();
+    register(&mut daemon, &fake.id);
+    let addr = address.to_owned();
+    let mut bus = Bus::spawn(move || Builder::address(addr.as_str()), None).unwrap();
+    bus.publish(&mut daemon, std::iter::once(&fake));
     let client = Builder::address(address)?.build().await?;
     // Avoid activating an installed daemon while our fake server starts.
     let dbus = fdo::DBusProxy::new(&client).await?;
@@ -82,7 +102,8 @@ async fn exercise(address: &str) -> zbus::Result<()> {
     assert!(matches!(manager.set_property("DefaultCamera", "missing").await, Err(fdo::Error::InvalidArgs(_))));
     assert!(matches!(manager.set_property("Torch", 0.0).await, Err(fdo::Error::NotSupported(_))));
     manager.set_property("DefaultCamera", fake.id.as_str()).await?;
-    assert!(matches!(bus.commands.try_recv(), Ok(Command::Prefer(id)) if id == fake.id));
+    bus.apply(&mut daemon);
+    assert_eq!(bus.preferred, daemon.incarnation(&fake.id));
 
     let camera = Proxy::new(&client, service, path.as_str(), Camera::name()).await?;
     assert!(camera.call::<_, _, ()>("TriggerAutofocus", &()).await.is_err());
@@ -94,18 +115,25 @@ async fn exercise(address: &str) -> zbus::Result<()> {
     camera.set_property("ManualGain", 2.0).await?;
     camera.set_property("ManualWhiteBalance", (1.5, 1.0, 2.25)).await?;
     assert_eq!(camera.get_property::<u32>("ManualExposureTime").await?, 1234);
-    let last = bus.commands.try_iter().last().unwrap();
-    let Command::Set(id, m) = last else { panic!("no manual update") };
-    assert_eq!(id, fake.id);
+    bus.apply(&mut daemon);
+    let m = daemon.camera(&fake.id).unwrap().manual();
     assert_eq!(m.exposure_us, Some(1234));
     assert_eq!(m.gain, Some(2.0));
     assert_eq!(m.white_balance, Some([1.5, 1.0, 2.25]));
+
+    let mut failed = camera.receive_signal("Failed").await?;
+    bus.failed(&fake.id, "could not start");
+    assert_eq!(failed.next().await.unwrap().body().deserialize::<String>()?, "could not start");
 
     let properties = Proxy::new(&client, service, path.as_str(), "org.freedesktop.DBus.Properties").await?;
     let mut signals = properties.receive_signal("PropertiesChanged").await?;
     let status =
         Status { exposure_us: 1234.0, gain: 2.0, white_balance: [1.5, 1.0, 2.25], focus: Some(91), gpu_ms: None };
-    let update = |s| bus.updates.send(vec![(fake.clone(), s)]).unwrap();
+    let update = |status| {
+        let cameras = vec![Reading { status, ..bus.last.cameras[0].clone() }];
+        let snapshot = Snapshot { cameras, ..bus.last.clone() };
+        bus.updates.send(Update { snapshot, failures: vec![] }).unwrap();
+    };
     update(Some(status));
     type Changes = (String, HashMap<String, OwnedValue>, Vec<String>);
     let (interface, changed, _): Changes = signals.next().await.unwrap().body().deserialize()?;
@@ -114,19 +142,133 @@ async fn exercise(address: &str) -> zbus::Result<()> {
     assert_eq!(f64::try_from(&changed["ExposureTime"])?, 1234.0);
     assert_eq!(i32::try_from(&changed["FocusPosition"])?, 91);
     camera.call::<_, _, ()>("TriggerAutofocus", &()).await?;
-    assert!(matches!(bus.commands.try_recv(), Ok(Command::Focus(id)) if id == fake.id));
+    let Command::Focus(id, n) = bus.commands.try_recv().unwrap() else { panic!("no focus request") };
+    assert_eq!(id, fake.id);
+    assert_eq!(Some(n), daemon.incarnation(&fake.id));
     update(Some(Status { gpu_ms: Some(10.0), ..status }));
     update(Some(Status { gain: 3.0, ..status }));
     let (_, changed, _): Changes = signals.next().await.unwrap().body().deserialize()?;
     assert_eq!(changed.len(), 1);
     assert_eq!(f64::try_from(&changed["Gain"])?, 3.0);
-    update(None);
+    daemon.simulate_restart(&fake.id);
+    bus.last.cameras[0].status = Some(status);
+    bus.last.revision = bus.revision;
+    bus.next = Instant::now() + INTERVAL;
+    bus.publish(&mut daemon, std::iter::once(&fake));
+    assert!(bus.last.cameras[0].status.is_none());
     let (_, changed, _): Changes = signals.next().await.unwrap().body().deserialize()?;
     assert!(!bool::try_from(&changed["Active"])?);
     let mut removed = objects.receive_interfaces_removed().await?;
-    bus.updates.send(vec![]).unwrap();
+    let mut added = objects.receive_interfaces_added().await?;
+    // Hold the only slot across removal and the next scan.
+    let (tx, rx) = mpsc::sync_channel(1);
+    let live = std::mem::replace(&mut bus.updates, tx);
+    bus.updates.send(Default::default()).unwrap();
+    daemon.unregister(&fake.id);
+    bus.publish(&mut daemon, std::iter::empty());
+    register(&mut daemon, &fake.id);
+    camera.set_property("ManualExposureTime", 5678u32).await?;
+    manager.set_property("DefaultCamera", fake.id.as_str()).await?;
+    bus.apply(&mut daemon);
+    assert_eq!(daemon.camera(&fake.id).unwrap().manual(), Manual::default());
+    assert_eq!(bus.preferred, None);
+    rx.recv().unwrap();
+    bus.updates = live;
+    bus.publish(&mut daemon, std::iter::once(&fake));
+    removed.next().await.unwrap();
+    added.next().await.unwrap();
+    let replacement = Proxy::new(&client, service, path.as_str(), Camera::name()).await?;
+    assert_eq!(replacement.get_property::<u32>("ManualExposureTime").await?, 0);
+    assert!(manager.get_property::<String>("DefaultCamera").await?.is_empty());
+    replacement.set_property("ManualExposureTime", 1234u32).await?;
+    bus.apply(&mut daemon);
+    let saved = daemon.camera(&fake.id).unwrap().manual();
+    assert_eq!(saved.exposure_us, Some(1234));
+
+    // A same-scan rebind can inherit manual settings from the previous stream.
+    daemon.unregister(&fake.id);
+    register(&mut daemon, &fake.id);
+    daemon.camera(&fake.id).unwrap().set_manual(saved);
+    bus.publish(&mut daemon, std::iter::once(&fake));
+    removed.next().await.unwrap();
+    added.next().await.unwrap();
+    let rebound = objects.get_managed_objects().await?;
+    let props = &rebound[path][Camera::name().as_str()];
+    assert_eq!(u32::try_from(&props["ManualExposureTime"])?, 1234);
+
+    daemon.unregister(&fake.id);
+    bus.publish(&mut daemon, std::iter::empty());
     removed.next().await.unwrap();
     assert!(objects.get_managed_objects().await?.is_empty());
     assert!(manager.get_property::<String>("DefaultCamera").await?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn reconnect() {
+    async_io::block_on(future::or(recover(), async {
+        Timer::after(Duration::from_secs(12)).await;
+        panic!("D-Bus did not recover");
+    }))
+    .unwrap();
+}
+
+async fn recover() -> zbus::Result<()> {
+    let dir = std::env::temp_dir().join(format!("opencam-bus-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let address = format!("unix:path={}/bus", dir.display());
+    let (server, _) = private(&address);
+    let fake = description();
+    let mut daemon = Daemon::default();
+    register(&mut daemon, &fake.id);
+    let service = Manager::name();
+    let service = service.as_str();
+    let client = Builder::address(address.as_str())?.build().await?;
+    client.request_name(service).await?;
+    let addr = address.clone();
+    let brightness = dir.join("brightness");
+    std::fs::write(&brightness, "0\n").unwrap();
+    std::fs::write(dir.join("max_brightness"), "1\n").unwrap();
+    let mut bus = Bus::spawn(move || Builder::address(addr.as_str()), Some(Torch::fake(dir.clone()))).unwrap();
+    bus.publish(&mut daemon, std::iter::once(&fake));
+    Timer::after(Duration::from_millis(300)).await;
+    assert!(client.release_name(service).await?);
+    let mut server = Some(server);
+    for restart in [false, true] {
+        let client = Builder::address(address.as_str())?.build().await?;
+        let dbus = fdo::DBusProxy::new(&client).await?;
+        loop {
+            bus.apply(&mut daemon);
+            bus.publish(&mut daemon, std::iter::once(&fake));
+            if dbus.name_has_owner(service.try_into()?).await? {
+                let objects =
+                    fdo::ObjectManagerProxy::builder(&client).destination(service)?.path(ROOT)?.build().await?;
+                if !objects.get_managed_objects().await?.is_empty() {
+                    break;
+                }
+            }
+            Timer::after(Duration::from_millis(20)).await;
+        }
+        let manager = Proxy::new(&client, service, ROOT, service).await?;
+        let camera = Proxy::new(&client, service, path(&fake.id), Camera::name()).await?;
+        if restart {
+            assert_eq!(camera.get_property::<u32>("ManualExposureTime").await?, 1234);
+            assert_eq!(manager.get_property::<String>("DefaultCamera").await?, fake.id);
+            break;
+        }
+        manager.set_property("DefaultCamera", fake.id.as_str()).await?;
+        camera.set_property("ManualExposureTime", 1234u32).await?;
+        manager.set_property("Torch", 1.0).await?;
+        assert_eq!(std::fs::read_to_string(&brightness).unwrap(), "1\n");
+        bus.apply(&mut daemon);
+        drop(server.take());
+        // No camera events during this outage.
+        while std::fs::read_to_string(&brightness).unwrap() != "0\n" {
+            Timer::after(Duration::from_millis(20)).await;
+        }
+        server = Some(private(&address).0);
+    }
+    drop(server);
+    std::fs::remove_dir_all(dir).unwrap();
     Ok(())
 }

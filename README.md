@@ -44,7 +44,8 @@ This saves each frame as the sensor sent it (`.bin`), its settings (`.toml`) and
 for raw converters. It reports the time, sequence number and lost frames. `--device` takes
 a label or id from `list`. `--full` uses the largest sensor mode. Exposure and gain stay
 where the driver has them unless you set them, see `opencam-ctl --help`. The driver shortens
-an exposure that does not fit into the frame time.
+an exposure that does not fit into the frame time, and choosing the sensor mode can already
+do that.
 
 The `.dng` has no colour matrix, because none has been measured. Colours will look wrong.
 
@@ -67,8 +68,11 @@ Raw capture ran at 30 frames per second on every camera and also delivered the l
 Known limits:
 
 - The main camera of the A52 needs two seconds to start. Its driver sends about 2000 register
-  writes one by one. Closing it during that time holds up the other cameras.
+  writes one by one.
 - The ultrawide and macro cameras of the A52 share a receiver, so only one of them can run.
+- An app gets no error when its camera fails, for example because a driver hangs. Its picture
+  stands still until it opens the camera again. GStreamer's `pipewiresrc` has
+  `on-disconnect=error` for this, and D-Bus clients get a `Failed` signal.
 - In the dark the frame rate drops to 15 per second, also for apps that asked for 30.
 - opencam and libcamera cannot use the same phone's cameras at the same time. Whichever comes
   second gets an error.

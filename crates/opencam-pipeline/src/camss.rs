@@ -294,7 +294,7 @@ impl PipelineBackend for CamssBackend {
     }
 
     fn set_controls(&mut self, controls: &FrameControls) -> Result<FrameControls> {
-        let active = self.active.as_ref().ok_or_else(not_ready)?;
+        let active = self.active.as_mut().ok_or_else(not_ready)?;
         let sensor = active.sensor.as_ref().ok_or_else(not_ready)?;
         let mut taken = *controls;
         let set = |device: &Subdev, controls: &mut [(u32, &mut Option<i32>)]| -> Result<()> {
@@ -325,9 +325,19 @@ impl PipelineBackend for CamssBackend {
         )?;
         if shorter {
             set(sensor, &mut [(control::VBLANK, &mut taken.vblank)])?;
+            // An exposure that does not fit into the shorter frame was cut again.
+            if let Some(lines) = &mut taken.exposure_lines {
+                *lines = sensor.control(control::EXPOSURE)?.value;
+            }
         }
-        if let Some(lens) = &active.lens {
-            set(lens, &mut [(control::FOCUS_ABSOLUTE, &mut taken.focus)])?;
+        let moved = active.lens.as_ref().map(|lens| set(lens, &mut [(control::FOCUS_ABSOLUTE, &mut taken.focus)]));
+        if !matches!(moved, Some(Ok(()))) {
+            taken.focus = None;
+        }
+        if let Some(Err(e)) = moved {
+            // A picture without focus is worth more than none. The next stream tries again.
+            eprintln!("the focus motor failed, the lens stays where it is: {e}");
+            active.lens = None;
         }
         Ok(taken)
     }

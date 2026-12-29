@@ -182,12 +182,9 @@ impl Slot {
                 .signal_semaphores(&sync.signals);
             d.queue_submit(d.get_device_queue(gpu.family, 0), &[submit], self.fence).map_err(vk_err)?;
         }
-        if let Err(e) = sync.publish(gpu, frame.images, self.fence) {
-            // SAFETY: submission succeeded but we cannot publish its fence. Drain
-            // this exceptional path before giving the caller its buffers back.
-            unsafe { d.wait_for_fences(&[self.fence], true, u64::MAX) }.map_err(vk_err)?;
-            return Err(e);
-        }
+        // Both buffers stay with the ISP until `finish`, which asks the Vulkan fence. Without
+        // a published fence the caller only gets no wakeup from `poll_fd`.
+        let _ = sync.publish(gpu, frame.images, self.fence);
         Ok(sync)
     }
 

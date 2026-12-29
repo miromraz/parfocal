@@ -11,6 +11,11 @@ pub(super) struct Torch {
 }
 
 impl Torch {
+    #[cfg(test)]
+    pub fn fake(led: PathBuf) -> Self {
+        Self { led, owned: false }
+    }
+
     pub fn new(name: &str) -> Option<Self> {
         if Path::new(name).file_name()? != name {
             return None;
@@ -58,15 +63,19 @@ impl Torch {
         self.owned = level > 0;
         Ok(())
     }
-}
 
-impl Drop for Torch {
-    fn drop(&mut self) {
+    pub fn turn_off(&mut self) {
         if self.owned {
             if let Err(e) = self.set(0.0) {
                 eprintln!("opencamd: failed to turn off torch: {e}");
             }
         }
+    }
+}
+
+impl Drop for Torch {
+    fn drop(&mut self) {
+        self.turn_off();
     }
 }
 

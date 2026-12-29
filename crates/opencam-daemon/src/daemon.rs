@@ -13,6 +13,7 @@ pub trait CameraStream {
 }
 
 struct Camera<C> {
+    incarnation: u64,
     stream: C,
     resources: Vec<String>,
     mode: Option<Mode>,
@@ -22,11 +23,12 @@ struct Camera<C> {
 /// One owner per camera. PipeWire counts all links to its output as one subscription.
 pub struct Daemon<C: CameraStream> {
     cameras: HashMap<String, Camera<C>>,
+    serial: u64,
 }
 
 impl<C: CameraStream> Default for Daemon<C> {
     fn default() -> Self {
-        Self { cameras: HashMap::new() }
+        Self { cameras: HashMap::new(), serial: 0 }
     }
 }
 
@@ -36,7 +38,9 @@ impl<C: CameraStream> Daemon<C> {
         if self.cameras.contains_key(&id) {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
-        self.cameras.insert(id, Camera { stream, resources, mode: None, users: 0 });
+        self.serial += 1;
+        let camera = Camera { incarnation: self.serial, stream, resources, mode: None, users: 0 };
+        self.cameras.insert(id, camera);
         Ok(())
     }
 
@@ -47,6 +51,11 @@ impl<C: CameraStream> Daemon<C> {
                 camera.stream.stop();
             }
         }
+    }
+
+    /// Unique within this daemon, even if a camera returns with the same ID.
+    pub fn incarnation(&self, id: &str) -> Option<u64> {
+        self.cameras.get(id).map(|c| c.incarnation)
     }
 
     /// Access camera controls even while no client is streaming.
@@ -130,6 +139,14 @@ mod tests {
     use super::*;
     use crate::BufferOffer;
     use opencam_v4l2::{FourCc, PixelFormat};
+
+    #[cfg(feature = "dbus")]
+    impl Daemon<crate::SoftIspCamera> {
+        // A restart keeps the subscription while the camera has no readings.
+        pub(crate) fn simulate_restart(&mut self, id: &str) {
+            self.cameras.get_mut(id).unwrap().users = 1;
+        }
+    }
 
     #[derive(Default)]
     struct Mock {

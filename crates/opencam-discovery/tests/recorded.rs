@@ -202,6 +202,17 @@ fn broken_topologies_are_rejected() {
     assert!(parse(&format!("entity 1 0x0 0x0 {name}\n")).is_err(), "names need room for a NUL");
 }
 
+/// The daemon goes on without a missing file, so it has to be noticed here.
+#[test]
+fn every_named_tuning_file_exists() {
+    for entry in fs::read_dir(Path::new(DATA).join("platforms")).unwrap() {
+        let text = fs::read_to_string(entry.unwrap().path()).unwrap();
+        for name in text.lines().filter_map(|l| l.trim().strip_prefix("tuning = \"")?.split('"').next()) {
+            assert!(Path::new(DATA).join("tuning").join(name).is_file(), "{name}");
+        }
+    }
+}
+
 #[test]
 fn bad_profiles_are_rejected() {
     let module = "[[module]]\nsensor = \"a,b\"\n";
@@ -212,8 +223,7 @@ fn bad_profiles_are_rejected() {
         format!("{module}labl = \"typo\"\n"),
         format!("{module}board = \"b\"\nsoc = \"s\"\n"),
         format!("{module}{module}"),
-        format!("{module}rotation = 360\n"),
-        format!("{module}tuning = \"missing.toml\"\n"),
+        format!("{module}rotation = 45\n"),
         bridge.to_string(),
         format!("{named}{named}"),
         named.replace("hardware-isp", "magic"),

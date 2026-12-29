@@ -1,0 +1,4 @@
+# Only the brightness attribute of the LEDs in the shipped profiles.
+# Leave LEDs managed by 72-feedbackd.rules or 90-feedbackd.rules alone.
+ACTION=="add", SUBSYSTEM=="leds", KERNEL=="white:flash|white:torch", ENV{FEEDBACKD_TYPE}!="led", \
+  RUN+="/usr/bin/chgrp opencam-torch %S%p/brightness", RUN+="/usr/bin/chmod g+w %S%p/brightness"

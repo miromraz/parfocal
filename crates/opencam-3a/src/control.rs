@@ -30,9 +30,11 @@ pub struct Settings {
     pub focus: Option<i32>,
 }
 
-/// What the ISP has to apply to one frame.
+/// What the sensor and lens used for one frame, and what the ISP has to apply to it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Processing {
+    pub exposure: Exposure,
+    pub focus: Option<i32>,
     pub digital_gain: f32,
     pub white_balance: [f32; 3],
     pub colour_matrix: [[f32; 3]; 3],
@@ -54,8 +56,8 @@ pub struct Manual {
 /// Runs exposure, white balance and focus for one stream.
 ///
 /// For every finished frame, call `frame_done` and write what it returns at once, then
-/// process the frame with `processing`, then hand its statistics to `measured`. Writing
-/// at a fixed point in the frame keeps the sensor's delay constant.
+/// process the frame with `processing`, then hand that and its statistics to `measured`.
+/// Writing at a fixed point in the frame keeps the sensor's delay constant.
 pub struct ControlLoop {
     range: SensorRange,
     model: GainModel,
@@ -183,15 +185,6 @@ impl ControlLoop {
         self.want
     }
 
-    pub fn focus(&self) -> Option<i32> {
-        self.want_focus
-    }
-
-    /// Red, green and blue gains.
-    pub fn white_balance(&self) -> [f32; 3] {
-        self.gains
-    }
-
     pub fn set_manual(&mut self, manual: Manual) {
         self.manual = manual;
         // More than three stops only makes sense with manual exposure.
@@ -239,7 +232,9 @@ impl ControlLoop {
         let gain_code = if limits.min_gain == max_gain {
             min
         } else {
-            let gain = (self.want.total() / f64::from(lines)) as f32;
+            // A gain that the user chose stays as it is.
+            let filled = (self.want.total() / f64::from(lines)) as f32;
+            let gain = if self.manual.gain.is_some() { self.want.gain } else { filled };
             let code = self.model.raw_code(gain.min(max_gain));
             let step = f64::from(r.gain_step);
             let steps = ((code - f64::from(min)) / step).round();
@@ -266,7 +261,7 @@ impl ControlLoop {
     }
 
     /// The exposure that frame `sequence` was taken with.
-    pub fn used(&self, sequence: u32) -> Exposure {
+    fn used(&self, sequence: u32) -> Exposure {
         Exposure {
             lines: self.shown(sequence, self.delays.0).exposure_lines as u32,
             gain: self.model.gain(self.shown(sequence, self.delays.1).gain_code),
@@ -281,29 +276,37 @@ impl ControlLoop {
             return None;
         }
         self.written.push_back((sequence.into(), new));
-        // Up to four raw frames can still be waiting for the ISP.
+        // `processing` can ask for the four frames of a backlog.
         if self.written.len() > self.delays.0.max(self.delays.1) as usize + 4 + 1 {
             self.written.pop_front();
         }
         Some(new)
     }
 
+    /// Call this when the frame goes to the ISP, before many more settings are written.
     pub fn processing(&self, sequence: u32) -> Processing {
+        let exposure = self.used(sequence);
         // Fills in for whatever the sensor does not provide yet or cannot provide.
-        let missing = (self.want.total() / self.used(sequence).total()) as f32;
+        let missing = match self.manual.gain {
+            Some(_) => self.want.gain / exposure.gain,
+            None => (self.want.total() / exposure.total()) as f32,
+        };
         Processing {
+            exposure,
+            focus: self.shown(sequence, 1).focus,
             digital_gain: missing.clamp(1.0, Self::DIGITAL_GAIN),
             white_balance: self.gains,
             colour_matrix: self.matrix,
         }
     }
 
-    pub fn measured(&mut self, stats: &FrameStats) {
+    /// `used` is what `processing` returned for this frame.
+    pub fn measured(&mut self, stats: &FrameStats, used: &Processing) {
         let Some(mean) = stats.mean_luma() else {
             return;
         };
         if self.manual.exposure_us.is_none() && self.manual.gain.is_none() {
-            let new = self.exposure.update_mean(mean, self.used(stats.sequence));
+            let new = self.exposure.update_mean(mean, used.exposure);
             let change = (new.total() / self.want.total() - 1.0).abs();
             self.steady = if change < 0.1 { self.steady.saturating_add(1) } else { 0 };
             // `used` can mix settings of two writes while their delays differ, so do not
@@ -317,8 +320,7 @@ impl ControlLoop {
         if self.manual.white_balance.is_none() {
             self.gains = self.white_balance.update(stats).gains;
         }
-        let position = self.shown(stats.sequence, 1).focus;
-        if let (Some(focus), Some(position), None) = (&mut self.focus, position, self.manual.focus) {
+        if let (Some(focus), Some(position), None) = (&mut self.focus, used.focus, self.manual.focus) {
             if focus.ready(self.steady >= Self::FOCUS_AFTER) {
                 self.want_focus = focus.update(stats, position).or(self.want_focus);
             }
@@ -375,19 +377,20 @@ mod tests {
     /// Picture brightness after the ISP for each frame. Statistics arrive one frame late.
     fn run(control: &mut ControlLoop, sensor: &mut Sensor, scenes: impl Iterator<Item = f64>) -> Vec<f64> {
         let model = control.model;
-        let mut late: Option<FrameStats> = None;
+        let mut late: Option<(FrameStats, Processing)> = None;
         let start = sensor.history.len() as u32;
         let shown = scenes.zip(start..).map(|(scene, sequence)| {
             let raw = sensor.expose(scene, model);
             // `history` gains one entry per frame, so an entry pushed now shows `delay` frames later.
             let next = control.frame_done(sequence).unwrap_or(*sensor.history.last().unwrap());
             sensor.history.push(next);
-            let output = raw * f64::from(control.processing(sequence).digital_gain);
+            let used = control.processing(sequence);
+            let output = raw * f64::from(used.digital_gain);
             let mut luma_histogram = vec![0; 1024];
             luma_histogram[(raw * 1023.0).round() as usize] = 1000;
             let stats = FrameStats { sequence, luma_histogram, mean_rgb: [0.1, 0.2, 0.1], sharpness: 0.1 };
-            if let Some(stats) = late.replace(stats) {
-                control.measured(&stats);
+            if let Some((stats, used)) = late.replace((stats, used)) {
+                control.measured(&stats, &used);
             }
             output
         });
@@ -469,6 +472,30 @@ mod tests {
     }
 
     #[test]
+    fn a_manual_gain_stays_when_the_shutter_has_steps() {
+        let range = SensorRange { exposure_step: 4, ..RANGE };
+        let mut control = ControlLoop::new(range, Some(&tuning(2, 2)), FRAME_NS, None).unwrap();
+        control.set_manual(Manual { exposure_us: Some(50), gain: Some(1.0), ..Default::default() });
+        // 7 lines are wanted, and 4 are the nearest step below.
+        assert_eq!((control.initial().exposure_lines, control.initial().gain_code), (4, 0));
+        assert_eq!(control.processing(0).digital_gain, 1.0);
+    }
+
+    #[test]
+    fn a_slow_isp_does_not_change_what_a_frame_used() {
+        let mut control = ControlLoop::new(RANGE, Some(&tuning(2, 2)), FRAME_NS, None).unwrap();
+        let used = control.processing(0);
+        for sequence in 0..20 {
+            control.set_manual(Manual { gain: Some(8.0 - sequence as f32 * 0.3), ..Default::default() });
+            control.frame_done(sequence);
+        }
+        control.set_manual(Manual::default());
+        // Its brightness was right, so its exposure is the one to go back to.
+        control.measured(&stats(0, 16), &used);
+        assert_eq!(control.exposure(), used.exposure);
+    }
+
+    #[test]
     fn works_without_tuning_and_without_a_lens() {
         let range = SensorRange { focus: None, ..RANGE };
         let mut control = ControlLoop::new(range, None, FRAME_NS, None).unwrap();
@@ -510,10 +537,11 @@ mod tests {
             let coarse = steps.into_iter().rev().find(|&v| v <= s.gain_code).unwrap();
             let fine = s.gain_code * 64 / coarse;
             let raw = (0.16 * f64::from(lines * coarse * fine) / (6.0 * 256.0 * 64.0)).min(1.0);
-            seen.push(raw * f64::from(control.processing(sequence).digital_gain));
+            let used = control.processing(sequence);
+            seen.push(raw * f64::from(used.digital_gain));
             let mut luma_histogram = vec![0; 1024];
             luma_histogram[(raw * 1023.0).round() as usize] = 1000;
-            control.measured(&FrameStats { luma_histogram, ..stats(sequence, 0) });
+            control.measured(&FrameStats { luma_histogram, ..stats(sequence, 0) }, &used);
         }
         let tail = &seen[68..];
         assert!(tail.windows(2).all(|pair| (pair[0] - pair[1]).abs() < 0.001), "{tail:.6?}");
@@ -603,11 +631,11 @@ mod tests {
     fn empty_stats_keep_pending_exposure() {
         let mut control = ControlLoop::new(RANGE, Some(&tuning(2, 2)), FRAME_NS, None).unwrap();
         let start = control.exposure();
-        control.measured(&stats(0, 0));
+        control.measured(&stats(0, 0), &control.processing(0));
         let dark = control.exposure();
         assert!(dark.total() > start.total());
         control.frame_done(1);
-        control.measured(&FrameStats { luma_histogram: vec![0; 256], ..stats(1, 0) });
+        control.measured(&FrameStats { luma_histogram: vec![0; 256], ..stats(1, 0) }, &control.processing(1));
         assert_eq!(control.exposure(), dark);
     }
 
@@ -627,8 +655,8 @@ mod tests {
     fn triggered_focus_skips_the_wait() {
         let mut control = ControlLoop::new(RANGE, Some(&tuning(2, 2)), FRAME_NS, None).unwrap();
         control.trigger_focus();
-        control.measured(&stats(0, 12));
-        assert_eq!(control.focus(), Some(0));
+        control.measured(&stats(0, 12), &control.processing(0));
+        assert_eq!(control.initial().focus, Some(0));
     }
 
     #[test]
@@ -636,8 +664,9 @@ mod tests {
         let mut control = ControlLoop::new(RANGE, Some(&tuning(2, 2)), FRAME_NS, None).unwrap();
         for sequence in 0..30 {
             control.frame_done(sequence);
-            control.measured(&stats(sequence, if sequence % 2 == 0 { 12 } else { 24 }));
+            let used = control.processing(sequence);
+            control.measured(&stats(sequence, if sequence % 2 == 0 { 12 } else { 24 }), &used);
         }
-        assert_ne!(control.focus(), Some(1817));
+        assert_ne!(control.initial().focus, Some(1817));
     }
 }

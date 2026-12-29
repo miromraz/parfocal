@@ -123,7 +123,10 @@ pub fn run(out: &mut impl Write, args: &Args) -> Result<bool> {
         let interval = previous.map_or(0.0, |p| (frame.timestamp_ns - p.timestamp_ns) as f64 / 1e6);
         let short = frame.bytes_used < config.format.stride * config.format.height;
         let bad = frame.corrupt || short;
-        if count >= options.skip {
+        if short {
+            // The rest of the buffer belongs to an older frame.
+            writeln!(out, "frame {}: only {} bytes, not saved, DAMAGED", frame.sequence, frame.bytes_used)?;
+        } else if count >= options.skip {
             // SAFETY: the frame is complete, and the mapping ends before the buffer is queued again.
             let data = unsafe { buffers[frame.index as usize].map() }?;
             let raw = dng::Raw {

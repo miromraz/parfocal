@@ -42,6 +42,22 @@ wait_frame(){
     done
     return 1
 }
+# Remove just the idle node. It must come back on the same server.
+node(){
+    pw-dump | python3 -c '
+import json, sys
+for obj in json.load(sys.stdin):
+    if obj["type"] == "PipeWire:Interface:Node" and obj["info"]["props"].get("node.name") == "opencam.test":
+        print(obj["id"], obj["info"]["props"]["object.serial"])
+'
+}
+read -r id serial < <(node)
+pw-cli destroy "$id"
+for _ in {1..100}; do
+    if read -r _ replacement < <(node) && [[ $replacement != "$serial" ]]; then break; fi
+    sleep .02
+done
+[[ -n $replacement && $replacement != "$serial" ]] || { echo "idle node was not replaced"; exit 1; }
 pw-dump >nodes.json
 capture a 37 video/x-raw,format=NV12 &
 a=$!
@@ -69,7 +85,12 @@ wait "$dead" 2>/dev/null || true
 wait "$live"
 sleep .4
 # Inject a requeue failure. The old node must disappear before we connect again.
-gst-launch-1.0 -v pipewiresrc target-object=opencam.test ! video/x-raw,format=YUY2 ! identity silent=false ! fakesink >fault.log 2>&1 &
+disconnect=()
+if gst-inspect-1.0 pipewiresrc | grep -E '^[[:space:]]+on-disconnect[[:space:]]*:' >/dev/null; then
+    disconnect=(on-disconnect=error)
+fi
+timeout 9 gst-launch-1.0 -v pipewiresrc target-object=opencam.test "${disconnect[@]}" \
+    ! video/x-raw,format=YUY2 ! identity silent=false ! fakesink >fault.log 2>&1 &
 fault=$!
 wait_frame fault
 touch fail-next
@@ -79,8 +100,15 @@ for _ in {1..100}; do
 done
 grep -q 'test capture error' source.log
 rm fail-next
-kill "$fault" 2>/dev/null || true
-wait "$fault" || true
+if (( ${#disconnect[@]} )); then
+    rc=0
+    wait "$fault" || rc=$?
+    [[ $rc == 1 ]]
+    grep -q 'ERROR' fault.log
+else
+    kill "$fault" 2>/dev/null || true
+    wait "$fault" || true
+fi
 sleep .3
 pw-dump >recovered.json
 capture recovered 6 video/x-raw,format=YUY2
@@ -139,7 +167,8 @@ expected += ["AR24","AR24","YUYV","YUYV","XR24"]
 log = Path("source.log").read_text()
 print(log)
 assert re.findall(r'START (\w+)',log) == expected
-assert re.findall(r"dispatch: (.*)", log) == ["test: test capture error", "connection reset"]
+assert re.findall(r"dispatch: (.*)", log) == ["test: not connected", "test: test capture error", "connection reset"]
+assert re.findall(r"FAILED (.*)", log) == ["test"]
 stops = re.findall(r'STOP (\d+) (\d+) (\d+)',log)
 assert len(stops) == len(expected)
 for sent, released, retired in stops:

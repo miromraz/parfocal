@@ -10,6 +10,7 @@ use camera::Camera;
 use opencam_3a::Manual;
 use opencam_discovery::{Profiles, Roots};
 use std::{
+    collections::HashMap,
     io,
     os::{
         fd::{AsFd, BorrowedFd},
@@ -27,12 +28,14 @@ use zbus::{connection::Builder, fdo, object_server::Interface, Connection};
 
 const ROOT: &str = "/local/opencam/OpenCam1";
 const INTERVAL: Duration = Duration::from_millis(250);
+const RETRY: Duration = Duration::from_secs(2);
 const CAPACITY: usize = 32;
 
 enum Command {
-    Set(String, Manual),
-    Focus(String),
-    Prefer(String),
+    Set(String, u64, Manual),
+    Focus(String, u64),
+    Prefer(String, Option<u64>, u64),
+    Reconnect(SyncSender<Update>),
 }
 
 #[derive(Clone)]
@@ -52,7 +55,8 @@ impl Requests {
 
 struct Manager {
     requests: Requests,
-    cameras: Vec<String>,
+    cameras: HashMap<String, u64>,
+    revision: u64,
     preferred: String,
     torch: Arc<Mutex<Option<Torch>>>,
 }
@@ -70,10 +74,12 @@ impl Manager {
 
     #[zbus(property)]
     fn set_default_camera(&mut self, id: String) -> fdo::Result<()> {
-        if !id.is_empty() && !self.cameras.contains(&id) {
+        let incarnation = self.cameras.get(&id).copied();
+        if !id.is_empty() && incarnation.is_none() {
             return Err(fdo::Error::InvalidArgs("expected a camera Id or the empty string".into()));
         }
-        self.requests.send(Command::Prefer(id.clone()))?;
+        self.requests.send(Command::Prefer(id.clone(), incarnation, self.revision + 1))?;
+        self.revision += 1;
         self.preferred = id;
         Ok(())
     }
@@ -89,16 +95,37 @@ impl Manager {
     }
 }
 
-type Snapshot = Vec<(CameraDescription, Option<Status>)>;
+#[derive(Clone, PartialEq)]
+struct Reading {
+    description: CameraDescription,
+    incarnation: u64,
+    status: Option<Status>,
+    manual: Manual,
+}
+
+#[derive(Clone, Default, PartialEq)]
+struct Snapshot {
+    cameras: Vec<Reading>,
+    preferred: Option<u64>,
+    revision: u64,
+}
+
+#[derive(Default)]
+struct Update {
+    snapshot: Snapshot,
+    failures: Vec<(u64, String)>,
+}
 
 /// The end of the connection owned by the camera thread.
 pub struct Bus {
     wake: UnixDatagram,
     commands: Receiver<Command>,
-    updates: SyncSender<Snapshot>,
+    updates: SyncSender<Update>,
+    pending: Option<Update>,
     last: Snapshot,
     next: Instant,
-    preferred: String,
+    preferred: Option<u64>,
+    revision: u64,
     torch: Arc<Mutex<Option<Torch>>>,
 }
 
@@ -106,7 +133,7 @@ impl Bus {
     pub fn start(profiles: &Profiles) -> Option<Self> {
         let board = Roots::default().board_compatible().ok()?;
         let led = profiles.platform(&board).and_then(|p| p.flash_led.as_deref()).and_then(Torch::new);
-        match Builder::session().map_err(io::Error::other).and_then(|b| Self::spawn(b, led)) {
+        match Self::spawn(Builder::session, led) {
             Ok(bus) => Some(bus),
             Err(e) => {
                 eprintln!("opencamd: D-Bus unavailable: {e}");
@@ -115,63 +142,133 @@ impl Bus {
         }
     }
 
-    fn spawn(builder: Builder<'static>, led: Option<Torch>) -> io::Result<Self> {
+    fn spawn(
+        builder: impl Fn() -> zbus::Result<Builder<'static>> + Send + 'static,
+        led: Option<Torch>,
+    ) -> io::Result<Self> {
         let (wake, notify) = UnixDatagram::pair()?;
         wake.set_nonblocking(true)?;
         notify.set_nonblocking(true)?;
         let (tx, commands) = mpsc::sync_channel(CAPACITY);
-        let (updates, rx) = mpsc::sync_channel(1);
+        let (updates, mut rx) = mpsc::sync_channel(1);
         let torch = Arc::new(Mutex::new(led));
         let requests = Requests { commands: tx, wake: Arc::new(notify) };
-        let manager = Manager { requests, cameras: vec![], preferred: String::new(), torch: torch.clone() };
+        let led = torch.clone();
         thread::Builder::new().name("opencam-bus".into()).spawn(move || {
-            if let Err(e) = serve(builder, manager, rx) {
+            let mut delay = RETRY;
+            loop {
+                let manager = Manager {
+                    requests: requests.clone(),
+                    cameras: HashMap::new(),
+                    revision: 0,
+                    preferred: String::new(),
+                    torch: led.clone(),
+                };
+                let started = Instant::now();
+                let Err(e) = builder().and_then(|b| serve(b, manager, &rx)) else { return };
                 eprintln!("opencamd: D-Bus unavailable: {e}");
+                if let Some(torch) = led.lock().unwrap().as_mut() {
+                    torch.turn_off();
+                }
+                if started.elapsed() >= RETRY {
+                    delay = RETRY;
+                }
+                thread::sleep(delay);
+                delay = (delay * 2).min(Duration::from_secs(30));
+                // A fresh queue puts the new snapshot after all accepted writes.
+                let (tx, next) = mpsc::sync_channel(1);
+                if requests.commands.send(Command::Reconnect(tx)).is_err() {
+                    return;
+                }
+                let _ = requests.wake.send(&[1]);
+                rx = next;
             }
         })?;
-        Ok(Self { wake, commands, updates, last: vec![], next: Instant::now(), preferred: String::new(), torch })
+        Ok(Self {
+            wake,
+            commands,
+            updates,
+            pending: None,
+            last: Snapshot::default(),
+            next: Instant::now(),
+            preferred: None,
+            revision: 0,
+            torch,
+        })
     }
 
     pub fn poll_fd(&self) -> BorrowedFd<'_> {
         self.wake.as_fd()
     }
 
-    /// Drain requests before PipeWire can start a camera.
-    pub fn dispatch(&mut self, daemon: &mut Daemon<SoftIspCamera>, frontend: &PipeWireFrontend) {
+    fn apply(&mut self, daemon: &mut Daemon<SoftIspCamera>) -> bool {
         for _ in 0..CAPACITY {
             if self.wake.recv(&mut [0]).is_err() {
                 break;
             }
         }
-        let mut preference_changed = false;
+        let previous = self.preferred;
         for command in self.commands.try_iter().take(CAPACITY) {
             match command {
-                Command::Set(id, manual) => {
-                    if let Some(camera) = daemon.camera(&id) {
-                        camera.set_manual(manual);
-                    }
+                Command::Set(id, n, manual) if daemon.incarnation(&id) == Some(n) => {
+                    daemon.camera(&id).unwrap().set_manual(manual);
                 }
-                Command::Focus(id) => {
+                Command::Focus(id, n) if daemon.incarnation(&id) == Some(n) => {
                     if let Some(camera) = daemon.active(&id) {
                         camera.trigger_focus();
                     }
                 }
-                Command::Prefer(id) => {
-                    self.preferred = id;
-                    preference_changed = true;
+                Command::Prefer(id, n, revision) => {
+                    self.revision = revision;
+                    if daemon.incarnation(&id) == n {
+                        self.preferred = n;
+                    }
                 }
+                Command::Reconnect(updates) => {
+                    self.updates = updates;
+                    self.revision = 0;
+                    self.last = Snapshot::default();
+                    self.pending = None;
+                }
+                _ => {} // The camera was replaced.
             }
         }
-        if self.preferred.is_empty() && !preference_changed {
+        previous != self.preferred
+    }
+
+    /// Drain requests before PipeWire can start a camera.
+    pub fn dispatch(&mut self, daemon: &mut Daemon<SoftIspCamera>, frontend: &PipeWireFrontend) {
+        let changed = self.apply(daemon);
+        if !changed && self.preferred.is_none() {
             return;
         }
         // Also covers nodes recreated after a server restart or a capture failure.
         for (id, stream) in frontend.streams() {
-            let priority = if id == self.preferred { "1100" } else { "0" };
+            let selected = self.preferred.is_some() && self.preferred == daemon.incarnation(id);
+            let priority = if selected { "1100" } else { "0" };
             if stream.properties().get("priority.session").unwrap_or("0") != priority {
                 let props = pipewire::properties::properties! { "priority.session" => priority };
                 // SAFETY: both the stream and the dictionary live across this synchronous call.
                 unsafe { pipewire::sys::pw_stream_update_properties(stream.as_raw_ptr(), &props.as_raw().dict) };
+            }
+        }
+    }
+
+    /// Report a terminal failure even if the camera never became active.
+    pub fn failed(&mut self, id: &str, reason: &str) {
+        if let Some(camera) = self.last.cameras.iter().find(|c| c.description.id == id) {
+            let update = self.pending.get_or_insert_with(|| Update { snapshot: self.last.clone(), failures: vec![] });
+            if update.failures.len() < CAPACITY {
+                update.failures.push((camera.incarnation, reason.into()));
+            }
+            self.flush();
+        }
+    }
+
+    fn flush(&mut self) {
+        if let Some(update) = self.pending.take() {
+            if let Err(mpsc::TrySendError::Full(update)) = self.updates.try_send(update) {
+                self.pending = Some(update);
             }
         }
     }
@@ -184,23 +281,35 @@ impl Bus {
     ) {
         let now = Instant::now();
         if now < self.next
+            && self.last.revision == self.revision
             && cameras
                 .clone()
-                .map(|c| (&c.id, daemon.active(&c.id).is_some()))
-                .eq(self.last.iter().map(|(c, status)| (&c.id, status.is_some())))
+                .map(|c| (daemon.incarnation(&c.id), daemon.active(&c.id).and_then(|s| s.status()).is_some()))
+                .eq(self.last.cameras.iter().map(|c| (Some(c.incarnation), c.status.is_some())))
         {
+            self.flush();
             return;
         }
-        let snapshot: Snapshot = cameras.map(|c| (c.clone(), daemon.active(&c.id).and_then(|s| s.status()))).collect();
-        if !self.preferred.is_empty() && !snapshot.iter().any(|(c, _)| c.id == self.preferred) {
-            self.preferred.clear();
+        let cameras: Vec<_> = cameras
+            .filter_map(|c| {
+                let incarnation = daemon.incarnation(&c.id)?;
+                Some(Reading {
+                    description: c.clone(),
+                    incarnation,
+                    status: daemon.active(&c.id).and_then(|s| s.status()),
+                    manual: daemon.camera(&c.id)?.manual(),
+                })
+            })
+            .collect();
+        if !cameras.iter().any(|c| Some(c.incarnation) == self.preferred) {
+            self.preferred = None;
         }
+        let snapshot = Snapshot { cameras, preferred: self.preferred, revision: self.revision };
         if snapshot != self.last {
-            if let Err(mpsc::TrySendError::Full(_)) = self.updates.try_send(snapshot.clone()) {
-                return;
-            }
+            self.pending.get_or_insert_default().snapshot = snapshot.clone();
             self.last = snapshot;
         }
+        self.flush();
         self.next = now + INTERVAL;
     }
 }
@@ -221,55 +330,87 @@ fn path(id: &str) -> String {
     path
 }
 
-fn serve(builder: Builder<'_>, manager: Manager, updates: Receiver<Snapshot>) -> zbus::Result<()> {
+fn serve(builder: Builder<'_>, manager: Manager, updates: &Receiver<Update>) -> zbus::Result<()> {
     let requests = manager.requests.clone();
     let builder = builder
         .serve_at(ROOT, fdo::ObjectManager)?
         .serve_at(ROOT, manager)?
         .allow_name_replacements(false)
         .replace_existing_names(false)
+        .method_timeout(RETRY)
         .name(Manager::name().to_string())?;
     // zbus runs its own executor for requests while we wait for new readings.
     let connection = async_io::block_on(builder.build())?;
-    let mut published = vec![];
-    for snapshot in updates {
-        async_io::block_on(sync(&connection, &requests, &published, &snapshot))?;
-        published = snapshot;
+    let proxy = async_io::block_on(fdo::DBusProxy::new(&connection))?;
+    let mut published = Snapshot::default();
+    let mut check = Instant::now() + RETRY;
+    loop {
+        match updates.recv_timeout(check.saturating_duration_since(Instant::now())) {
+            Ok(Update { snapshot, failures }) => {
+                async_io::block_on(sync(&connection, &requests, &published, &snapshot, failures))?;
+                published = snapshot;
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        // An idle camera may never send another update.
+        if Instant::now() >= check {
+            async_io::block_on(proxy.get_id())?;
+            check = Instant::now() + RETRY;
+        }
     }
-    Ok(())
 }
 
-async fn sync(connection: &Connection, requests: &Requests, old: &Snapshot, new: &Snapshot) -> zbus::Result<()> {
+async fn sync(
+    connection: &Connection,
+    requests: &Requests,
+    old: &Snapshot,
+    new: &Snapshot,
+    failures: Vec<(u64, String)>,
+) -> zbus::Result<()> {
     let server = connection.object_server();
-    if old.iter().map(|(c, _)| &c.id).ne(new.iter().map(|(c, _)| &c.id)) {
+    let changed = old.cameras.iter().map(|c| c.incarnation).ne(new.cameras.iter().map(|c| c.incarnation));
+    if changed || old.revision != new.revision {
         let manager = server.interface::<_, Manager>(ROOT).await?;
         let mut m = manager.get_mut().await;
-        m.cameras = new.iter().map(|(c, _)| c.id.clone()).collect();
-        if !m.preferred.is_empty() && !m.cameras.contains(&m.preferred) {
-            m.preferred.clear();
-            m.default_camera_changed(manager.signal_emitter()).await?;
+        m.cameras = new.cameras.iter().map(|c| (c.description.id.clone(), c.incarnation)).collect();
+        // Reconcile rejected preferences without undoing a later Set still in the queue.
+        if m.revision == new.revision {
+            let selected = new.cameras.iter().find(|c| Some(c.incarnation) == new.preferred);
+            let id = selected.map(|c| c.description.id.as_str()).unwrap_or_default();
+            if m.preferred != id {
+                m.preferred = id.into();
+                m.default_camera_changed(manager.signal_emitter()).await?;
+            }
         }
     }
-    for (camera, _) in old {
-        if !new.iter().any(|(c, _)| c == camera) {
-            server.remove::<Camera, _>(path(&camera.id)).await?;
+    for camera in &old.cameras {
+        if !new.cameras.iter().any(|c| c.incarnation == camera.incarnation) {
+            server.remove::<Camera, _>(path(&camera.description.id)).await?;
         }
     }
-    for (description, status) in new {
-        let path = path(&description.id);
-        if let Some((_, previous)) = old.iter().find(|(c, _)| c == description) {
-            if previous != status {
+    for current in &new.cameras {
+        let path = path(&current.description.id);
+        if let Some(previous) = old.cameras.iter().find(|c| c.incarnation == current.incarnation) {
+            if previous.status != current.status {
                 let camera = server.interface::<_, Camera>(path).await?;
-                camera.get_mut().await.update(*status, camera.signal_emitter()).await?;
+                camera.get_mut().await.update(current.status, camera.signal_emitter()).await?;
             }
         } else {
             let camera = Camera {
-                description: description.clone(),
+                description: current.description.clone(),
+                incarnation: current.incarnation,
                 requests: requests.clone(),
-                manual: Manual::default(),
-                status: *status,
+                manual: current.manual,
+                status: current.status,
             };
             server.at(path, camera).await?;
+        }
+    }
+    for (n, reason) in failures {
+        if let Some(c) = new.cameras.iter().find(|c| c.incarnation == n) {
+            let camera = server.interface::<_, Camera>(path(&c.description.id)).await?;
+            Camera::failed(camera.signal_emitter(), &reason).await?;
         }
     }
     Ok(())
