@@ -1,7 +1,7 @@
 //! One camera from sensor to finished picture: CAMSS, the Vulkan ISP and the 3A loop.
 
-use crate::{CameraStream, Mode};
-use opencam_3a::{ControlLoop, Exposure, Manual, Processing, SensorRange, Settings, Tuning};
+use crate::{CameraStream, Controls, Mode, Part, SAME_APP};
+use opencam_3a::{ControlLoop, Exposure, FocusState, Manual, Processing, Reached, SensorRange, Settings, Tuning};
 use opencam_discovery::{Camera, MediaGraph};
 use opencam_pipeline::{
     camss::{CamssBackend, CamssDevice},
@@ -29,6 +29,11 @@ const RAW_BUFFERS: u32 = 4;
 const OUTPUT_BUFFERS: u32 = 8;
 /// In the dark, frames may take this long.
 const SLOW_FRAME_NS: f64 = 1e9 / 15.0;
+/// 1080p in the steps of 16 lines that video encoders work in. Recorders ask for it, and
+/// they need a steady frame rate.
+const VIDEO: (u32, u32) = (1920, 1088);
+/// The ISP cannot measure less than this.
+const METER: (u32, u32) = (32, 32);
 /// Without a good frame for this long, the stream is restarted.
 const STALLED: Duration = Duration::from_secs(2);
 /// The GPU needs a tenth of this for the largest picture.
@@ -76,6 +81,8 @@ pub struct Status {
     pub gain: f32,
     pub white_balance: [f32; 3],
     pub focus: Option<i32>,
+    /// `None` without automatic focus.
+    pub focus_state: Option<FocusState>,
     pub gpu_ms: Option<f64>,
 }
 
@@ -86,8 +93,16 @@ pub struct SoftIspCamera {
     camera: Camera,
     tuning: Option<Tuning>,
     manual: Manual,
-    /// Exposure of the last stream and its line time, a good start for the next one.
-    exposure: Option<(Exposure, f64)>,
+    controls: Controls,
+    /// The largest raw size, which gives the shape of the coordinates in `controls`.
+    area: (u32, u32),
+    /// What the last stream found out and its line time, a good start for the next one.
+    reached: Option<(Reached, f64)>,
+    stopped: Option<Instant>,
+    /// The last exposure was a choice of an app or the user.
+    manual_exposure: bool,
+    /// A focus request that came while no control loop was there.
+    focus_wanted: bool,
     running: Option<Running>,
     /// Waits for a start that was cancelled, and closes the hardware after it.
     leaving: Option<JoinHandle<()>>,
@@ -109,8 +124,6 @@ struct Running<C = CamssBackend, I = VulkanIsp> {
     processing: VecDeque<Submitted>,
     /// How the last finished frame was taken.
     used: Option<Processing>,
-    /// A focus request that came while capture was starting.
-    focus_wanted: bool,
     last_frame: Instant,
     restarts: u32,
     /// The sensor counts from 0 after a restart. Clients see one continuous count.
@@ -136,13 +149,38 @@ struct Parts<C, I> {
 struct Started {
     control: ControlLoop,
     line_ns: f64,
+    /// Width and height of the raw image.
+    raw: (u32, u32),
+    /// The part of it to show, and the part to measure instead of all that.
+    aim: Option<(Rect, Option<Rect>)>,
     /// Bytes of a complete raw image.
     size: u32,
 }
 
 impl SoftIspCamera {
-    pub fn new(device: Rc<SharedDevice>, graph: Arc<MediaGraph>, camera: Camera, tuning: Option<Tuning>) -> Self {
-        Self { device, graph, camera, tuning, manual: Manual::default(), exposure: None, running: None, leaving: None }
+    /// `area` is the largest raw size.
+    pub fn new(
+        device: Rc<SharedDevice>,
+        graph: Arc<MediaGraph>,
+        camera: Camera,
+        tuning: Option<Tuning>,
+        area: (u32, u32),
+    ) -> Self {
+        Self {
+            device,
+            graph,
+            camera,
+            tuning,
+            manual: Manual::default(),
+            controls: Controls::default(),
+            area,
+            reached: None,
+            stopped: None,
+            manual_exposure: false,
+            focus_wanted: false,
+            running: None,
+            leaving: None,
+        }
     }
 
     pub fn manual(&self) -> Manual {
@@ -151,9 +189,14 @@ impl SoftIspCamera {
 
     pub fn set_manual(&mut self, manual: Manual) {
         self.manual = manual;
+        let all = self.wanted();
         if let Some(r) = &mut self.running {
-            r.control(|c| c.set_manual(manual));
+            r.control(|c| c.set_manual(all));
         }
+    }
+
+    fn wanted(&self) -> Manual {
+        merge(self.manual, self.controls)
     }
 
     /// `None` until the first frame after each start.
@@ -165,14 +208,21 @@ impl SoftIspCamera {
             gain: used.exposure.gain * used.digital_gain,
             white_balance: used.white_balance,
             focus: used.focus,
+            focus_state: started.control.focus_state().filter(|_| used.focus.is_some()),
             gpu_ms: isp.last_gpu_ms(),
         })
     }
 
     pub fn trigger_focus(&mut self) {
-        if let Some(r) = &mut self.running {
-            r.focus_wanted = r.parts.is_none();
-            r.control(ControlLoop::trigger_focus);
+        match self.running.as_mut().and_then(|r| r.parts.as_mut()) {
+            Some(parts) => parts.started.control.trigger_focus(),
+            None => {
+                self.focus_wanted = true;
+                // Whatever happens to that request, an older result no longer fits.
+                if let Some((reached, _)) = &mut self.reached {
+                    reached.focus = None;
+                }
+            }
         }
     }
 
@@ -190,11 +240,15 @@ impl SoftIspCamera {
         if let Some(worker) = r.worker.take_if(|w| w.is_finished()) {
             r.parts = Some(join(worker)?);
             r.last_frame = Instant::now();
-            r.control(|c| c.set_manual(self.manual));
-            if mem::take(&mut r.focus_wanted) {
+            self.aim()?;
+            let all = self.wanted();
+            let Some(r) = &mut self.running else { return Ok(vec![]) };
+            r.control(|c| c.set_manual(all));
+            if mem::take(&mut self.focus_wanted) {
                 r.control(ControlLoop::trigger_focus);
             }
         }
+        let Some(r) = &mut self.running else { return Ok(vec![]) };
         let mut finished = vec![];
         let failure = match r.advance(self.tuning.as_ref(), &mut finished) {
             Ok(()) if r.worker.is_some() || r.last_frame.elapsed() < STALLED => return Ok(finished),
@@ -223,7 +277,7 @@ impl SoftIspCamera {
         }
         // A restart that still runs is as good as another one.
         if let Some(Parts { isp, mut capture, started }) = r.parts.take() {
-            self.exposure = Some((started.control.exposure(), started.line_ns));
+            self.reached = Some((started.control.reached(), started.line_ns));
             r.first_sequence = r.next_sequence;
             r.used = None;
             let job = self.job(r.mode, r.cancelled.clone());
@@ -236,16 +290,51 @@ impl SoftIspCamera {
         Ok(())
     }
 
+    /// Point the ISP at the part of the raw image that the app wants.
+    fn aim(&mut self) -> io::Result<()> {
+        let Some(Running { mode, parts: Some(Parts { isp, started, .. }), .. }) = &mut self.running else {
+            return Ok(());
+        };
+        let (raw, target) = (started.raw, (mode.format.width, mode.format.height));
+        let shown = view(self.controls.crop, raw, target);
+        let app = view(self.controls.crop, self.area, target);
+        let aim = Some((shown, self.controls.window.map(|w| meter(w, (app, self.area), (shown, raw)))));
+        if started.aim == aim {
+            return Ok(());
+        }
+        started.aim = aim;
+        started.control.view_changed();
+        isp.set_crop(Some(shown))
+    }
+
     fn job(&self, mode: Mode, cancelled: Arc<AtomicBool>) -> Job {
         Job {
             graph: self.graph.clone(),
             camera: self.camera.clone(),
             tuning: self.tuning.clone(),
-            manual: self.manual,
-            exposure: self.exposure,
+            manual: self.wanted(),
+            reached: self.reached,
             mode,
             cancelled,
         }
+    }
+}
+
+/// The user's settings, and those of the app where the user has none.
+fn merge(user: Manual, app: Controls) -> Manual {
+    // Over D-Bus, one manual value freezes the other, also for apps.
+    let frozen = user.exposure_us.is_some() || user.gain.is_some();
+    let (exposure_us, gain) = if frozen { (user.exposure_us, user.gain) } else { (app.exposure_us, app.gain) };
+    let compensation = Some(user.exposure_compensation).filter(|v| *v != 0.0);
+    Manual {
+        exposure_us,
+        gain,
+        exposure_compensation: compensation.unwrap_or(app.exposure_compensation),
+        lock_time: frozen || app.lock_time,
+        lock_gain: frozen || app.lock_gain,
+        spot: app.window.is_some(),
+        focus_once: app.focus_once,
+        ..user
     }
 }
 
@@ -259,7 +348,7 @@ struct Job {
     camera: Camera,
     tuning: Option<Tuning>,
     manual: Manual,
-    exposure: Option<(Exposure, f64)>,
+    reached: Option<(Reached, f64)>,
     mode: Mode,
     cancelled: Arc<AtomicBool>,
 }
@@ -313,17 +402,18 @@ fn capture(backend: &mut CamssBackend, isp: &mut VulkanIsp, job: &Job) -> io::Re
     let range = sensor_range(&config, &state).ok_or_else(|| io::Error::other("the sensor timing is unknown"))?;
     let frame_ns = 1e9 * f64::from(mode.fps.1) / f64::from(mode.fps.0);
     // Another mode can have another line time.
-    let start = job
-        .exposure
-        .map(|(e, line_ns)| Exposure { lines: (f64::from(e.lines) * line_ns / range.line_ns) as u32, gain: e.gain });
-    let mut control = ControlLoop::new(range, job.tuning.as_ref(), (frame_ns, SLOW_FRAME_NS.max(frame_ns)), start)
+    let start = job.reached.map(|(r, line_ns)| {
+        let lines = (f64::from(r.exposure.lines) * line_ns / range.line_ns) as u32;
+        Reached { exposure: Exposure { lines, ..r.exposure }, ..r }
+    });
+    let slowest = if min_size == VIDEO { frame_ns } else { SLOW_FRAME_NS.max(frame_ns) };
+    let mut control = ControlLoop::new(range, job.tuning.as_ref(), (frame_ns, slowest), start)
         .ok_or_else(|| io::Error::other("the sensor's control ranges make no sense"))?;
     control.set_manual(job.manual);
 
     let buffers = backend.allocate_dmabufs(RAW_BUFFERS).map_err(io::Error::other)?;
     let count = buffers.len() as u32;
     isp.import_raw(buffers, config.format, bayer)?;
-    isp.set_crop(Some(centre(config.format.width, config.format.height, min_size)))?;
     isp.set_lens_shading(job.tuning.as_ref().and_then(|t| t.lens_shading.as_ref()))?;
     // The last program may have left some digital gain. The driver's default is none.
     let digital_gain = state.digital_gain.map(|g| g.default);
@@ -337,7 +427,8 @@ fn capture(backend: &mut CamssBackend, isp: &mut VulkanIsp, job: &Job) -> io::Re
     job.check()?;
     backend.start().map_err(io::Error::other)?;
     let size = config.format.stride * config.format.height;
-    Ok(Started { control, line_ns: range.line_ns, size })
+    let raw = (config.format.width, config.format.height);
+    Ok(Started { control, line_ns: range.line_ns, raw, aim: None, size })
 }
 
 fn sensor_range(config: &StreamConfig, state: &SensorState) -> Option<SensorRange> {
@@ -377,15 +468,19 @@ fn settings(taken: &FrameControls, asked: Settings) -> Settings {
     }
 }
 
+/// The raw size for still pictures.
+pub fn largest(raw: &[(u32, u32)]) -> Option<(u32, u32)> {
+    // Larger readouts only add noise and take a third of a second in the ISP.
+    const MAX_PIXELS: u32 = 20_000_000;
+    raw.iter().copied().filter(|r| (1..=MAX_PIXELS).contains(&r.0.saturating_mul(r.1))).max_by_key(|r| r.0 * r.1)
+}
+
 /// Picture sizes to offer for a sensor with these raw sizes, the usual ones first.
 pub fn output_modes(raw: &[(u32, u32)]) -> Vec<Mode> {
     // Every width is a multiple of 64, which GPUs want for lines in shared memory.
-    const COMMON: [(u32, u32); 5] = [(1920, 1080), (1280, 720), (1600, 1200), (1280, 960), (640, 480)];
-    // Larger readouts only add noise and take a third of a second in the ISP.
-    const MAX_PIXELS: u32 = 20_000_000;
+    const COMMON: [(u32, u32); 6] = [(1920, 1080), VIDEO, (1280, 720), (1600, 1200), (1280, 960), (640, 480)];
     let fits = |&(w, h): &(u32, u32)| raw.iter().any(|r| r.0 >= w && r.1 >= h);
-    let largest = raw.iter().filter(|r| (1..=MAX_PIXELS).contains(&r.0.saturating_mul(r.1))).max_by_key(|r| r.0 * r.1);
-    let still = largest.map(|&(w, h)| (w & !63, (h * (w & !63) / w) & !1)).filter(|s| !COMMON.contains(s));
+    let still = largest(raw).map(|(w, h)| (w & !63, (h * (w & !63) / w) & !1)).filter(|s| !COMMON.contains(s));
     let sizes = COMMON.into_iter().filter(fits).map(|size| (size, 30)).chain(still.map(|size| (size, 15)));
     sizes
         .flat_map(|((width, height), fps)| {
@@ -402,6 +497,52 @@ fn centre(width: u32, height: u32, target: (u32, u32)) -> Rect {
     let (cut_w, cut_h) = if w * th > h * tw { (h * tw / th, h) } else { (w, w * th / tw) };
     let (cut_w, cut_h) = (cut_w as u32 & !1, cut_h as u32 & !1);
     Rect { left: ((width - cut_w) / 2) as i32, top: ((height - cut_h) / 2) as i32, width: cut_w, height: cut_h }
+}
+
+/// `part` of an image, not below `min`, moved as needed to be inside. It grows on all sides.
+fn pixels(part: Part, (width, height): (u32, u32), min: (u32, u32)) -> Rect {
+    let span = |start: f64, given: f64, all: u32, min: u32| {
+        let length = ((given * f64::from(all)).round() as u32).max(min).min(all) & !1;
+        let middle = (start + given / 2.0) * f64::from(all);
+        (((middle - f64::from(length) / 2.0).round().max(0.0) as u32).min(all - length), length)
+    };
+    let (left, width) = span(part[0], part[2], width, min.0);
+    let (top, height) = span(part[1], part[3], height, min.1);
+    Rect { left: left as i32, top: top as i32, width, height }
+}
+
+/// `r` moved into `outer`, and cut only if it is larger.
+fn inside(r: Rect, outer: Rect) -> Rect {
+    let (width, height) = (r.width.min(outer.width), r.height.min(outer.height));
+    Rect {
+        left: r.left.clamp(outer.left, outer.left + (outer.width - width) as i32),
+        top: r.top.clamp(outer.top, outer.top + (outer.height - height) as i32),
+        width,
+        height,
+    }
+}
+
+/// The part of the raw image that fills an output of size `target`.
+fn view(crop: Option<Part>, raw: (u32, u32), target: (u32, u32)) -> Rect {
+    // The ISP enlarges up to 16 times.
+    let least = (target.0.div_ceil(15), target.1.div_ceil(15));
+    let part = pixels(crop.unwrap_or([0.0, 0.0, 1.0, 1.0]), raw, least);
+    let cut = centre(part.width, part.height, target);
+    Rect { left: part.left + cut.left, top: part.top + cut.top, ..cut }
+}
+
+/// Where to measure in the raw image for a window that an app chose. The app shows `app`, a
+/// part of the largest raw size, and measures its windows there. This readout can have
+/// another shape and show less of the scene, but its part `shown` fills the same picture.
+fn meter(window: Part, (app, area): (Rect, (u32, u32)), (shown, raw): (Rect, (u32, u32))) -> Rect {
+    let side = |start: f64, length: f64, area: u32, app: (i32, u32), shown: (i32, u32), raw: u32| {
+        let scale = f64::from(shown.1) / f64::from(app.1);
+        let start = f64::from(shown.0) + (start * f64::from(area) - f64::from(app.0)) * scale;
+        (start / f64::from(raw), length * f64::from(area) * scale / f64::from(raw))
+    };
+    let (x, w) = side(window[0], window[2], area.0, (app.left, app.width), (shown.left, shown.width), raw.0);
+    let (y, h) = side(window[1], window[3], area.1, (app.top, app.height), (shown.top, shown.height), raw.1);
+    inside(pixels([x, y, w, h], raw, METER), shown)
 }
 
 impl<C, I> Running<C, I> {
@@ -451,6 +592,7 @@ impl<C: PipelineBackend, I: SoftIsp<Error = io::Error> + Send + 'static> Running
                 white_balance: used.white_balance,
                 colour_matrix: used.colour_matrix,
                 demosaic: Demosaic::Bilinear,
+                meter: started.aim.and_then(|(_, meter)| meter),
             };
             isp.submit(frame.sequence, frame.index, output, &params)?;
             self.free.pop_front();
@@ -493,8 +635,8 @@ impl<C: PipelineBackend, I: SoftIsp<Error = io::Error> + Send + 'static> Running
         Ok(())
     }
 
-    /// Close the hardware. Returns the last exposure and its line time.
-    fn close(self) -> (Option<(Exposure, f64)>, io::Result<()>) {
+    /// Close the hardware. Returns what the control loop found out and the line time.
+    fn close(self) -> (Option<(Reached, f64)>, io::Result<()>) {
         let Some(Parts { isp, mut capture, started }) = self.parts else { return (None, Ok(())) };
         let stopped = capture.teardown().map_err(io::Error::other);
         if !self.processing.is_empty() {
@@ -502,7 +644,7 @@ impl<C: PipelineBackend, I: SoftIsp<Error = io::Error> + Send + 'static> Running
             // holds on to all buffers of that work.
             let _ = thread::Builder::new().name("opencam-gpu".into()).spawn(move || drop(isp));
         }
-        (Some((started.control.exposure(), started.line_ns)), stopped)
+        (Some((started.control.reached(), started.line_ns)), stopped)
     }
 }
 
@@ -514,6 +656,11 @@ fn requeue(capture: &mut impl PipelineBackend, frame: &Frame) -> io::Result<()> 
 impl CameraStream for SoftIspCamera {
     fn start(&mut self, mode: Mode) -> io::Result<()> {
         self.stop();
+        // Later, the scene is another one, but the light may be the same.
+        if self.stopped.is_some_and(|at| at.elapsed() > SAME_APP) {
+            let automatic = self.reached.filter(|_| !self.manual_exposure);
+            self.reached = automatic.map(|(r, line_ns)| (r.exposure.into(), line_ns));
+        }
         let mut isp = VulkanIsp::new()?;
         let outputs = isp.allocate_output(OUTPUT_BUFFERS, mode.format)?;
         let cancelled = Arc::<AtomicBool>::default();
@@ -534,7 +681,6 @@ impl CameraStream for SoftIspCamera {
             outputs,
             processing: VecDeque::new(),
             used: None,
-            focus_wanted: false,
             last_frame: Instant::now(),
             restarts: 0,
             first_sequence: 0,
@@ -557,8 +703,22 @@ impl CameraStream for SoftIspCamera {
         Ok(())
     }
 
+    fn control(&mut self, controls: Controls, focus: bool) {
+        self.controls = controls;
+        self.set_manual(self.manual);
+        if let Err(e) = self.aim() {
+            eprintln!("{}: zoom: {e}", self.camera.id);
+        }
+        if focus {
+            self.trigger_focus();
+        }
+    }
+
     fn stop(&mut self) {
         let Some(mut r) = self.running.take() else { return };
+        (self.stopped, self.focus_wanted) = (Some(Instant::now()), false);
+        let used = self.wanted();
+        self.manual_exposure = used.exposure_us.is_some() || used.gain.is_some();
         r.cancelled.store(true, Ordering::Relaxed);
         if let Some(worker) = r.worker.take() {
             // The driver can take two seconds to return. Dropping what the start made
@@ -568,8 +728,8 @@ impl CameraStream for SoftIspCamera {
             return;
         }
         let drained = r.drain();
-        let (exposure, stopped) = r.close();
-        self.exposure = exposure.or(self.exposure);
+        let (reached, stopped) = r.close();
+        self.reached = reached.or(self.reached);
         if let Err(e) = drained.and(stopped) {
             eprintln!("{}: while stopping: {e}", self.camera.id);
         }
@@ -600,10 +760,82 @@ mod tests {
             output_modes(raw).iter().step_by(3).map(|m| (m.format.width, m.format.height)).collect()
         };
         let s5kgw1p = sizes(&[(4624, 3468), (2000, 1128), (9248, 6936)]);
-        assert_eq!(s5kgw1p, [(1920, 1080), (1280, 720), (1600, 1200), (1280, 960), (640, 480), (4608, 3456)]);
+        assert_eq!(s5kgw1p, [(1920, 1080), VIDEO, (1280, 720), (1600, 1200), (1280, 960), (640, 480), (4608, 3456)]);
         assert_eq!(sizes(&[(1296, 972)]), [(1280, 720), (1280, 960), (640, 480)]);
         assert_eq!(sizes(&[]), []);
         assert_eq!(sizes(&[(0, 480), (640, 0)]), []);
+    }
+
+    #[test]
+    fn the_user_wins_over_apps() {
+        let app = Controls { gain: Some(8.0), lock_gain: true, exposure_compensation: 1.0, ..Default::default() };
+        let one_axis = merge(Manual::default(), app);
+        assert_eq!((one_axis.gain, one_axis.lock_gain, one_axis.lock_time), (Some(8.0), true, false));
+        let user = Manual { exposure_us: Some(5000), ..Default::default() };
+        let frozen = merge(user, app);
+        assert_eq!((frozen.exposure_us, frozen.gain), (Some(5000), None));
+        assert!(frozen.lock_time && frozen.lock_gain);
+    }
+
+    #[test]
+    fn zoom_stays_inside_the_raw_image() {
+        let raw = (4624, 3468);
+        let whole = view(None, raw, (1920, 1080));
+        assert_eq!((whole.left, whole.width, whole.height), (0, 4624, 2600));
+        let twice = view(Some([0.25, 0.25, 0.5, 0.5]), raw, (1920, 1080));
+        assert_eq!((twice.width, twice.height), (2312, 1300));
+        assert!((twice.left + 1156 - 2312).abs() <= 2 && (twice.top + 650 - 1734).abs() <= 2, "{twice:?}");
+        // Whatever an app asks for, the ISP must accept it.
+        for part in [[0.0, 0.0, 1e-9, 1e-9], [0.99, 0.99, 0.5, 0.5], [7.0, 7.0, 9.0, 9.0], [1.0, 0.0, 1e-9, 9.0]] {
+            for (w, h) in [(4608, 3456), (1920, 1088), (640, 480)] {
+                let r = view(Some(part), raw, (w, h));
+                assert!(r.left >= 0 && r.left as u32 + r.width <= raw.0, "{part:?} {r:?}");
+                assert!(r.top >= 0 && r.top as u32 + r.height <= raw.1, "{part:?} {r:?}");
+                assert!(r.width * 16 >= w && r.height * 16 >= h, "{part:?} {r:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_tapped_spot_is_measurable_everywhere_in_the_picture() {
+        let raw = (2312, 1734);
+        for (w, h) in [(1920, 1088), (1280, 960)] {
+            let shown = view(Some([0.45, 0.45, 0.1, 0.1]), raw, (w, h));
+            for at in [0.0, 0.45, 0.545, 1.0] {
+                let r = meter([at, at, 0.01, 0.01], (shown, raw), (shown, raw));
+                assert!(r.width >= 32 && r.height >= 32, "{r:?}");
+                assert!(r.left >= shown.left && r.top >= shown.top, "{r:?} in {shown:?}");
+                assert!(r.left + r.width as i32 <= shown.left + shown.width as i32, "{r:?} in {shown:?}");
+                assert!(r.top + r.height as i32 <= shown.top + shown.height as i32, "{r:?} in {shown:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_tap_is_measured_where_the_picture_shows_it() {
+        // The Galaxy A52 records from a readout with another shape than its largest one.
+        let (area, raw, target) = ((4624, 3468), (2000, 1128), (1920, 1088));
+        for zoom in [1.0, 2.0, 10.0] {
+            let crop = Some([0.5 - 0.5 / zoom, 0.5 - 0.5 / zoom, 1.0 / zoom, 1.0 / zoom]);
+            let (app, shown) = (view(crop, area, target), view(crop, raw, target));
+            // Fractions of the visible picture.
+            for (x, y) in [(0.5, 0.5), (0.1, 0.05), (0.8, 0.95)] {
+                let at = |start: i32, length: u32, f: f64| f64::from(start) + f64::from(length) * f;
+                let size = 390.0 / zoom;
+                let left = at(app.left, app.width, x) - size / 2.0;
+                let top = at(app.top, app.height, y) - size / 2.0;
+                let (w, h) = (f64::from(area.0), f64::from(area.1));
+                let r = meter([left / w, top / h, size / w, size / h], (app, area), (shown, raw));
+                let clamped = |v: f64, start: i32, length: u32, own: u32| {
+                    v.clamp(f64::from(start) + f64::from(own) / 2.0, at(start, length, 1.0) - f64::from(own) / 2.0)
+                };
+                let want_x = clamped(at(shown.left, shown.width, x), shown.left, shown.width, r.width);
+                let want_y = clamped(at(shown.top, shown.height, y), shown.top, shown.height, r.height);
+                let (got_x, got_y) = (at(r.left, r.width, 0.5), at(r.top, r.height, 0.5));
+                assert!((got_x - want_x).abs() <= 2.0 && (got_y - want_y).abs() <= 2.0, "{zoom} {x} {y}: {r:?}");
+                assert!(r.width.abs_diff(r.height) <= 4, "{r:?} is not square");
+            }
+        }
     }
 
     #[test]
@@ -743,6 +975,8 @@ mod tests {
                 started: Started {
                     control: ControlLoop::new(range, None, frame_ns, None).unwrap(),
                     line_ns: range.line_ns,
+                    raw: (1920, 1080),
+                    aim: None,
                     size: 100,
                 },
             }),
@@ -752,7 +986,6 @@ mod tests {
             free: (0..OUTPUT_BUFFERS).collect(),
             processing: VecDeque::new(),
             used: None,
-            focus_wanted: false,
             last_frame: Instant::now(),
             restarts: 0,
             first_sequence: 0,

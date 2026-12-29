@@ -1,9 +1,12 @@
 //! Test source for tests/pipewire.sh. No camera access.
-use opencam_daemon::{CameraDescription, CameraStream, Daemon, Frontend, FrontendEvent, Mode, PipeWireFrontend};
+use opencam_3a::FocusState;
+use opencam_daemon::{
+    CameraDescription, CameraStream, Controls, Daemon, Frontend, FrontendEvent, Mode, PipeWireFrontend,
+};
 use opencam_discovery::Facing;
 use opencam_v4l2::{DmaBuf, FourCc, PixelFormat};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     fs::File,
     io,
     os::{
@@ -81,6 +84,9 @@ impl CameraStream for TestSource {
         }
         Ok(())
     }
+    fn control(&mut self, controls: Controls, focus: bool) {
+        println!("CONTROL {controls:?} {focus}");
+    }
     fn stop(&mut self) {
         println!("STOP {} {} {}", self.published, self.released, self.pending.iter().filter(|v| **v).count());
         *self = Self::default();
@@ -99,12 +105,20 @@ fn main() -> io::Result<()> {
     daemon.register("test".into(), vec![], TestSource::default())?;
     let daemon = Rc::new(RefCell::new(daemon));
     let handler = daemon.clone();
-    let mut pw = PipeWireFrontend::new(move |event: FrontendEvent<'_>| handler.borrow_mut().handle(event))?;
+    let focused = Rc::new(Cell::new(false));
+    let focus_flag = focused.clone();
+    let mut pw = PipeWireFrontend::new(move |event: FrontendEvent<'_>| {
+        focus_flag.set(focus_flag.get() || matches!(event, FrontendEvent::Control { focus: true, .. }));
+        handler.borrow_mut().handle(event)
+    })?;
     pw.add_camera(CameraDescription {
         id: "test".into(),
         name: "OpenCam Test".into(),
         facing: Some(Facing::Front),
         rotation: Some(90),
+        area: (128, 64),
+        autofocus: true,
+        max_gain: 32,
         mappable: true,
         modes: vec![
             mode(b"NV12", 128, 12288),
@@ -127,6 +141,9 @@ fn main() -> io::Result<()> {
                 println!("FAILED {id}");
             }
             continue;
+        }
+        if focused.take() {
+            pw.set_focus_state("test", Some(FocusState::Focused));
         }
         if Instant::now() < tick {
             continue;

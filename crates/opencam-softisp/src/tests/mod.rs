@@ -111,19 +111,25 @@ fn two_in_flight() {
     isp.submit(u32::MAX, 0, 0, &p).unwrap();
     assert!(isp.submit(0, 1, 0, &p).is_err());
     assert!(isp.submit(0, 0, 1, &p).is_err());
+    isp.set_crop(Some(Rect { left: 3, top: 5, width: 4, height: 3 })).unwrap();
     isp.submit(0, 1, 1, &p).unwrap();
+    isp.set_crop(None).unwrap();
     assert!(isp.submit(1, 0, 0, &p).is_err());
     assert!(isp.set_lens_shading(None).is_err());
-    assert_eq!(finish(&mut isp).sequence, u32::MAX);
+    let first = finish(&mut isp);
+    assert_eq!(first.sequence, u32::MAX);
+    assert_eq!(first.luma_histogram[255], 32 * 24);
     isp.submit(1, 0, 0, &p).unwrap();
-    assert_eq!(finish(&mut isp).sequence, 0);
+    let zoomed = finish(&mut isp);
+    assert_eq!(zoomed.sequence, 0);
+    assert_eq!(zoomed.luma_histogram[255], 2);
     let stats = finish(&mut isp);
     assert_eq!(stats.sequence, 1);
-    assert_eq!(stats.luma_histogram[255], 48);
+    assert_eq!(stats.luma_histogram[255], 32 * 24);
     assert_eq!(stats.mean_rgb, [0.; 3]);
     assert!(isp.poll_fd().is_none());
     let image = pixels(&isp, 0);
-    assert!(image[..64 * 48].iter().all(|&b| b == 235), "{:?}", &image[..10]);
+    assert!(image[..64 * 48].iter().all(|&b| b == 255), "{:?}", &image[..10]);
     assert!(image[64 * 48..].iter().all(|&b| b == 128));
     output(&mut isp, out, 1, true);
     isp.submit(2, 0, 0, &p).unwrap();
@@ -231,6 +237,7 @@ fn gpu_matches_scalar() {
                 white_balance: [1.52, 1., 1.37],
                 colour_matrix: [[1.12, -0.05, -0.07], [-0.06, 1.14, -0.08], [-0.1, -0.04, 1.14]],
                 demosaic,
+                meter: None,
             };
             for code in [NV12, YUYV, ARGB8888] {
                 for (area, w, h, shading, padding) in [
@@ -253,7 +260,7 @@ fn gpu_matches_scalar() {
                     output(&mut isp, o, 1, seq % 2 == 1);
                     isp.submit(seq, 0, 0, &p).unwrap();
                     let stats = finish(&mut isp);
-                    let expected = scene.stats(area, seq);
+                    let expected = scene.stats(area, seq, 2, false);
                     assert_eq!(stats, expected, "frame {seq}, {order:?}");
                     let got = pixels(&isp, 0);
                     if code == ARGB8888 && w == 68 {
@@ -282,6 +289,74 @@ fn gpu_matches_scalar() {
 }
 
 #[test]
+fn enlargement_matches_scalar() {
+    let mut isp = device();
+    let order = BayerOrder::GBRG;
+    let f = raw_format(68, 48, 3, order);
+    let scene = reference::Scene::new(f, order);
+    input(&mut isp, f, order, &scene.packed, 1);
+    let p = IspParams { black_level: reference::BLACK.map(|v| v as f32 / 1023.), ..Default::default() };
+    for (crop, w, h) in [
+        (Rect { left: 0, top: 0, width: 18, height: 13 }, 180, 130),
+        (Rect { left: 49, top: 35, width: 19, height: 13 }, 190, 130),
+        (Rect { left: 0, top: 29, width: 17, height: 19 }, 272, 304),
+        (Rect { left: 31, top: 0, width: 37, height: 11 }, 80, 36),
+        (Rect { left: 0, top: 1, width: 68, height: 32 }, 136, 2),
+    ] {
+        isp.set_crop(Some(crop)).unwrap();
+        let out = output_format(w, h, NV12).unwrap();
+        output(&mut isp, out, 1, false);
+        isp.submit(1, 0, 0, &p).unwrap();
+        assert_eq!(finish(&mut isp), scene.stats(crop, 1, 2, false));
+        let want = scene.render(crop, out, &p, None);
+        for (i, (&a, b)) in pixels(&isp, 0).iter().zip(want).enumerate() {
+            assert!(a.abs_diff(b) <= 1, "{crop:?} to {w}x{h}, byte {i}: {a} vs {b}");
+        }
+        let malvar = IspParams { demosaic: Demosaic::Malvar, ..p };
+        assert!(isp.submit(2, 0, 0, &malvar).unwrap_err().to_string().contains("Malvar"));
+    }
+    output(&mut isp, output_format(64, 48, NV12).unwrap(), 1, false);
+    for (width, height) in [(3, 3), (4, 2)] {
+        isp.set_crop(Some(Rect { left: 0, top: 0, width, height })).unwrap();
+        assert!(isp.submit(3, 0, 0, &p).is_err());
+    }
+}
+
+#[test]
+fn meter_window() {
+    let mut isp = device();
+    let order = BayerOrder::BGGR;
+    let f = raw_format(672, 480, 3, order);
+    let scene = reference::Scene::new(f, order);
+    input(&mut isp, f, order, &scene.packed, 1);
+    output(&mut isp, output_format(64, 48, NV12).unwrap(), 1, false);
+    let crop = Rect { left: 9, top: 11, width: 640, height: 432 };
+    isp.set_crop(Some(crop)).unwrap();
+    let large = Rect { left: 21, top: 17, width: 620, height: 425 };
+    let medium = Rect { width: 310, height: 240, ..large };
+    let small = Rect { width: 37, height: 35, ..large };
+    let corner = Rect { left: 617, top: 411, width: 55, height: 60 };
+    let p = IspParams { black_level: reference::BLACK.map(|v| v as f32 / 1023.), ..Default::default() };
+    isp.submit(0, 0, 0, &p).unwrap();
+    assert_eq!(finish(&mut isp), scene.stats(crop, 0, 8, false));
+    let image = pixels(&isp, 0);
+    for (meter, area, step, window) in [
+        (large, large, 8, true),
+        (medium, medium, 4, true),
+        (small, small, 2, true),
+        (corner, Rect { width: 32, height: 32, ..corner }, 2, true),
+        (Rect { left: 618, ..corner }, crop, 8, false),
+        (Rect { top: 412, ..corner }, crop, 8, false),
+        (Rect { left: -100, ..small }, crop, 8, false),
+        (Rect { left: i32::MIN, top: -1, width: u32::MAX, height: u32::MAX }, crop, 8, true),
+    ] {
+        isp.submit(1, 0, 0, &IspParams { meter: Some(meter), ..p }).unwrap();
+        assert_eq!(finish(&mut isp), scene.stats(area, 1, step, window), "{meter:?}");
+        assert_eq!(pixels(&isp, 0), image, "{meter:?}");
+    }
+}
+
+#[test]
 #[ignore = "large DMA-BUF allocations, run on the target"]
 fn large_modes() {
     let mut isp = device();
@@ -304,8 +379,8 @@ fn large_modes() {
         // SAFETY: the GPU has finished.
         let image = unsafe { buffers[0].map() }.unwrap();
         let end = out.size as usize;
-        let (first, last) = if out.fourcc == NV12 { (235, 128) } else { (255, 255) };
-        assert_eq!(&image[..4], &[first; 4]);
+        let last = if out.fourcc == NV12 { 128 } else { 255 };
+        assert_eq!(&image[..4], &[255; 4]);
         assert_eq!(&image[end - 4..end], &[last; 4]);
         eprintln!("{w}x{h} pitch {} Malvar {} {:?} ms", f.stride, out.fourcc, isp.last_gpu_ms());
     }

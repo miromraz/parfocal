@@ -4,6 +4,7 @@ use crate::sync::Sync;
 use crate::Demosaic;
 use ash::vk::{self, AccessFlags as Access, PipelineStageFlags as Stage};
 use opencam_3a::FrameStats;
+use opencam_v4l2::Rect;
 use std::io::Result;
 
 const COUNTERS: usize = 256 + 6;
@@ -13,6 +14,18 @@ pub struct Dispatch<'a> {
     pub grid: &'a Buffer,
     pub params: [[u32; 4]; 8],
     pub demosaic: Demosaic,
+    pub meter: Option<Rect>,
+}
+
+fn meter_window([x, y, w, h]: [u32; 4], r: Rect) -> Option<[u32; 4]> {
+    let clip = |start: i32, len: u32, origin: u32, span: u32| {
+        let left = i64::from(start).max(i64::from(origin));
+        let right = (i64::from(start) + i64::from(len)).min(i64::from(origin + span));
+        (right - left >= 32).then_some((left as u32, (right - left) as u32))
+    };
+    let (left, width) = clip(r.left, r.width, x, w)?;
+    let (top, height) = clip(r.top, r.height, y, h)?;
+    Some([left, top, width, height])
 }
 
 /// A command buffer and everything that must not be changed before its fence.
@@ -78,8 +91,21 @@ impl Slot {
                 .descriptor_type(STORAGE)
                 .buffer_info(&descriptors[i..=i])
         });
-        let [width, height, stride, code] = frame.params[1];
-        let [_, _, crop_w, crop_h] = frame.params[2];
+        let [src, dst, crop, black, ..] = frame.params;
+        let [width, height, stride, code] = dst;
+        let [_, _, crop_w, crop_h] = crop;
+        let window = frame.meter.and_then(|r| meter_window(crop, r));
+        let area = window.unwrap_or(crop);
+        let [_, _, w, h] = area;
+        let step = if w * h <= 256 * 256 {
+            2
+        } else if w * h <= 512 * 512 {
+            4
+        } else {
+            8
+        };
+        // The meter uses the output row for its step and sharpness region.
+        let meter = [src, [step, u32::from(window.is_some()), 0, 0], area, black];
         let aligned = stride % 4 == 0 && (code != 0 || width % 4 == 0);
         let unshaded = frame.params[5][3] == 0;
         let native = (width, height) == (crop_w, crop_h);
@@ -93,7 +119,7 @@ impl Slot {
         };
         // SAFETY: only idle slots are reused. All referenced handles belong to gpu
         // and remain live through the slot fence. Each descriptor covers a checked
-        // buffer. Both shaders use the same fully initialised, padding-free block.
+        // buffer. Both push constant slices are fully initialised and padding-free.
         unsafe {
             d.reset_fences(&[self.fence]).map_err(vk_err)?;
             d.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()).map_err(vk_err)?;
@@ -149,11 +175,15 @@ impl Slot {
                 &[],
                 &[],
             );
-            let data = std::slice::from_raw_parts(frame.params.as_ptr().cast(), size_of_val(&frame.params));
-            d.cmd_push_constants(cmd, gpu.layout, COMPUTE, 0, data);
+            let push = |params: &[[u32; 4]]| {
+                let data = std::slice::from_raw_parts(params.as_ptr().cast(), size_of_val(params));
+                d.cmd_push_constants(cmd, gpu.layout, COMPUTE, 0, data);
+            };
             d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, gpu.layout, 0, &[self.set], &[]);
+            push(&meter);
             d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, gpu.stats);
-            d.cmd_dispatch(cmd, crop_w.div_ceil(128), crop_h.div_ceil(64), 1);
+            d.cmd_dispatch(cmd, w.div_ceil(16 * step), h.div_ceil(8 * step), 1);
+            push(&frame.params);
             d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
             let shift = frame.params[4][3];
             d.cmd_dispatch(cmd, width.div_ceil(16 >> shift), height.div_ceil(8 >> shift), 1);

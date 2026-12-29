@@ -47,7 +47,7 @@ use std::os::fd::{AsFd, BorrowedFd};
 pub enum Demosaic {
     /// Fast enough for every preview frame.
     Bilinear,
-    /// Malvar-He-Cutler, for stills.
+    /// Malvar-He-Cutler, for stills. Does not support enlargement.
     Malvar,
 }
 
@@ -61,6 +61,10 @@ pub struct IspParams {
     /// White-balanced sensor RGB to linear sRGB.
     pub colour_matrix: [[f32; 3]; 3],
     pub demosaic: Demosaic,
+    /// Window for the histogram, mean RGB and sharpness, in raw coordinates.
+    /// If absent or smaller than 32x32 after clipping to the crop, meter the
+    /// crop and measure sharpness in its central half.
+    pub meter: Option<Rect>,
 }
 
 /// Turns raw frames into images without copying pixels through the CPU.
@@ -92,15 +96,17 @@ impl Default for IspParams {
             white_balance: [1.; 3],
             colour_matrix: [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]],
             demosaic: Demosaic::Bilinear,
+            meter: None,
         }
     }
 }
 
-/// BT.709 limited range (Y 16..235, CbCr 16..240). Plane offsets in bytes
+/// Full-range BT.601 with the sRGB transfer curve (sYCC). Plane offsets in bytes
 /// are zero for Y and stride * height for interleaved CbCr.
 /// Both planes have the same byte stride. Chroma averages a 2x2 square.
 pub const NV12: FourCc = FourCc(u32::from_le_bytes(*b"NV12"));
-/// BT.709 limited range (Y 16..235, CbCr 16..240). Y0 Cb Y1 Cr, chroma averaged across the pair.
+/// Full-range BT.601 with the sRGB transfer curve (sYCC).
+/// Y0 Cb Y1 Cr, chroma averaged across the pair.
 pub const YUYV: FourCc = FourCc(u32::from_le_bytes(*b"YUYV"));
 /// DRM ARGB8888. Bytes B G R A, opaque, sRGB. V4L2 ARGB32 (BA24) is also accepted.
 pub const ARGB8888: FourCc = FourCc(u32::from_le_bytes(*b"AR24"));
@@ -184,10 +190,11 @@ struct Pending {
 /// finish now and then without an event. Dropping the ISP waits for all outstanding work,
 /// which takes forever when the GPU hangs.
 ///
-/// Metering samples a 2x2 Bayer cell every eight pixels of the crop, before
-/// shading or gain. The 256-bin histogram includes black and saturated cells,
-/// mean RGB omits them. Sharpness measures green differences over two pixels
-/// in the central half of the crop, normalised by the sum of green values.
+/// Metering samples 2x2 Bayer cells before shading or gain. The step is eight
+/// pixels, four for areas up to 512² pixels and two for areas up to 256².
+/// The 256-bin histogram includes black and saturated cells. Mean RGB omits them.
+/// Sharpness measures green differences over two pixels, normalised by the sum
+/// of green values. See [IspParams::meter] for the regions used.
 pub struct VulkanIsp {
     // Drop order matters: release waiters, then resources, then the device.
     pending: VecDeque<Pending>,
@@ -264,8 +271,9 @@ impl VulkanIsp {
         Ok(result)
     }
 
-    /// Select a region in raw coordinates after import_raw. None selects the
-    /// full frame. Each dimension can shrink by 1x to 16x at submission.
+    /// Select a region in raw coordinates after import_raw. Applies from the next
+    /// submission. None selects the full frame. Each dimension can shrink by up to 16x
+    /// or, with [Demosaic::Bilinear], grow by up to 16x.
     /// Odd origins retain sensor parity. Filtering may use neighbours outside the crop.
     pub fn set_crop(&mut self, crop: Option<Rect>) -> io::Result<()> {
         if let Some(c) = crop {
@@ -325,8 +333,12 @@ impl VulkanIsp {
         let f = src.format;
         let o = dst.format;
         let c = self.crop.unwrap_or(Rect { left: 0, top: 0, width: f.width, height: f.height });
-        if !(o.width..=16 * o.width).contains(&c.width) || !(o.height..=16 * o.height).contains(&c.height) {
-            return Err(Error::other("each ISP output dimension must be 1/16 to 1 times the crop"));
+        if c.width > 16 * o.width || c.height > 16 * o.height || o.width > 16 * c.width || o.height > 16 * c.height {
+            return Err(Error::other("each ISP output dimension must be 1/16 to 16 times the crop"));
+        }
+        // The first sample can land before the crop. Malvar would need a third halo pixel.
+        if p.demosaic == Demosaic::Malvar && (o.width > c.width || o.height > c.height) {
+            return Err(Error::other("Malvar demosaicing does not support enlargement"));
         }
         let black = p.black_level.map(|b| (b * 1023.).round() as u32);
         let gains = p.white_balance.map(|v| v * p.digital_gain);
@@ -404,8 +416,13 @@ impl SoftIsp for VulkanIsp {
             src.buffers.get(raw as usize).ok_or_else(|| Error::other("unknown raw buffer"))?,
             dst.buffers.get(output as usize).ok_or_else(|| Error::other("unknown output buffer"))?,
         ];
-        let frame =
-            Dispatch { images, grid: &self.grid, params: self.params(src, dst, params)?, demosaic: params.demosaic };
+        let frame = Dispatch {
+            images,
+            grid: &self.grid,
+            params: self.params(src, dst, params)?,
+            demosaic: params.demosaic,
+            meter: params.meter,
+        };
         let slot = self.pending.front().map_or(0, |p| 1 - p.slot);
         let sync = self.slots[slot].submit(&self.gpu, frame)?;
         self.pending.push_back(Pending { slot, sequence, raw, output, sync });

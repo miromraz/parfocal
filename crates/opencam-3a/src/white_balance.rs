@@ -4,7 +4,7 @@ use crate::{AutoWhiteBalance, FrameStats, WhiteBalance};
 /// one dominant colour loses some of it.
 #[derive(Debug, Clone, Default)]
 pub struct GreyWorld {
-    gains: Option<[f32; 3]>,
+    pub(crate) gains: Option<[f32; 3]>,
 }
 
 impl GreyWorld {

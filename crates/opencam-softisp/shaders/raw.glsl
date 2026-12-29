@@ -1,9 +1,9 @@
-// Both passes use the same descriptors and 128-byte push constant block.
+// The meter uses only the first 64 bytes of the 128-byte push constant block.
 layout(binding = 0, std430) readonly buffer Raw { uint packedRaw[]; };
 layout(push_constant) uniform Params {
     uvec4 src;  // width, height, pitch, red parity
-    uvec4 dst;  // width, height, pitch, format
-    uvec4 crop; // left, top, width, height
+    uvec4 dst;  // width, height, pitch, format. For metering: step, window flag, 0, 0
+    uvec4 crop; // left, top, width, height of the crop or metering window
     uvec4 black;
     vec3 gain;
     uint groupShift; // halve the output tile once or twice for large reductions

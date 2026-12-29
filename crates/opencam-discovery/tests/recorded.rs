@@ -69,9 +69,9 @@ fn a52q_tells_identical_sensors_apart() {
     let rule = shipped.bridge(&phone.graph.bridge).unwrap();
     assert_eq!(rule.backend, BackendKind::QcomCamssRdi, "SM7125 uses the SM7150 backend");
     let labels = |p: &Profiles| ["camera@37", "camera@3f"].map(|n| phone.label(p, n).unwrap());
-    assert_eq!(labels(&shipped), ["Depth", "Macro"]);
-    assert_eq!(phone.label(&shipped, "cci@ac4a000/i2c-bus@0/camera@2d").unwrap(), "Main");
-    assert_eq!(phone.label(&shipped, "cci@ac4a000/i2c-bus@1/camera@2d").unwrap(), "Ultrawide");
+    assert_eq!(labels(&shipped), ["Depth Camera", "Macro Camera"]);
+    assert_eq!(phone.label(&shipped, "cci@ac4a000/i2c-bus@0/camera@2d").unwrap(), "Main Camera");
+    assert_eq!(phone.label(&shipped, "cci@ac4a000/i2c-bus@1/camera@2d").unwrap(), "Ultra-Wide Camera");
 
     // The other two ways to select a module.
     let gc5035 = |name: &str, at: &str| {

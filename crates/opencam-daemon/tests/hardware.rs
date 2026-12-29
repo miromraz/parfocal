@@ -3,7 +3,7 @@
 //! picture of each camera there as raw NV12.
 
 use opencam_3a::Tuning;
-use opencam_daemon::{output_modes, CameraStream, SharedDevice, SoftIspCamera};
+use opencam_daemon::{largest, output_modes, CameraStream, SharedDevice, SoftIspCamera};
 use opencam_discovery::{MediaGraph, Profiles, Roots};
 use opencam_pipeline::camss;
 use opencam_v4l2::MediaDevice;
@@ -35,7 +35,8 @@ fn cameras() -> Vec<Found> {
             let tuning = resolved.tuning.map(|t| Tuning::parse(&fs::read_to_string(t.path).unwrap()).unwrap());
             let sizes = camss::sizes(&graph, &camera).unwrap();
             let name = resolved.label.unwrap_or_else(|| camera.id.clone());
-            found.push((name, SoftIspCamera::new(device.clone(), graph.clone(), camera, tuning), sizes));
+            let area = largest(&sizes).unwrap();
+            found.push((name, SoftIspCamera::new(device.clone(), graph.clone(), camera, tuning, area), sizes));
         }
     }
     found

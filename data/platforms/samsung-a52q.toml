@@ -1,3 +1,4 @@
+# GNOME Snapshot on this phone tells the rear lenses apart by these labels.
 # Facing and rotation come from the device tree (rear 270, front 90 degrees).
 
 [platform]
@@ -8,17 +9,17 @@ flash_led = "white:torch"
 [[module]]
 board = "samsung,a52q"
 sensor = "samsung,s5kgw1p"
-label = "Main"
+label = "Main Camera"
 
 [[module]]
 board = "samsung,a52q"
 sensor = "samsung,s5k3l6xx"
-label = "Ultrawide"
+label = "Ultra-Wide Camera"
 
 [[module]]
 board = "samsung,a52q"
 sensor = "sony,imx616"
-label = "Front"
+label = "Built-in Front Camera"
 
 # The depth and macro cameras use the same sensor on the same I2C bus.
 
@@ -26,10 +27,10 @@ label = "Front"
 board = "samsung,a52q"
 sensor = "galaxycore,gc5035"
 at = { of_node = "camera@37" }
-label = "Depth"
+label = "Depth Camera"
 
 [[module]]
 board = "samsung,a52q"
 sensor = "galaxycore,gc5035"
 at = { of_node = "camera@3f" }
-label = "Macro"
+label = "Macro Camera"

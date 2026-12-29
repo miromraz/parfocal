@@ -28,7 +28,7 @@ frontend.add_camera(description)?;
 * Advertise discrete modes the processor can deliver. NV12 has a Y block
   followed by a UV block on the same descriptor at stride times height.
   Both have the same pitch. YUYV, AR24 and XR24 are single blocks. YUV uses
-  limited-range BT.709. The explicit DMA-BUF modifier is linear. Enable
+  full-range BT.601 with the sRGB curve, like JPEG. The explicit DMA-BUF modifier is linear. Enable
   `mappable` only for coherent CPU-readable output. The plain raw variant
   then exports the same memory as MemFd. A consumer can choose to copy.
 * Wait for the ISP fence and publish with the capture timestamp in
@@ -44,6 +44,33 @@ frontend.add_camera(description)?;
   polling. Dispatch retries missing nodes, including an idle node removed
   by the server. A connection reset stops all streams and starts reconnect
   attempts.
+
+## Controls
+
+Each node describes its controls as PropInfo params and takes values for them
+in Props. Names, enum values and pixel coordinates are libcamera's, since apps
+already use those: `ScalerCrop`, `AfWindows`, `AfMetering`, `AfMode`,
+`AfTrigger`, `ExposureTime`, `ExposureTimeMode`, `AnalogueGain`,
+`AnalogueGainMode` and `ExposureValue`. Here `AfWindows` selects where to
+measure the brightness too, also on cameras with fixed focus. There is no
+`LensPosition`, because no lens here is calibrated in dioptres.
+
+The property `api.libcamera.scaler-crop-maximum` gives the coordinates of the
+two rectangles. `api.libcamera.af-state` is `scanning`, `focused` or `failed`,
+and empty while the camera is off or has no autofocus.
+
+With `ExposureTimeMode` or `AnalogueGainMode` set to manual, the other one stays
+automatic. Manual without a value keeps the present one. Setting a mode back to
+automatic forgets its value.
+
+The frontend forgets the controls when a stream starts more than two seconds
+after the last one ended. A photo keeps the zoom, focus and colours of its
+preview that way, and the next app starts without them. Whatever an app sets
+before its own stream starts still counts. Settings made over D-Bus stay, and
+they win. There, a manual time or gain freezes the other.
+
+1920x1088 exists for video encoders, which work in steps of 16 lines. This
+mode keeps 30 frames per second in the dark. The others slow down to 15.
 
 ## Shared output
 

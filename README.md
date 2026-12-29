@@ -14,6 +14,8 @@ dark room at 15 frames per second. No package exists. AI assistants wrote most o
 | Discovery, raw capture on Qualcomm CAMSS | Works on both phones |
 | Image processing with Vulkan (demosaic, white balance, gamma, NV12, YUYV, BGRA) | Works on Adreno 618 |
 | Exposure, white balance and focus control | Work, not judged in daylight yet |
+| Zoom, tap to focus, exposure and focus lock, manual exposure from apps | Work in Snapshot on the Galaxy A52 |
+| Noise reduction | Missing. Pictures in dim light have several times the noise of libcamera's on the A52 |
 | PipeWire cameras, several apps per camera, power-down when unused | Work on both phones |
 | D-Bus control of manual settings | Works on both phones |
 | Torch over D-Bus | Not tried on a phone |
@@ -38,7 +40,7 @@ or run `gst-launch-1.0 pipewiresrc ! videoconvert ! autovideosink`.
 [packaging](packaging/README.md) has the systemd service, the device rules, the D-Bus
 interface and how to stop WirePlumber from publishing the same cameras through libcamera.
 
-    sudo target/release/opencam-ctl --data data capture-raw --device Main --frames 5 --out raw
+    sudo target/release/opencam-ctl --data data capture-raw --device "Main Camera" --frames 5 --out raw
 
 This saves each frame as the sensor sent it (`.bin`), its settings (`.toml`) and a `.dng`
 for raw converters. It reports the time, sequence number and lost frames. `--device` takes
@@ -102,6 +104,9 @@ Module rules are tried in this order: board and sensor, SoC and sensor, family a
 sensor alone. Each setting comes from the first rule that has it. A sensor without any
 tuning gets the built-in generic settings.
 
+The lens moves only within the `lens` range of the tuning file, because a motor can reach
+further than its lens. Without that range there is no focus control.
+
 Identical sensors need an `at` selector with an `of_node` ending, an `i2c_address` or a
 `csiphy` number. The Galaxy A52 has two GC5035 sensors on one bus.
 
@@ -113,7 +118,8 @@ a wrong value.
 - A `compatible` for the camera interface that a `[[bridge]]` rule lists. The Galaxy A52's
   SM7125 uses `qcom,sc7180-camss`. The `qcom,sc7180-camss` and `qcom,sm7150-camss` drivers
   are in the phone kernels, and our October 2026 mainline checkout has neither.
-- `lens-focus` on the sensor node. Without it, opencam treats the camera as fixed focus.
+- `lens-focus` on the sensor node. Without it or without a `lens` range in the tuning file,
+  opencam treats the camera as fixed focus.
 - `orientation` and `rotation` on the sensor node.
 - For settings that apply to an exact frame: Request API support in the capture driver.
   CAMSS reports none on either phone, so settings are written directly to the sensor.

@@ -266,6 +266,7 @@ mod tests {
                 exposure_compensation: -3.0,
                 white_balance: Some([0.1, 1.0, 8.0]),
                 focus: Some(0),
+                ..Default::default()
             }
         );
         camera.set_manual_exposure_time(0).unwrap();

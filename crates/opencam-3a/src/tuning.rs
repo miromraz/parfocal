@@ -18,6 +18,10 @@ pub struct Tuning {
     pub exposure_delay: Option<u8>,
     /// Frames until a new `V4L2_CID_ANALOGUE_GAIN` value shows.
     pub gain_delay: Option<u8>,
+    /// Positions of the focus motor that the module is calibrated for. Drivers know only
+    /// what the motor's chip accepts, and the lens can hit its stops there. Without this,
+    /// nothing moves the lens.
+    pub lens: Option<LensRange>,
     /// Sorted by temperature.
     #[serde(default)]
     pub colour_matrix: Vec<ColourMatrix>,
@@ -33,6 +37,16 @@ pub struct GainModel {
     pub c0: i32,
     pub m1: i32,
     pub c1: i32,
+}
+
+/// Lens positions in the driver's units.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LensRange {
+    pub min: i32,
+    pub max: i32,
+    /// For the first frame, and when no position is sharper than the others.
+    pub default: i32,
 }
 
 /// White-balanced sensor RGB to linear sRGB, for one light temperature.
@@ -82,6 +96,9 @@ impl Tuning {
         if t.exposure_delay == Some(0) || t.gain_delay == Some(0) {
             return fail("exposure_delay and gain_delay must be at least one frame");
         }
+        if t.lens.is_some_and(|l| l.min >= l.max || !(l.min..=l.max).contains(&l.default)) {
+            return fail("lens needs min below max, and default between them");
+        }
         if !t.colour_matrix.is_sorted_by(|a, b| a.temperature_k < b.temperature_k) {
             return fail("colour_matrix entries have to be sorted by temperature_k");
         }
@@ -101,7 +118,8 @@ impl Tuning {
 }
 
 impl GainModel {
-    pub(crate) fn range(&self, (min, max): (i32, i32)) -> Option<(f32, f32)> {
+    /// Lowest and highest gain for a range of codes, `None` if the formula breaks in it.
+    pub fn range(&self, (min, max): (i32, i32)) -> Option<(f32, f32)> {
         // With no pole between the endpoints, the gain is monotone.
         let denominator = |code| i64::from(self.m1) * i64::from(code) + i64::from(self.c1);
         let (a, b) = (denominator(min), denominator(max));
@@ -168,6 +186,8 @@ mod tests {
             MINIMAL.replace("m0 = 0", "m0 = 1"),
             format!("{MINIMAL}exposure_delay = 0"),
             format!("{MINIMAL}gain_delay = 0"),
+            format!("{MINIMAL}lens = {{ min = 9, max = 5, default = 7 }}"),
+            format!("{MINIMAL}lens = {{ min = 5, max = 9, default = 0 }}"),
             MINIMAL.replace("bit_depth", "bit_dept"),
             format!("{MINIMAL}[lens_shading]\ncolumns = 2\nrows = 2\nr = [1.0]\ngr = []\ngb = []\nb = []\n"),
         ];

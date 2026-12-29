@@ -6,3 +6,6 @@ gain = { m0 = 1, c0 = 0, m1 = 0, c1 = 32 }
 # Measured on a Galaxy A52 with `opencam-ctl measure-delays`.
 exposure_delay = 2
 gain_delay = 2
+# Focus motor AK7374. The far end is stock Android's, 187. The near end is the macro
+# position in the module's EEPROM. Stock focuses about three metres away at 282.
+lens = { min = 187, max = 759, default = 282 }

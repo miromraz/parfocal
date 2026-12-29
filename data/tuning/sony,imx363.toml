@@ -3,3 +3,6 @@
 bit_depth = 10
 black_level = [64, 64, 64, 64]
 gain = { m0 = 0, c0 = 512, m1 = -1, c1 = 512 }
+# The calibrated range of the Pixel 4a's module is not known. This is the driver's, which the
+# project's libcamera uses too.
+lens = { min = 0, max = 4095, default = 1817 }

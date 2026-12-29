@@ -32,6 +32,8 @@ impl Scene {
                     (22..=33, 0..=11) => [870, 240, 240, 149][c],
                     (34..=45, 0..=11) => [330, 222, 222, 915][c],
                     (46..=59, 0..=11) => [730, 925, 925, 861][c],
+                    (60..=67, 0..=5) => [1023, 64, 69, 72][c],
+                    (60..=67, 6..=11) => [55, 64, 69, 1023][c],
                     (_, 12..=23) => x * 1023 / (f.width - 1),
                     (_, 24..=37) => (510. + 475. * (0.032 * (x * x + y * y) as f32).sin()) as u32,
                     _ => (x * 37 + y * 31 + x * y * 17) % 1024,
@@ -64,7 +66,7 @@ impl Scene {
         (c, self.dn[y as usize * self.format.width as usize + x as usize].saturating_sub(BLACK[c]))
     }
 
-    pub fn stats(&self, crop: Rect, sequence: u32) -> FrameStats {
+    pub fn stats(&self, crop: Rect, sequence: u32, step: usize, window: bool) -> FrameStats {
         let mut hist = vec![0; 256];
         let mut sums = [0; 3];
         let (mut count, mut edges, mut level) = (0, 0, 0);
@@ -72,8 +74,8 @@ impl Scene {
             let (c, v) = self.sample(x, y);
             (c, (v as f64 * 1023. / (1023 - BLACK[c]) as f64).round() as u32)
         };
-        for y in (0..crop.height - 1).step_by(8) {
-            for x in (0..crop.width - 1).step_by(8) {
+        for y in (0..crop.height - 1).step_by(step) {
+            for x in (0..crop.width - 1).step_by(step) {
                 let mut cell = [0; 4];
                 for j in 0..2 {
                     for i in 0..2 {
@@ -81,9 +83,10 @@ impl Scene {
                         let yy = crop.top + y as i32 + j;
                         let (c, v) = read(xx, yy);
                         cell[c] = v;
+                        let centre = (crop.width..3 * crop.width).contains(&(x * 4))
+                            && (crop.height..3 * crop.height).contains(&(y * 4));
                         if c == 1
-                            && (crop.width..3 * crop.width).contains(&(x * 4))
-                            && (crop.height..3 * crop.height).contains(&(y * 4))
+                            && (window || centre)
                             && xx + 2 < crop.left + crop.width as i32
                             && yy + 2 < crop.top + crop.height as i32
                         {
@@ -167,21 +170,20 @@ impl Scene {
         let mut rgb = Vec::new();
         for y in 0..out.height {
             for x in 0..out.width {
-                let axis = |i: u32, span: u32, size: u32| (i as f64 + 0.5) * span as f64 / size as f64 - 0.5;
-                let u = axis(x, crop.width, out.width);
-                let t = axis(y, crop.height, out.height);
+                let axis = |i: u32, span: u32, size: u32| {
+                    let pos = (i as f64 + 0.5) * span as f64 / size as f64 - 0.5;
+                    (pos.floor() as i32, pos - pos.floor())
+                };
+                let (left, u) = axis(x, crop.width, out.width);
+                let (top, t) = axis(y, crop.height, out.height);
                 let mut s = [0.; 3];
-                for (dy, fy) in [1. - t.fract(), t.fract()].into_iter().enumerate() {
-                    for (dx, fx) in [1. - u.fract(), u.fract()].into_iter().enumerate() {
+                for (dy, fy) in [1. - t, t].into_iter().enumerate() {
+                    for (dx, fx) in [1. - u, u].into_iter().enumerate() {
                         if fx * fy == 0. {
                             continue;
                         }
-                        let v = self.demosaic(
-                            crop.left + u as i32 + dx as i32,
-                            crop.top + t as i32 + dy as i32,
-                            p.demosaic,
-                            grid,
-                        );
+                        let v =
+                            self.demosaic(crop.left + left + dx as i32, crop.top + top + dy as i32, p.demosaic, grid);
                         for (a, b) in s.iter_mut().zip(v) {
                             *a += b * (fx * fy) as f32;
                         }
@@ -220,8 +222,8 @@ fn encode(rgb: &[Rgb], out: PixelFormat) -> Vec<u8> {
     let h = out.height as usize;
     let stride = out.stride as usize;
     let yuv = |[r, g, b]: Rgb| {
-        let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-        [16. + 219. * y, 128. + 224. * (b - y) / (2. - 2. * 0.0722), 128. + 224. * (r - y) / (2. - 2. * 0.2126)]
+        let y = 0.299 * r + 0.587 * g + 0.114 * b;
+        [255. * y, 128. + 255. * (b - y) / 1.772, 128. + 255. * (r - y) / 1.402]
     };
     for y in 0..h {
         for x in 0..w {

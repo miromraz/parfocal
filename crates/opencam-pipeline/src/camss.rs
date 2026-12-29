@@ -148,11 +148,21 @@ fn sensor_modes(sensor: &Subdev) -> Result<Vec<(MbusFormat, Rect)>> {
     Ok(modes)
 }
 
+fn open_sensor(graph: &MediaGraph, camera: &Camera) -> Result<Subdev> {
+    let devnode = graph.entities.get(&camera.sensor).and_then(|e| e.devnode.as_ref());
+    Ok(Subdev::open(devnode.ok_or_else(|| Error::Unsupported("the sensor has no device node".into()))?)?)
+}
+
 /// Every raw image size that a sensor offers. It does not disturb a running stream.
 pub fn sizes(graph: &MediaGraph, camera: &Camera) -> Result<Vec<(u32, u32)>> {
-    let devnode = graph.entities.get(&camera.sensor).and_then(|e| e.devnode.as_ref());
-    let sensor = Subdev::open(devnode.ok_or_else(|| Error::Unsupported("the sensor has no device node".into()))?)?;
-    Ok(sensor_modes(&sensor)?.iter().map(|(format, _)| (format.width, format.height)).collect())
+    let modes = sensor_modes(&open_sensor(graph, camera)?)?;
+    Ok(modes.iter().map(|(format, _)| (format.width, format.height)).collect())
+}
+
+/// Lowest and highest code of a sensor's analogue gain.
+pub fn gain_codes(graph: &MediaGraph, camera: &Camera) -> Result<(i32, i32)> {
+    let gain = open_sensor(graph, camera)?.control(control::ANALOGUE_GAIN)?;
+    Ok((gain.min, gain.max))
 }
 
 /// The devices of a configured stream.

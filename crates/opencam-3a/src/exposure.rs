@@ -94,11 +94,24 @@ impl MeanLumaExposure {
         }
     }
 
+    /// The same control, but it may not change the values given here.
+    pub(crate) fn holding(&self, lines: Option<u32>, gain: Option<f32>) -> Self {
+        let mut held = self.clone();
+        let l = &mut held.limits;
+        if let Some(lines) = lines {
+            (l.min_lines, l.fast_lines, l.max_lines) = (lines, lines, lines);
+        }
+        if let Some(gain) = gain {
+            (l.min_gain, l.fast_gain, l.max_gain) = (gain, gain, gain);
+        }
+        held
+    }
+
     pub(crate) fn update_mean(&self, mean: f32, used: Exposure) -> Exposure {
         // A black frame gives infinity here, and the clamp turns it into one full step.
         let ratio = (self.target / mean).clamp(1.0 / Self::MAX_STEP, Self::MAX_STEP);
         if (ratio - 1.0).abs() <= Self::TOLERANCE {
-            return used;
+            return if self.limits.nearest(used) == used { used } else { self.limits.split(used.total()) };
         }
         self.limits.split(used.total() * f64::from(ratio))
     }

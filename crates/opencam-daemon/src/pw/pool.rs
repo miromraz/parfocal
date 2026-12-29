@@ -3,7 +3,7 @@
 
 use super::params::{invalid, Choice};
 use opencam_v4l2::DmaBuf;
-use pipewire::{spa::sys::*, stream::Stream, sys::pw_buffer};
+use pipewire::{properties::PropertiesBox, spa::sys::*, stream::Stream, sys::pw_buffer};
 use std::{
     io,
     os::fd::{AsFd, AsRawFd},
@@ -251,6 +251,11 @@ pub(super) fn camera_clock(id: u32, area: *mut libc::c_void, size: u32) {
             (*area.cast::<spa_io_clock>()).flags |= SPA_IO_CLOCK_FLAG_NO_RATE;
         }
     }
+}
+
+pub(super) fn update_properties(stream: &Stream, properties: &PropertiesBox) {
+    // SAFETY: the stream is live and copies the strings.
+    unsafe { pipewire::sys::pw_stream_update_properties(stream.as_raw_ptr(), properties.dict().as_raw_ptr()) };
 }
 
 pub(super) fn stream_error(stream: &Stream) {

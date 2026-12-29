@@ -90,10 +90,10 @@ impl Choice {
         }
         if yuv {
             properties.extend([
-                id(SPA_FORMAT_VIDEO_colorRange, SPA_VIDEO_COLOR_RANGE_16_235),
-                id(SPA_FORMAT_VIDEO_colorMatrix, SPA_VIDEO_COLOR_MATRIX_BT709),
-                id(SPA_FORMAT_VIDEO_colorPrimaries, SPA_VIDEO_COLOR_PRIMARIES_BT709),
-                id(SPA_FORMAT_VIDEO_transferFunction, SPA_VIDEO_TRANSFER_BT709),
+                // As in JPEG. The primaries stay unknown until colour matrices are measured.
+                id(SPA_FORMAT_VIDEO_colorRange, SPA_VIDEO_COLOR_RANGE_0_255),
+                id(SPA_FORMAT_VIDEO_colorMatrix, SPA_VIDEO_COLOR_MATRIX_BT601),
+                id(SPA_FORMAT_VIDEO_transferFunction, SPA_VIDEO_TRANSFER_SRGB),
             ]);
         }
         object(SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat, properties)
@@ -120,7 +120,7 @@ impl Choice {
     }
 }
 
-fn id(key: u32, value: u32) -> Property {
+pub(super) fn id(key: u32, value: u32) -> Property {
     Property::new(key, Value::Id(Id(value)))
 }
 fn int(key: u32, value: i32) -> Property {
@@ -133,7 +133,7 @@ fn meta(kind: u32, size: usize) -> io::Result<Vec<u8>> {
         vec![id(SPA_PARAM_META_type, kind), int(SPA_PARAM_META_size, size as i32)],
     )
 }
-fn object(type_: u32, id: u32, properties: Vec<Property>) -> io::Result<Vec<u8>> {
+pub(super) fn object(type_: u32, id: u32, properties: Vec<Property>) -> io::Result<Vec<u8>> {
     let value = Value::Object(Object { type_, id, properties });
     let (writer, _) = PodSerializer::serialize(Cursor::new(Vec::new()), &value).map_err(|_| invalid())?;
     Ok(writer.into_inner())
@@ -185,10 +185,10 @@ pub(super) fn parse(camera: &CameraDescription, pod: &Pod) -> io::Result<Choice>
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use opencam_v4l2::{FourCc, PixelFormat};
-    fn camera() -> CameraDescription {
+    pub fn camera() -> CameraDescription {
         let mode = |code: &[u8; 4], stride, size, fps| Mode {
             format: PixelFormat { width: 128, height: 64, fourcc: FourCc(u32::from_le_bytes(*code)), stride, size },
             fps,
@@ -198,6 +198,9 @@ mod tests {
             name: "Rear".into(),
             rotation: Some(270),
             facing: None,
+            area: (128, 64),
+            autofocus: true,
+            max_gain: 32,
             mappable: true,
             modes: vec![
                 mode(b"YUYV", 256, 16384, (30, 1)),
@@ -221,8 +224,8 @@ mod tests {
                 let mut info = VideoInfoRaw::new();
                 info.parse(pod).unwrap();
                 if i < 2 {
-                    assert_eq!(info.color_range(), SPA_VIDEO_COLOR_RANGE_16_235);
-                    assert_eq!(info.color_matrix(), SPA_VIDEO_COLOR_MATRIX_BT709);
+                    assert_eq!(info.color_range(), SPA_VIDEO_COLOR_RANGE_0_255);
+                    assert_eq!(info.color_matrix(), SPA_VIDEO_COLOR_MATRIX_BT601);
                 }
             }
         }

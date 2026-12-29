@@ -16,8 +16,9 @@ uint linear10(uvec2 xy) {
 }
 
 void main() {
-    // At most 2048^2 samples, so even a sum of all white values fits a uint.
-    uvec2 p = gl_GlobalInvocationID.xy * 8u;
+    // At step 8 even a 16384² sensor has at most 2048² samples, so a sum
+    // of all white values fits a uint. Finer grids cover at most 512² pixels.
+    uvec2 p = gl_GlobalInvocationID.xy * dst.x;
     if (any(greaterThanEqual(p + 1u, crop.zw))) return;
     uvec2 base = crop.xy + p;
     uvec2 r = base + (uvec2(phase(base), phase(base) >> 1) & 1u);
@@ -35,9 +36,9 @@ void main() {
         atomicAdd(sumB, d);
         atomicAdd(valid, 1u);
     }
-    // Same-colour green differences in the centre half, normalised by green in finish().
-    if (all(greaterThanEqual(p * 4u, crop.zw)) && all(lessThan(p * 4u, 3u * crop.zw))
-        && all(lessThan(gr + 2u, crop.xy + crop.zw))) {
+    // Measure sharpness across the whole window or the central half of the crop.
+    bool centre = all(greaterThanEqual(p * 4u, crop.zw)) && all(lessThan(p * 4u, 3u * crop.zw));
+    if ((dst.y != 0u || centre) && all(lessThan(gr + 2u, crop.xy + crop.zw))) {
         int dx = int(linear10(gr + uvec2(2, 0))) - int(b);
         int dy = int(linear10(gr + uvec2(0, 2))) - int(b);
         atomicAdd(edges, uint(abs(dx) + abs(dy)) / 2u);

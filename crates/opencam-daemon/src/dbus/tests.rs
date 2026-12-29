@@ -17,6 +17,9 @@ pub(super) fn description() -> CameraDescription {
         facing: Some(Facing::Back),
         rotation: Some(270),
         modes: output_modes(&[(1280, 720)]),
+        area: (1280, 720),
+        autofocus: true,
+        max_gain: 32,
         mappable: true,
     }
 }
@@ -29,7 +32,7 @@ fn register(daemon: &mut Daemon<SoftIspCamera>, id: &str) {
     // Use the sysfs entry for /dev/null as the bridge. No device is opened.
     let graph = MediaGraph::build(&Roots::default(), (1, 3), info, RawTopology::default().parse().unwrap()).unwrap();
     let camera = Camera { id: id.into(), sensor: 1, csiphy: None, lens: None, flash: None };
-    let stream = SoftIspCamera::new(crate::SharedDevice::new("unused".into()), Arc::new(graph), camera, None);
+    let stream = SoftIspCamera::new(crate::SharedDevice::new("unused".into()), Arc::new(graph), camera, None, (0, 0));
     daemon.register(id.into(), vec![], stream).unwrap();
 }
 
@@ -127,8 +130,14 @@ async fn exercise(address: &str) -> zbus::Result<()> {
 
     let properties = Proxy::new(&client, service, path.as_str(), "org.freedesktop.DBus.Properties").await?;
     let mut signals = properties.receive_signal("PropertiesChanged").await?;
-    let status =
-        Status { exposure_us: 1234.0, gain: 2.0, white_balance: [1.5, 1.0, 2.25], focus: Some(91), gpu_ms: None };
+    let status = Status {
+        exposure_us: 1234.0,
+        gain: 2.0,
+        white_balance: [1.5, 1.0, 2.25],
+        focus: Some(91),
+        focus_state: None,
+        gpu_ms: None,
+    };
     let update = |status| {
         let cameras = vec![Reading { status, ..bus.last.cameras[0].clone() }];
         let snapshot = Snapshot { cameras, ..bus.last.clone() };

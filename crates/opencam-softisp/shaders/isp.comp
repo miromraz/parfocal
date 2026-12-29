@@ -3,7 +3,8 @@
 #include "raw.glsl"
 
 layout(local_size_x = 16, local_size_y = 8) in;
-// 0/1: general bilinear/Malvar. 2/3/4: aligned and unshaded at 1x, up to 2x, or Malvar 1x.
+// 0/1: general bilinear/Malvar. 2/3/4: aligned and unshaded at 1x,
+// bilinear enlargement or up to 2x reduction, or Malvar 1x.
 layout(constant_id = 0) const int mode = 0;
 const bool malvar = mode == 1 || mode == 4;
 const bool nativeSize = mode == 2 || mode == 4;
@@ -110,7 +111,7 @@ void store(uint address, uint value, uint bytes) {
     }
 }
 
-uint byteCode(float v) { return uint(v + .5); }
+uint byteCode(float v) { return uint(clamp(v + .5, 0., 255.)); }
 
 uint chroma(uint i) {
     vec2 uv = (yuv[i].yz + yuv[i+1].yz + yuv[i+16].yz + yuv[i+17].yz) * .25;
@@ -151,9 +152,11 @@ void main() {
     if (inside) {
         // Centre-aligned bilinear resampling in linear light.
         vec2 pos = (vec2(id) + .5) * scale - .5;
-        ivec2 offset = ivec2(floor(pos)) - origin;
+        // Enlargement can put the first sample just before the crop.
+        ivec2 base = ivec2(floor(pos));
+        ivec2 offset = base - origin;
         int k = offset.y * pitch + offset.x;
-        uint cfa = phase(crop.xy + uvec2(floor(pos)));
+        uint cfa = phase(uvec2(ivec2(crop.xy) + base));
         vec3 s = demosaic(k, cfa);
         if (!nativeSize && crop.zw != dst.xy) {
             vec2 f = fract(pos);
@@ -164,9 +167,9 @@ void main() {
         if (dst.w == 2) {
             store(row + 4u * id.x, packUnorm4x8(vec4(rgb.bgr, 1.)), 4u);
         } else {
-            float y = dot(rgb, vec3(.2126, .7152, .0722));
-            yuv[i] = vec3(16. + 219. * y, 128. + (rgb.b - y) * (112. / .9278),
-                         128. + (rgb.r - y) * (112. / .7874));
+            float y = dot(rgb, vec3(.299, .587, .114));
+            yuv[i] = vec3(255. * y, 128. + (rgb.b - y) * (255. / 1.772),
+                         128. + (rgb.r - y) * (255. / 1.402));
         }
     }
     if (dst.w == 2) return;

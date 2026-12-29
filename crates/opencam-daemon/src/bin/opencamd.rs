@@ -3,7 +3,7 @@
 
 use opencam_3a::Tuning;
 use opencam_daemon::{
-    output_modes, CameraDescription, Daemon, Finished, Frontend, PipeWireFrontend, SharedDevice, SoftIspCamera,
+    largest, output_modes, CameraDescription, Daemon, Finished, Frontend, PipeWireFrontend, SharedDevice, SoftIspCamera,
 };
 use opencam_discovery::{BackendKind, Camera, MediaGraph, Monitor, Profiles, Roots};
 use opencam_pipeline::camss;
@@ -102,8 +102,9 @@ fn find_cameras(profiles: &Profiles, devices: &mut Devices) -> Result<Scan> {
                     .map_err(|e| scan.messages.push(format!("{}: {}: {e}", camera.id, file.path.display())))
                     .ok()
             });
-            let modes = match camss::sizes(&graph, &camera) {
-                Ok(sizes) => output_modes(&sizes),
+            let limits = camss::sizes(&graph, &camera).and_then(|s| Ok((s, camss::gain_codes(&graph, &camera)?)));
+            let (sizes, codes) = match limits {
+                Ok(limits) => limits,
                 // The device node can appear after the media device.
                 Err(e) => {
                     scan.messages.push(format!("{}: {e}", camera.id));
@@ -111,23 +112,27 @@ fn find_cameras(profiles: &Profiles, devices: &mut Devices) -> Result<Scan> {
                     continue;
                 }
             };
-            if modes.is_empty() {
+            let modes = output_modes(&sizes);
+            let Some(area) = largest(&sizes).filter(|_| !modes.is_empty()) else {
                 scan.messages.push(format!("{}: no usable raw mode", camera.id));
                 continue;
-            }
+            };
             let description = CameraDescription {
                 id: camera.id.clone(),
                 name: resolved.label.unwrap_or_else(|| graph.entities[&camera.sensor].name.clone()),
                 facing: resolved.facing,
                 rotation: resolved.rotation,
                 modes,
+                area,
+                autofocus: camera.lens.and(tuning.as_ref().and_then(|t| t.lens)).is_some(),
+                max_gain: tuning.as_ref().and_then(|t| t.gain.range(codes)).map_or(1, |r| r.1 as u32),
                 // The ISP exports coherent memory.
                 mappable: true,
             };
             let parts = graph.downstream(camera.sensor).into_iter().chain(camera.lens);
             let nodes = parts.map(|id| (id, graph.entities.get(&id).and_then(|e| e.devnode.clone()))).collect();
             let new = Published { description, hardware: (path.clone(), camera.clone(), nodes) };
-            scan.found.push((new, SoftIspCamera::new(device.clone(), graph.clone(), camera, tuning)));
+            scan.found.push((new, SoftIspCamera::new(device.clone(), graph.clone(), camera, tuning, area)));
         }
     }
     Ok(scan)
@@ -207,6 +212,8 @@ fn run(data: &std::path::Path) -> Result<()> {
                 Some(Err(e)) => Err(e),
                 None => Ok(()),
             };
+            let focus = daemon.borrow_mut().active(&camera.id).and_then(|c| c.status()).and_then(|s| s.focus_state);
+            frontend.set_focus_state(&camera.id, focus);
             if let Err(e) = result {
                 eprintln!("opencamd: {}: {e}", camera.name);
                 #[cfg(feature = "dbus")]
@@ -321,6 +328,9 @@ mod tests {
             facing: None,
             rotation: None,
             modes: vec![],
+            area: (0, 0),
+            autofocus: false,
+            max_gain: 1,
             mappable: true,
         };
         Published { description, hardware: ("/dev/media0".into(), camera, [(sensor, Some(node.into()))].into()) }

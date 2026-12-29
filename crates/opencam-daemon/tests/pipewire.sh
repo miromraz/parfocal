@@ -59,6 +59,11 @@ for _ in {1..100}; do
 done
 [[ -n $replacement && $replacement != "$serial" ]] || { echo "idle node was not replaced"; exit 1; }
 pw-dump >nodes.json
+# A client sets the brightness (property 6) and starts a focus search (10).
+read -r id _ < <(node)
+pw-cli set-param "$id" Props '{ 16777222: 1.5, 16777226: 0 }' >/dev/null
+sleep .3
+pw-dump >state.json
 capture a 37 video/x-raw,format=NV12 &
 a=$!
 wait_frame a
@@ -113,6 +118,14 @@ sleep .3
 pw-dump >recovered.json
 capture recovered 6 video/x-raw,format=YUY2
 sleep .4
+# One app sets the brightness. The next one locks the exposure (property 2) before it starts.
+read -r id _ < <(node)
+pw-cli set-param "$id" Props '{ 16777222: 2.0 }' >/dev/null
+capture bright 6 video/x-raw,format=YUY2
+sleep 2.2
+pw-cli set-param "$id" Props '{ 16777218: 1 }' >/dev/null
+capture locked 6 video/x-raw,format=YUY2
+sleep .4
 kill "$server_pid"
 wait "$server_pid" "$policy_pid" || true
 server
@@ -122,8 +135,9 @@ sleep .4
 python3 - <<'PY'
 from pathlib import Path
 import re, json
-nodes = [obj["info"]["props"] for obj in json.load(open("nodes.json"))
-         if obj["type"]=="PipeWire:Interface:Node" and obj["info"]["props"].get("node.name")=="opencam.test"]
+nodes_info = [obj["info"] for obj in json.load(open("nodes.json"))
+              if obj["type"]=="PipeWire:Interface:Node" and obj["info"]["props"].get("node.name")=="opencam.test"]
+nodes = [info["props"] for info in nodes_info]
 assert len(nodes)==1
 replaced = [obj["info"]["props"] for obj in json.load(open("recovered.json"))
             if obj["type"]=="PipeWire:Interface:Node" and obj["info"]["props"].get("node.name")=="opencam.test"]
@@ -131,6 +145,13 @@ assert len(replaced)==1 and replaced[0]["object.serial"] != nodes[0]["object.ser
 for key, value in {"media.role":"Camera","media.class":"Video/Source","node.description":"OpenCam Test",
                    "api.libcamera.location":"front","api.libcamera.rotation":"90"}.items():
     assert str(nodes[0][key]) == value, (key, nodes[0])
+
+names = {info["description"]: info for info in nodes_info[0]["params"]["PropInfo"]}
+assert {"ScalerCrop", "AfWindows", "AfMode", "ExposureValue"} <= set(names), names
+assert str(nodes[0]["api.libcamera.scaler-crop-maximum"]) == "0,0,128,64", nodes[0]
+state = [obj["info"]["props"] for obj in json.load(open("state.json"))
+         if obj["type"]=="PipeWire:Interface:Node" and obj["info"]["props"].get("node.name")=="opencam.test"]
+assert state[0]["api.libcamera.af-state"] == "focused", state[0]
 
 def verify(name, count, size):
     log = Path(name+'.log').read_text()
@@ -161,11 +182,20 @@ if Path("dma.log").exists():
     verify("dma",12,12288)
     expected += ["NV12"]
 verify("live",30,32768)
-verify("recovered",6,16384)
+for name in ["recovered", "bright", "locked"]:
+    verify(name,6,16384)
 verify("restart",9,32768)
-expected += ["AR24","AR24","YUYV","YUYV","XR24"]
+expected += ["AR24","AR24"] + ["YUYV"] * 4 + ["XR24"]
 log = Path("source.log").read_text()
 print(log)
+controls = re.findall(r'CONTROL (.*)', log)
+assert "exposure_compensation: 1.5" in controls[0] and controls[0].endswith("true"), controls
+bright = next(i for i, c in enumerate(controls) if "exposure_compensation: 2.0" in c)
+later = [c for c in controls[:bright] if "exposure_compensation: 1.5" not in c]
+assert later and later == controls[bright - len(later):bright], ("the next app got it too", controls)
+assert all("exposure_compensation: 0.0" in c for c in later), later
+locked = [c for c in controls if "lock_time: true" in c]
+assert len(locked) == 2 and "exposure_compensation: 0.0" in locked[1], ("a late setting brought the others back", locked)
 assert re.findall(r'START (\w+)',log) == expected
 assert re.findall(r"dispatch: (.*)", log) == ["test: not connected", "test: test capture error", "connection reset"]
 assert re.findall(r"FAILED (.*)", log) == ["test"]

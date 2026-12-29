@@ -7,10 +7,10 @@ mod focus;
 mod tuning;
 mod white_balance;
 
-pub use control::{ControlLoop, Manual, Processing, SensorRange, Settings};
+pub use control::{ControlLoop, Manual, Processing, Reached, SensorRange, Settings};
 pub use exposure::{Exposure, ExposureLimits, MeanLumaExposure};
-pub use focus::ContrastFocus;
-pub use tuning::{ColourMatrix, GainModel, LensShading, Tuning, TuningError};
+pub use focus::{ContrastFocus, FocusState};
+pub use tuning::{ColourMatrix, GainModel, LensRange, LensShading, Tuning, TuningError};
 pub use white_balance::GreyWorld;
 
 /// Measurements of one frame, after black level subtraction and before any gain.
@@ -59,8 +59,9 @@ pub trait AutoWhiteBalance: Send {
 
 /// Not created for cameras without a focus motor.
 pub trait AutoFocus: Send {
-    /// `position` is where the lens was for this frame. `None` means it can stay there.
-    fn update(&mut self, stats: &FrameStats, position: i32) -> Option<i32>;
+    /// `position` is where the lens was for this frame, and `written` where it was sent
+    /// last. `None` means it can stay there.
+    fn update(&mut self, stats: &FrameStats, position: i32, written: i32) -> Option<i32>;
     /// Start a new search, for example after a tap.
     fn trigger(&mut self);
 }

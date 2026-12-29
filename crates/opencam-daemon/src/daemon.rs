@@ -1,4 +1,4 @@
-use crate::{FrontendEvent, Mode};
+use crate::{Controls, FrontendEvent, Mode};
 use opencam_v4l2::DmaBuf;
 use std::{collections::HashMap, io};
 
@@ -8,6 +8,7 @@ pub trait CameraStream {
     fn start(&mut self, mode: Mode) -> io::Result<()>;
     fn buffers(&self) -> &[DmaBuf];
     fn release(&mut self, buffer: u32) -> io::Result<()>;
+    fn control(&mut self, controls: Controls, focus: bool);
     /// Close all devices, including after a partial start.
     fn stop(&mut self);
 }
@@ -115,6 +116,9 @@ impl<C: CameraStream> Daemon<C> {
                     }
                 }
             }
+            FrontendEvent::Control { camera, controls, focus } => {
+                self.cameras.get_mut(camera).ok_or(io::ErrorKind::NotFound)?.stream.control(controls, focus);
+            }
             FrontendEvent::Released { camera, buffer } => {
                 if let Err(e) = self.active(camera).ok_or(io::ErrorKind::NotConnected)?.release(buffer) {
                     self.fail(camera);
@@ -173,6 +177,7 @@ mod tests {
             self.returned.push(index);
             Ok(())
         }
+        fn control(&mut self, _: Controls, _: bool) {}
         fn stop(&mut self) {
             self.stops += 1;
         }

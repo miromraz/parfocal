@@ -1,7 +1,9 @@
+mod controls;
 mod params;
 mod pool;
 
-use crate::{BufferOffer, CameraDescription, Frontend, FrontendEvent};
+use crate::{BufferOffer, CameraDescription, Frontend, FrontendEvent, SAME_APP};
+use opencam_3a::FocusState;
 use opencam_discovery::Facing;
 use pipewire::{
     context::ContextRc,
@@ -28,11 +30,17 @@ struct State {
     handler: Handler,
     pool: Option<Pool>,
     failure: Option<io::Error>,
+    properties: controls::Properties,
+    /// Only what was set since the last stream ended.
+    fresh: controls::Properties,
+    ended: Option<Instant>,
 }
 
 impl State {
     fn stop(&mut self) -> io::Result<()> {
         if self.pool.take().is_some() {
+            self.ended = Some(Instant::now());
+            self.fresh = Default::default();
             (self.handler.borrow_mut())(FrontendEvent::Stop { camera: &self.camera.id })?;
         }
         Ok(())
@@ -44,6 +52,10 @@ impl State {
             return Ok(());
         };
         let choice = params::parse(&self.camera, pod)?;
+        if self.ended.is_none_or(|at| at.elapsed() > SAME_APP) {
+            self.properties = self.fresh;
+            self.control(false)?;
+        }
         let mut buffers = BufferOffer::default();
         (self.handler.borrow_mut())(FrontendEvent::Start {
             camera: &self.camera.id,
@@ -60,6 +72,17 @@ impl State {
         }
         let bytes = choice.buffers(count)?;
         stream.update_params(&mut params::pods(&bytes)?).map_err(io::Error::other)
+    }
+
+    fn set_properties(&mut self, pod: &Pod) -> io::Result<()> {
+        let focus = self.properties.update(&self.camera, pod);
+        self.fresh.update(&self.camera, pod);
+        self.control(focus)
+    }
+
+    fn control(&mut self, focus: bool) -> io::Result<()> {
+        let controls = self.properties.controls();
+        (self.handler.borrow_mut())(FrontendEvent::Control { camera: &self.camera.id, controls, focus })
     }
 
     fn collect(&mut self, stream: &Stream, core: &CoreRc) -> io::Result<()> {
@@ -122,11 +145,20 @@ impl Node {
                 },
             );
         }
+        props.insert("api.libcamera.scaler-crop-maximum", controls::area(camera));
         if let Some(rotation) = camera.rotation {
             props.insert("api.libcamera.rotation", rotation.to_string());
         }
         let stream = StreamRc::new(core.clone(), &name, props).map_err(io::Error::other)?;
-        let state = Rc::new(RefCell::new(State { camera: camera.clone(), handler, pool: None, failure: None }));
+        let state = Rc::new(RefCell::new(State {
+            camera: camera.clone(),
+            handler,
+            pool: None,
+            failure: None,
+            properties: Default::default(),
+            fresh: Default::default(),
+            ended: None,
+        }));
         let listener = stream
             .add_local_listener_with_user_data(state.clone())
             .io_changed(|_, _, id, area, size| pool::camera_clock(id, area, size))
@@ -135,6 +167,10 @@ impl Node {
                     let mut s = state.borrow_mut();
                     if let Err(e) = s.negotiate(stream, pod) {
                         s.failure = Some(e);
+                    }
+                } else if id == ParamType::Props.as_raw() {
+                    if let Some(Err(e)) = pod.map(|pod| state.borrow_mut().set_properties(pod)) {
+                        eprintln!("opencamd: controls: {e}");
                     }
                 }
             })
@@ -160,7 +196,8 @@ impl Node {
             })
             .register()
             .map_err(io::Error::other)?;
-        let formats = params::formats(camera)?;
+        let mut formats = params::formats(camera)?;
+        formats.extend(controls::infos(camera)?);
         stream
             .connect(
                 Direction::Output,
@@ -250,6 +287,21 @@ impl PipeWireFrontend {
     #[cfg(feature = "dbus")]
     pub(crate) fn streams(&self) -> impl Iterator<Item = (&str, &Stream)> {
         self.connection.iter().flat_map(|c| c.nodes.iter().map(|(id, node)| (id.as_str(), &*node.stream)))
+    }
+
+    /// Tell the apps what the autofocus does, `None` while the camera is off or without one.
+    pub fn set_focus_state(&self, id: &str, state: Option<FocusState>) {
+        let Some(node) = self.connection.as_ref().and_then(|c| c.nodes.get(id)) else { return };
+        let state = match state {
+            None => "",
+            Some(FocusState::Scanning) => "scanning",
+            Some(FocusState::Focused) => "focused",
+            Some(FocusState::Failed) => "failed",
+        };
+        let key = "api.libcamera.af-state";
+        if node.stream.properties().get(key).unwrap_or_default() != state {
+            pool::update_properties(&node.stream, &properties! { key => state });
+        }
     }
 
     pub fn poll_fd(&self) -> BorrowedFd<'_> {
