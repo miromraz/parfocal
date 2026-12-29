@@ -654,6 +654,7 @@ name = "opencam-pipeline"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "opencam-3a",
  "opencam-discovery",
  "opencam-v4l2",
 ]

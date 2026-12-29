@@ -1,11 +1,12 @@
-//! One camera from sensor to finished picture: CAMSS, the Vulkan ISP and the 3A loop.
+//! One camera from sensor to finished picture: CAMSS, the 3A loop and the GPU. The GPU
+//! develops raw frames, or only converts what a hardware image processor made of them.
 
 use crate::{CameraStream, Controls, Mode, Part, SAME_APP};
 use opencam_3a::{ControlLoop, Exposure, FocusState, Manual, Processing, Reached, SensorRange, Settings, Tuning};
 use opencam_discovery::{Camera, MediaGraph};
 use opencam_pipeline::{
     camss::{CamssBackend, CamssDevice},
-    Error, FrameControls, PipelineBackend, SensorState, StreamConfig, StreamUse,
+    Error, FrameControls, HardwareIspBackend, IspSettings, PipelineBackend, SensorState, StreamConfig, StreamUse,
 };
 use opencam_softisp::{output_format, Demosaic, IspParams, SoftIsp, VulkanIsp, ARGB8888, NV12, YUYV};
 use opencam_v4l2::{DmaBuf, Frame, Rect};
@@ -24,7 +25,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const RAW_BUFFERS: u32 = 4;
+const CAPTURE_BUFFERS: u32 = 4;
 /// Two in the ISP, one on screen, and the rest for apps that hold on to frames.
 const OUTPUT_BUFFERS: u32 = 8;
 /// In the dark, frames may take this long.
@@ -84,9 +85,12 @@ pub struct Status {
     /// `None` without automatic focus.
     pub focus_state: Option<FocusState>,
     pub gpu_ms: Option<f64>,
+    /// The hardware image processor made the picture.
+    pub processed: bool,
 }
 
-/// A camera that needs the software ISP.
+/// A camera on CAMSS. The hardware processes its pictures where it can, and the software
+/// ISP the others.
 pub struct SoftIspCamera {
     device: Rc<SharedDevice>,
     graph: Arc<MediaGraph>,
@@ -99,6 +103,8 @@ pub struct SoftIspCamera {
     /// What the last stream found out and its line time, a good start for the next one.
     reached: Option<(Reached, f64)>,
     stopped: Option<Instant>,
+    /// Use the hardware image processor where there is one.
+    pub processor: bool,
     /// The last exposure was a choice of an app or the user.
     manual_exposure: bool,
     /// A focus request that came while no control loop was there.
@@ -149,13 +155,17 @@ struct Parts<C, I> {
 struct Started {
     control: ControlLoop,
     line_ns: f64,
-    /// Width and height of the raw image.
+    /// The hardware processes the pictures.
+    processed: bool,
+    /// Width and height of the readout.
     raw: (u32, u32),
-    /// The part of it to show, and the part to measure instead of all that.
-    aim: Option<(Rect, Option<Rect>)>,
-    /// Bytes of a complete raw image.
+    aim: Aim,
+    /// Bytes of a complete frame.
     size: u32,
 }
+
+/// The part of the readout to show, and the part to measure instead of all that.
+type Aim = (Rect, Option<Rect>);
 
 impl SoftIspCamera {
     /// `area` is the largest raw size.
@@ -176,6 +186,7 @@ impl SoftIspCamera {
             area,
             reached: None,
             stopped: None,
+            processor: true,
             manual_exposure: false,
             focus_wanted: false,
             running: None,
@@ -210,6 +221,7 @@ impl SoftIspCamera {
             focus: used.focus,
             focus_state: started.control.focus_state().filter(|_| used.focus.is_some()),
             gpu_ms: isp.last_gpu_ms(),
+            processed: started.processed,
         })
     }
 
@@ -290,21 +302,22 @@ impl SoftIspCamera {
         Ok(())
     }
 
-    /// Point the ISP at the part of the raw image that the app wants.
+    /// Show and measure the part of the readout that the app wants.
     fn aim(&mut self) -> io::Result<()> {
         let Some(Running { mode, parts: Some(Parts { isp, started, .. }), .. }) = &mut self.running else {
             return Ok(());
         };
-        let (raw, target) = (started.raw, (mode.format.width, mode.format.height));
-        let shown = view(self.controls.crop, raw, target);
-        let app = view(self.controls.crop, self.area, target);
-        let aim = Some((shown, self.controls.window.map(|w| meter(w, (app, self.area), (shown, raw)))));
+        let aim = aim(self.controls, self.area, started.raw, *mode);
         if started.aim == aim {
             return Ok(());
         }
         started.aim = aim;
         started.control.view_changed();
-        isp.set_crop(Some(shown))
+        // A hardware image processor learns it with the next frame.
+        if started.processed {
+            return Ok(());
+        }
+        isp.set_crop(Some(aim.0))
     }
 
     fn job(&self, mode: Mode, cancelled: Arc<AtomicBool>) -> Job {
@@ -313,8 +326,11 @@ impl SoftIspCamera {
             camera: self.camera.clone(),
             tuning: self.tuning.clone(),
             manual: self.wanted(),
+            controls: self.controls,
+            area: self.area,
             reached: self.reached,
             mode,
+            processed: self.processor && hardware_fits(mode),
             cancelled,
         }
     }
@@ -348,8 +364,12 @@ struct Job {
     camera: Camera,
     tuning: Option<Tuning>,
     manual: Manual,
+    controls: Controls,
+    area: (u32, u32),
     reached: Option<(Reached, f64)>,
     mode: Mode,
+    /// Try the hardware image processor first.
+    processed: bool,
     cancelled: Arc<AtomicBool>,
 }
 
@@ -357,8 +377,9 @@ impl Job {
     fn run(self, mut isp: VulkanIsp, mut backend: CamssBackend) -> io::Result<Parts<CamssBackend, VulkanIsp>> {
         let deadline = Instant::now() + CLOSING;
         let mut retried = false;
+        let mut processed = self.processed;
         loop {
-            let e = match capture(&mut backend, &mut isp, &self) {
+            let e = match capture(&mut backend, &mut isp, &self, processed) {
                 Ok(started) => return Ok(Parts { isp, capture: backend, started }),
                 Err(e) => e,
             };
@@ -366,8 +387,15 @@ impl Job {
             if self.check().is_err() {
                 return Err(e);
             }
+            if processed && e.kind() == io::ErrorKind::Unsupported {
+                processed = false;
+                continue;
+            }
             let closing = e.kind() == io::ErrorKind::ResourceBusy && Instant::now() < deadline;
-            if !closing {
+            if !closing && retried && processed {
+                eprintln!("{}: {e}, going on without the image processor", self.camera.id);
+                (processed, retried) = (false, false);
+            } else if !closing {
                 if mem::replace(&mut retried, true) {
                     return Err(e);
                 }
@@ -387,17 +415,26 @@ impl Job {
     }
 }
 
-/// Configure and start capture, and point the ISP at the new raw buffers.
-fn capture(backend: &mut CamssBackend, isp: &mut VulkanIsp, job: &Job) -> io::Result<Started> {
+/// Whether an image processor can deliver pictures of this size. Titan 170's lines have
+/// at most 4096 pixels.
+fn hardware_fits(mode: Mode) -> bool {
+    let (width, height) = (mode.format.width, mode.format.height);
+    width <= 4096 && width % 16 == 0 && height % 8 == 0
+}
+
+/// Configure and start capture, and point the GPU at the new buffers.
+fn capture(backend: &mut CamssBackend, isp: &mut VulkanIsp, job: &Job, processed: bool) -> io::Result<Started> {
     job.check()?;
     let mode = job.mode;
-    let min_size = (mode.format.width, mode.format.height);
-    let config =
-        backend.configure_streams(&job.graph, &job.camera, StreamUse::Preview { min_size }).map_err(|e| match e {
-            Error::Busy(_) => io::Error::new(io::ErrorKind::ResourceBusy, e),
-            _ => io::Error::other(e),
-        })?;
-    let bayer = config.bayer.ok_or_else(|| io::Error::other("the backend does not deliver raw frames"))?;
+    let size = (mode.format.width, mode.format.height);
+    let stream = if processed { StreamUse::Processed { size } } else { StreamUse::Preview { min_size: size } };
+    let config = backend.configure_streams(&job.graph, &job.camera, stream).map_err(|e| match e {
+        Error::Busy(_) => io::Error::new(io::ErrorKind::ResourceBusy, e),
+        Error::Unsupported(_) => io::Error::new(io::ErrorKind::Unsupported, e),
+        _ => io::Error::other(e),
+    })?;
+    let raw = config.sensor.ok_or_else(|| io::Error::other("the sensor mode is unknown"))?.size;
+    let aim = aim(job.controls, job.area, raw, mode);
     let state = backend.sensor_state().map_err(io::Error::other)?;
     let range = sensor_range(&config, &state).ok_or_else(|| io::Error::other("the sensor timing is unknown"))?;
     let frame_ns = 1e9 * f64::from(mode.fps.1) / f64::from(mode.fps.0);
@@ -406,37 +443,64 @@ fn capture(backend: &mut CamssBackend, isp: &mut VulkanIsp, job: &Job) -> io::Re
         let lines = (f64::from(r.exposure.lines) * line_ns / range.line_ns) as u32;
         Reached { exposure: Exposure { lines, ..r.exposure }, ..r }
     });
-    let slowest = if min_size == VIDEO { frame_ns } else { SLOW_FRAME_NS.max(frame_ns) };
+    let slowest = if size == VIDEO { frame_ns } else { SLOW_FRAME_NS.max(frame_ns) };
     let mut control = ControlLoop::new(range, job.tuning.as_ref(), (frame_ns, slowest), start)
         .ok_or_else(|| io::Error::other("the sensor's control ranges make no sense"))?;
     control.set_manual(job.manual);
 
-    let buffers = backend.allocate_dmabufs(RAW_BUFFERS).map_err(io::Error::other)?;
+    let buffers = backend.allocate_dmabufs(CAPTURE_BUFFERS).map_err(io::Error::other)?;
     let count = buffers.len() as u32;
-    isp.import_raw(buffers, config.format, bayer)?;
-    isp.set_lens_shading(job.tuning.as_ref().and_then(|t| t.lens_shading.as_ref()))?;
+    let frame = config.format.stride * config.format.height;
+    let bytes = if let Some(bayer) = config.bayer {
+        isp.import_raw(buffers, config.format, bayer)?;
+        isp.set_lens_shading(job.tuning.as_ref().and_then(|t| t.lens_shading.as_ref()))?;
+        isp.set_crop(Some(aim.0))?;
+        frame
+    } else {
+        isp.import_processed(buffers, config.format)?;
+        frame * 3 / 2
+    };
     // The last program may have left some digital gain. The driver's default is none.
     let digital_gain = state.digital_gain.map(|g| g.default);
     let initial = control.initial();
     let taken = backend.set_controls(&FrameControls { digital_gain, ..controls(initial) }).map_err(io::Error::other)?;
     control.accepted(settings(&taken, initial));
+    if processed {
+        backend.set_isp(&isp_settings(job.tuning.as_ref(), &control.processing(0), aim)).map_err(io::Error::other)?;
+    }
     for index in 0..count {
         backend.queue_request(index, &FrameControls::default()).map_err(io::Error::other)?;
     }
     // The slowest step, and it cannot be interrupted.
     job.check()?;
     backend.start().map_err(io::Error::other)?;
-    let size = config.format.stride * config.format.height;
-    let raw = (config.format.width, config.format.height);
-    Ok(Started { control, line_ns: range.line_ns, raw, aim: None, size })
+    Ok(Started { control, line_ns: range.line_ns, processed, raw, aim, size: bytes })
+}
+
+/// Fractions of full scale.
+fn black_level(tuning: Option<&Tuning>) -> [f32; 4] {
+    tuning.map_or([0.0; 4], |t| t.black_level.map(|b| f32::from(b) / ((1u32 << t.bit_depth) - 1) as f32))
+}
+
+fn isp_settings<'a>(tuning: Option<&'a Tuning>, used: &Processing, (crop, meter): Aim) -> IspSettings<'a> {
+    IspSettings {
+        black_level: black_level(tuning),
+        digital_gain: used.digital_gain,
+        white_balance: used.white_balance,
+        colour_matrix: used.colour_matrix,
+        lens_shading: tuning.and_then(|t| t.lens_shading.as_ref()),
+        crop,
+        meter,
+    }
 }
 
 fn sensor_range(config: &StreamConfig, state: &SensorState) -> Option<SensorRange> {
-    let height = config.format.height;
+    let sensor = config.sensor?;
+    let height = sensor.size.1;
     let frame = i32::try_from(height).ok()?.checked_add(state.vblank.value)?;
     Some(SensorRange {
         height,
-        line_ns: config.sensor?.line_ns,
+        line_ns: sensor.line_ns,
         min_exposure_lines: state.exposure_lines.min,
         exposure_margin: frame.checked_sub(state.exposure_lines.max)?,
         vblank: (state.vblank.min, state.vblank.max),
@@ -531,6 +595,14 @@ fn view(crop: Option<Part>, raw: (u32, u32), target: (u32, u32)) -> Rect {
     Rect { left: part.left + cut.left, top: part.top + cut.top, ..cut }
 }
 
+/// What to show and measure of a readout of size `raw`. `area` is the largest one.
+fn aim(controls: Controls, area: (u32, u32), raw: (u32, u32), mode: Mode) -> Aim {
+    let target = (mode.format.width, mode.format.height);
+    let shown = view(controls.crop, raw, target);
+    let app = view(controls.crop, area, target);
+    (shown, controls.window.map(|w| meter(w, (app, area), (shown, raw))))
+}
+
 /// Where to measure in the raw image for a window that an app chose. The app shows `app`, a
 /// part of the largest raw size, and measures its windows there. This readout can have
 /// another shape and show less of the scene, but its part `shown` fills the same picture.
@@ -554,7 +626,7 @@ impl<C, I> Running<C, I> {
     }
 }
 
-impl<C: PipelineBackend, I: SoftIsp<Error = io::Error> + Send + 'static> Running<C, I> {
+impl<C: HardwareIspBackend, I: SoftIsp<Error = io::Error> + Send + 'static> Running<C, I> {
     fn advance(&mut self, tuning: Option<&Tuning>, finished: &mut Vec<Finished>) -> io::Result<()> {
         self.collect(finished)?;
         let Some(Parts { isp, capture, started }) = &mut self.parts else { return Ok(()) };
@@ -565,11 +637,22 @@ impl<C: PipelineBackend, I: SoftIsp<Error = io::Error> + Send + 'static> Running
         while let Some(frame) = capture.handle_frame_done().map_err(io::Error::other)? {
             frames.push(frame);
         }
-        // First, because the sensor's delay counts from the newest frame. Several can wait
+        if started.processed {
+            while let Some(stats) = capture.take_statistics().map_err(io::Error::other)? {
+                let used = started.control.processing(stats.sequence);
+                started.control.measured(&stats, &used);
+            }
+        }
+        // Soon, because the sensor's delay counts from the newest frame. Several can wait
         // here when the caller was busy.
         if let Some(asked) = frames.last().and_then(|f| started.control.frame_done(f.sequence)) {
             let taken = capture.set_controls(&controls(asked)).map_err(io::Error::other)?;
             started.control.accepted(settings(&taken, asked));
+        }
+        if let (true, Some(newest)) = (started.processed, frames.last()) {
+            // Both the sensor and the image processor show new settings in the second frame.
+            let used = started.control.processing(newest.sequence + 2);
+            capture.set_isp(&isp_settings(tuning, &used, started.aim)).map_err(io::Error::other)?;
         }
         let (good, bad): (Vec<_>, Vec<_>) =
             frames.into_iter().partition(|f| !f.corrupt && f.bytes_used >= started.size);
@@ -585,14 +668,16 @@ impl<C: PipelineBackend, I: SoftIsp<Error = io::Error> + Send + 'static> Running
         for &frame in &good[skip..] {
             let output = self.free[0];
             let used = started.control.processing(frame.sequence);
-            let full_scale = |t: &Tuning| t.black_level.map(|b| f32::from(b) / ((1u32 << t.bit_depth) - 1) as f32);
+            if started.processed {
+                isp.set_crop(Some(capture.locate(frame.sequence, started.aim.0).map_err(io::Error::other)?))?;
+            }
             let params = IspParams {
-                black_level: tuning.map_or([0.0; 4], full_scale),
+                black_level: black_level(tuning),
                 digital_gain: used.digital_gain,
                 white_balance: used.white_balance,
                 colour_matrix: used.colour_matrix,
                 demosaic: Demosaic::Bilinear,
-                meter: started.aim.and_then(|(_, meter)| meter),
+                meter: started.aim.1,
             };
             isp.submit(frame.sequence, frame.index, output, &params)?;
             self.free.pop_front();
@@ -855,6 +940,9 @@ mod tests {
         queued: Vec<u32>,
         writes: Vec<FrameControls>,
         fail_queue: bool,
+        statistics: VecDeque<FrameStats>,
+        /// Digital gains that the image processor was told.
+        gains: Vec<f32>,
     }
 
     /// Finishes work only while `works` is set.
@@ -864,6 +952,7 @@ mod tests {
         works: bool,
         fail_submit: bool,
         hang: Hang,
+        crop: Option<Rect>,
     }
 
     /// Dropping the ISP waits for this, like for a GPU that hangs.
@@ -915,7 +1004,7 @@ mod tests {
         }
         fn handle_frame_done(&mut self) -> opencam_pipeline::Result<Option<Frame>> {
             Ok(self.ready.pop_front().map(|sequence| Frame {
-                index: sequence % RAW_BUFFERS,
+                index: sequence % CAPTURE_BUFFERS,
                 sequence,
                 timestamp_ns: sequence.into(),
                 bytes_used: 100,
@@ -927,13 +1016,33 @@ mod tests {
         }
     }
 
+    impl HardwareIspBackend for FakeCapture {
+        fn set_isp(&mut self, settings: &IspSettings) -> opencam_pipeline::Result<()> {
+            self.gains.push(settings.digital_gain);
+            Ok(())
+        }
+        fn locate(&mut self, sequence: u32, part: Rect) -> opencam_pipeline::Result<Rect> {
+            Ok(Rect { left: sequence as i32, ..part })
+        }
+        fn take_statistics(&mut self) -> opencam_pipeline::Result<Option<FrameStats>> {
+            Ok(self.statistics.pop_front())
+        }
+    }
+
     impl SoftIsp for FakeIsp {
         type Error = io::Error;
         fn import_raw(&mut self, _: &[DmaBuf], _: PixelFormat, _: BayerOrder) -> io::Result<()> {
             unreachable!()
         }
+        fn import_processed(&mut self, _: &[DmaBuf], _: PixelFormat) -> io::Result<()> {
+            unreachable!()
+        }
         fn import_output(&mut self, _: &[DmaBuf], _: PixelFormat) -> io::Result<()> {
             unreachable!()
+        }
+        fn set_crop(&mut self, crop: Option<Rect>) -> io::Result<()> {
+            self.crop = crop;
+            Ok(())
         }
         fn submit(&mut self, sequence: u32, _: u32, _: u32, _: &IspParams) -> io::Result<()> {
             if self.fail_submit {
@@ -975,8 +1084,9 @@ mod tests {
                 started: Started {
                     control: ControlLoop::new(range, None, frame_ns, None).unwrap(),
                     line_ns: range.line_ns,
+                    processed: false,
                     raw: (1920, 1080),
-                    aim: None,
+                    aim: (Rect { left: 0, top: 0, width: 1920, height: 1080 }, None),
                     size: 100,
                 },
             }),
@@ -995,6 +1105,28 @@ mod tests {
 
     fn parts(r: &mut Running<FakeCapture, FakeIsp>) -> &mut Parts<FakeCapture, FakeIsp> {
         r.parts.as_mut().unwrap()
+    }
+
+    #[test]
+    fn hardware_statistics_set_the_next_frames() {
+        let mut r = running();
+        let p = parts(&mut r);
+        p.started.processed = true;
+        p.capture.ready.push_back(5);
+        let black = FrameStats { sequence: 4, luma_histogram: vec![1, 0], mean_rgb: [0.0; 3], sharpness: 0.0 };
+        p.capture.statistics.push_back(black);
+        r.advance(None, &mut vec![]).unwrap();
+        let p = parts(&mut r);
+        // The second frame has the sensor's new exposure, a third too short for the black
+        // picture. With the old exposure it would be the full factor of four.
+        assert_eq!((p.capture.writes.len(), p.capture.gains.len()), (1, 1));
+        assert!((p.capture.gains[0] - 1.33).abs() < 0.01, "{:?}", p.capture.gains);
+        // Each picture is cut according to its own frame.
+        assert_eq!(p.isp.crop.unwrap().left, 5);
+        // Every frame tells the processor, because it can have been busy.
+        p.capture.ready.push_back(6);
+        r.advance(None, &mut vec![]).unwrap();
+        assert_eq!(parts(&mut r).capture.gains.len(), 2);
     }
 
     #[test]

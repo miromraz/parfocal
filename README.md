@@ -16,12 +16,13 @@ was tested in daylight yet. No package exists. AI assistants wrote most of the c
 | Image processing with Vulkan (demosaic, white balance, gamma, NV12, YUYV, BGRA) | Works on Adreno 618 |
 | Exposure, white balance and focus control | Work, not judged in daylight yet |
 | Zoom, tap to focus, exposure and focus lock, manual exposure from apps | Work in Snapshot on the Galaxy A52 |
-| Noise reduction | Missing. On the A52, photos have 1 to 3 times the fine noise of libcamera's in room light and 4 to 7 times in a nearly dark room |
+| Noise reduction | Missing. On the A52 with GPU processing, photos have 1 to 3 times the fine noise of libcamera's in room light and 4 to 7 times in a nearly dark room |
 | PipeWire cameras, several apps per camera, power-down when unused | Work on both phones |
 | D-Bus control of manual settings | Works on both phones |
 | Torch over D-Bus | Not tried on a phone |
 | Colour matrices and lens shading | Supported in the tuning files, no sensor measured |
-| Hardware image processors (`HardwareIspBackend`) | Only the interface exists |
+| Image processor of the Snapdragon 720G (Titan 170) | Works on all five cameras of the Galaxy A52, with a kernel driver that is not in mainline yet. Uses crop, scaling, black level, lens shading, white balance, colour matrix, gamma and the brightness and focus statistics |
+| Noise filter of that processor, and the separate noise and sharpening processor (IPE) | Not used yet |
 
 ## Try it
 
@@ -57,12 +58,17 @@ The `.dng` has no colour matrix, because none has been measured. Colours will lo
 | Phone | Kernel | Result |
 |-|-|-|
 | Google Pixel 4a | 7.4.0-sm7150-sunfish-review17 | Both cameras, also at the same time |
-| Samsung Galaxy A52 4G | 7.4.0-sm7125-a52q-review27 and review32 | All five cameras, two of them at the same time |
+| Samsung Galaxy A52 4G | 7.4.0-sm7125-a52q-review27, review32 and review33 | All five cameras, two of them at the same time |
 
 On 29 December 2026 `opencamd` delivered every frame that the sensors sent in runs of 25 to
 130 frames, at 1280x720 and 1920x1080. It used 7 to 8% of one processor core. The GPU needed
 6 to 29 ms per 1280x720 picture. All camera devices were closed 0.1 seconds after the last
 app stopped.
+
+With the image processor of the A52 the GPU only scales and converts the finished picture:
+0.7 ms at 1440x1080 instead of 8 to 28 ms, and 1.5 to 3.5 ms at 1920x1080. The first picture
+of the main camera comes after 1.1 instead of 2 seconds. Fine noise is higher, up to twice as
+much on the front camera, because the sensor no longer averages neighbouring pixels.
 
 Raw capture ran at 30 frames per second on every camera and also delivered the largest modes:
 4032x3024 and 3280x2464 on the Pixel, and 9248x6936 (main), 6528x4896 (front), 4000x3000
@@ -70,7 +76,7 @@ Raw capture ran at 30 frames per second on every camera and also delivered the l
 
 Known limits:
 
-- The main camera of the A52 needs two seconds to start. Its driver sends about 2000 register
+- The main camera of the A52 needs one to two seconds to start. Its driver sends about 2000 register
   writes one by one.
 - The ultrawide and macro cameras of the A52 share a receiver, so only one of them can run.
 - An app gets no error when its camera fails, for example because a driver hangs. Its picture
@@ -87,7 +93,7 @@ Known limits:
 |-|-|
 | `opencam-v4l2` | Safe wrappers for the media, subdevice, video, DMA-BUF and request ioctls |
 | `opencam-discovery` | Media graph, device tree matching, profiles, hotplug events |
-| `opencam-pipeline` | `PipelineBackend` trait and the Qualcomm CAMSS raw capture backend |
+| `opencam-pipeline` | `PipelineBackend` and `HardwareIspBackend` traits, the Qualcomm CAMSS backend and its Titan 170 image processor |
 | `opencam-softisp` | `SoftIsp` trait and its Vulkan compute implementation |
 | `opencam-3a` | Exposure, white balance and focus control, tuning file format |
 | `opencam-daemon` | `opencamd` with its PipeWire and D-Bus sides, and `opencam-ctl` |

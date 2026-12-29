@@ -1,12 +1,16 @@
-//! Raw capture on Qualcomm CAMSS: sensor, optional bridge, CSIPHY, CSID, VFE raw dump
-//! interface (RDI), video node. The pixel path and its statistics stay unused.
+//! Capture on Qualcomm CAMSS: sensor, optional bridge, CSIPHY, CSID, VFE, video node. The
+//! VFE stores raw frames through its raw dump interface (RDI). With an extended driver it
+//! can also process them on its pixel path (PIX).
 
 use crate::{
-    ControlTiming, Error, FrameControls, PipelineBackend, Result, SensorMode, SensorState, StreamConfig, StreamUse,
+    titan170::{self, Titan170},
+    ControlTiming, Error, FrameControls, HardwareIspBackend, IspSettings, PipelineBackend, Result, SensorMode,
+    SensorState, StreamConfig, StreamUse,
 };
+use opencam_3a::FrameStats;
 use opencam_discovery::{Camera, MediaGraph};
 use opencam_v4l2::{
-    control, function, selection, BayerOrder, BufferPool, DmaBuf, Frame, Link, MbusFormat, MediaDevice, PadId,
+    control, function, selection, BayerOrder, BufferPool, DmaBuf, FourCc, Frame, Link, MbusFormat, MediaDevice, PadId,
     PixelFormat, Rect, Subdev, VideoNode, Which,
 };
 use std::{
@@ -67,22 +71,37 @@ impl CamssDevice {
     }
 }
 
-/// Links from a sensor to a video node, avoiding the entities in `busy`.
-pub fn route(graph: &MediaGraph, sensor: u32, busy: &HashSet<u32>) -> Option<Vec<Link>> {
-    walk(graph, sensor, busy, 8)
+/// What the VFE makes of the sensor's data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Output {
+    Raw,
+    Processed,
 }
 
-fn walk(graph: &MediaGraph, entity: u32, busy: &HashSet<u32>, depth: u32) -> Option<Vec<Link>> {
+/// Links from a sensor to a video node, avoiding the entities in `busy`.
+pub fn route(graph: &MediaGraph, sensor: u32, output: Output, busy: &HashSet<u32>) -> Option<Vec<Link>> {
+    walk(graph, sensor, output, busy, 8)
+}
+
+fn walk(graph: &MediaGraph, entity: u32, output: Output, busy: &HashSet<u32>, depth: u32) -> Option<Vec<Link>> {
     let depth = depth.checked_sub(1)?;
-    let csid = graph.entities.get(&entity)?.name.strip_prefix("msm_csid");
+    let name = &graph.entities.get(&entity)?.name;
     graph.outgoing(entity).find_map(|link| {
         let sink = graph.entities.get(&link.sink.entity)?;
-        // Source pad 1 of CSID n carries virtual channel 0 to the first RDI of VFE n.
-        let wrong_output = csid.is_some_and(|n| link.source.index != 1 || sink.name != format!("msm_vfe{n}_rdi0"));
-        if busy.contains(&sink.id) || wrong_output {
+        let fits = match (name.strip_prefix("msm_csid"), output) {
+            // Source pad 1 of CSID n carries virtual channel 0 to the first RDI of VFE n.
+            (Some(n), Output::Raw) => link.source.index == 1 && sink.name == format!("msm_vfe{n}_rdi0"),
+            (Some(n), Output::Processed) => sink.name == format!("msm_vfe{n}_pix"),
+            // The statistics node hangs on the pixel path too.
+            (None, _) => !name.starts_with("msm_vfe") || sink.name.contains("_video"),
+        };
+        if busy.contains(&sink.id) || !fits {
             return None;
         }
-        let rest = if sink.function == function::VIDEO_IO { vec![] } else { walk(graph, sink.id, busy, depth)? };
+        let rest = match sink.function {
+            function::VIDEO_IO => vec![],
+            _ => walk(graph, sink.id, output, busy, depth)?,
+        };
         Some([vec![*link], rest].concat())
     })
 }
@@ -103,10 +122,13 @@ pub fn conflicts<'a>(graph: &'a MediaGraph, route: &'a [Link]) -> impl Iterator<
 pub fn rank_modes(mut modes: Vec<(MbusFormat, Rect)>, stream: StreamUse) -> Vec<(MbusFormat, Rect)> {
     let area = |m: &(MbusFormat, Rect)| u64::from(m.0.width) * u64::from(m.0.height);
     modes.sort_by_key(area);
+    // A preview may lose a fifth of the width. The binned mode of the S5KGW1P reads 4000 of
+    // 4624 columns, and its full view has eight times as many pixels. For an image
+    // processor they are no burden, and shrinking them keeps more detail. 1088 lines
+    // instead of 1080 cost it half a percent of the width.
+    let kept = if matches!(stream, StreamUse::Processed { .. }) { 98 } else { 80 };
     let (mut good, mut rest): (Vec<_>, Vec<_>) = match stream {
-        // A preview may lose a fifth of the width. The binned mode of the S5KGW1P reads
-        // 4000 of 4624 columns, and its full view has eight times as many pixels.
-        StreamUse::Preview { min_size } => {
+        StreamUse::Preview { min_size } | StreamUse::Processed { size: min_size } => {
             // Sensor columns that remain when the image is cut to the wanted shape.
             let visible = |(format, crop): &(MbusFormat, Rect)| {
                 let shape = u64::from(format.height) * u64::from(min_size.0) / u64::from(min_size.1.max(1));
@@ -115,7 +137,7 @@ pub fn rank_modes(mut modes: Vec<(MbusFormat, Rect)>, stream: StreamUse) -> Vec<
             let widest = modes.iter().map(visible).max().unwrap_or(0);
             modes.into_iter().partition(|mode| {
                 let covers = mode.0.width >= min_size.0 && mode.0.height >= min_size.1;
-                covers && visible(mode) * 5 >= widest * 4
+                covers && visible(mode) * 100 >= widest * kept
             })
         }
         StreamUse::Still { max_pixels } => {
@@ -124,7 +146,7 @@ pub fn rank_modes(mut modes: Vec<(MbusFormat, Rect)>, stream: StreamUse) -> Vec<
             (good, rest)
         }
     };
-    if matches!(stream, StreamUse::Preview { .. }) {
+    if !matches!(stream, StreamUse::Still { .. }) {
         rest.reverse();
     }
     good.append(&mut rest);
@@ -172,6 +194,7 @@ struct Active {
     lens: Option<Subdev>,
     node: Option<VideoNode>,
     pool: Option<BufferPool>,
+    isp: Option<Titan170>,
 }
 
 pub struct CamssBackend {
@@ -187,6 +210,10 @@ impl CamssBackend {
     /// The caller cleans up through `teardown`, also after an error.
     fn configure(&mut self, graph: &MediaGraph, camera: &Camera, stream: StreamUse) -> Result<StreamConfig> {
         let mut graph = graph.clone();
+        let output = match stream {
+            StreamUse::Processed { .. } => Output::Processed,
+            _ => Output::Raw,
+        };
         let route = {
             // Held until the links are set, so that no other stream puts them back meanwhile.
             let mut in_use = self.device.in_use();
@@ -194,15 +221,15 @@ impl CamssBackend {
             graph.links = self.device.media.topology()?.links;
             let graph = &graph;
             let sensor_busy = in_use.contains(&camera.sensor);
-            let Some(route) = route(graph, camera.sensor, &in_use).filter(|_| !sensor_busy) else {
-                return Err(match self::route(graph, camera.sensor, &HashSet::new()) {
+            let Some(route) = route(graph, camera.sensor, output, &in_use).filter(|_| !sensor_busy) else {
+                return Err(match self::route(graph, camera.sensor, output, &HashSet::new()) {
                     Some(_) => Error::Busy(format!("a running camera shares hardware with {}", camera.id)),
-                    None => Error::Unsupported(format!("no raw capture path for {}", camera.id)),
+                    None => Error::Unsupported(format!("no path for {output:?} pictures of {}", camera.id)),
                 });
             };
             let entities: Vec<u32> = [camera.sensor].into_iter().chain(route.iter().map(|l| l.sink.entity)).collect();
             in_use.extend(&entities);
-            self.active = Some(Active { entities, sensor: None, lens: None, node: None, pool: None });
+            self.active = Some(Active { entities, sensor: None, lens: None, node: None, pool: None, isp: None });
             let steps = conflicts(graph, &route).map(|l| (l, false));
             for (link, enable) in steps.chain(route.iter().filter(|l| !l.enabled()).map(|l| (l, true))) {
                 self.device.media.setup_link(link, enable)?;
@@ -223,21 +250,50 @@ impl CamssBackend {
             .windows(2)
             .map(|pair| Ok((open(pair[0].sink.entity)?, pair[0].sink, pair[1].source)))
             .collect::<Result<Vec<_>>>()?;
-        let (format, crop) = rank_modes(sensor_modes(&sensor)?, stream)
+        let mut modes = sensor_modes(&sensor)?;
+        let whole = modes.iter().map(|m| m.1).reduce(around);
+        if output == Output::Processed {
+            modes.retain(|(format, _)| titan170::accepts(*format));
+        }
+        // The format of the last stage's output.
+        let delivered = |format: MbusFormat| match stream {
+            StreamUse::Processed { size: (width, height) } => MbusFormat { width, height, code: YUYV8_1_5X8 },
+            _ => format,
+        };
+        let (format, crop) = rank_modes(modes, stream)
             .into_iter()
-            .find(|(format, _)| propagate(&stages, Which::Try, *format).is_ok())
-            .ok_or_else(|| Error::Unsupported(format!("no raw mode of {} fits the receiver", camera.id)))?;
+            .find(|(format, _)| propagate(&stages, Which::Try, *format, delivered(*format)).is_ok())
+            .ok_or_else(|| Error::Unsupported(format!("no mode of {} fits the receiver", camera.id)))?;
         let chosen = sensor.set_format(0, Which::Active, format)?;
         if chosen != format {
             return Err(Error::Unsupported(format!("sensor offered {format} and set {chosen}")));
         }
-        propagate(&stages, Which::Active, format)?;
+        propagate(&stages, Which::Active, format, delivered(format))?;
 
+        let missing = |what: &str| Error::Unsupported(format!("{what} node is missing"));
         let node = route.last().and_then(|l| graph.entities.get(&l.sink.entity)?.devnode.as_ref());
-        let node = VideoNode::open(node.ok_or_else(|| Error::Unsupported("video node is missing".into()))?)?;
-        let Some(bayer) = BayerOrder::from_mbus(format.code) else { unreachable!("sensor_modes filters") };
-        let pixels = node.set_format(format.width, format.height, bayer.packed())?;
-        check_layout(&pixels, format, bayer)?;
+        let node = VideoNode::open(node.ok_or_else(|| missing("video"))?)?;
+        let (pixels, bayer) = if let StreamUse::Processed { size: (width, height) } = stream {
+            // The settings and statistics nodes have the name of the pixel path.
+            let pix = route.last().and_then(|l| graph.entities.get(&l.source.entity)?.name.strip_suffix("pix"));
+            let open = |what: &str| {
+                let name = format!("{}{what}", pix.unwrap_or_default());
+                let found = graph.entities.values().find(|e| e.name == name);
+                found.and_then(|e| e.devnode.as_deref()).ok_or_else(|| missing(what))
+            };
+            let view = whole.map_or([0.0, 0.0, 1.0, 1.0], |whole| share(crop, whole));
+            let nodes = (open("params")?, open("stats")?);
+            active.isp = Some(Titan170::open(nodes, (format.width, format.height), (width, height), view)?);
+            let pixels = node.set_format(width, height, NV12)?;
+            check_layout(&pixels, (width, height), NV12, width, 3)?;
+            (pixels, None)
+        } else {
+            let Some(bayer) = BayerOrder::from_mbus(format.code) else { unreachable!("sensor_modes filters") };
+            let pixels = node.set_format(format.width, format.height, bayer.packed())?;
+            let line = format.width.div_ceil(4) * 5;
+            check_layout(&pixels, (format.width, format.height), bayer.packed(), line, 2)?;
+            (pixels, Some(bayer))
+        };
 
         // A missing or broken focus motor makes a fixed-focus camera, not an error.
         let lens = camera.lens.and_then(|id| open(id).ok()).filter(|l| l.control(control::FOCUS_ABSOLUTE).is_ok());
@@ -248,7 +304,8 @@ impl CamssBackend {
         let slowed = (FRAME_NS / line_ns) as i32 - format.height as i32;
         sensor.set_controls(&[(control::VBLANK, slowed.clamp(vblank.min, vblank.max))], None)?;
         (active.sensor, active.lens, active.node) = (Some(sensor), lens, Some(node));
-        Ok(StreamConfig { format: pixels, bayer: Some(bayer), sensor: Some(SensorMode { crop, line_ns }) })
+        let size = (format.width, format.height);
+        Ok(StreamConfig { format: pixels, bayer, sensor: Some(SensorMode { size, crop, line_ns }) })
     }
 
     fn pool(&mut self) -> Result<&mut BufferPool> {
@@ -263,30 +320,57 @@ fn not_ready() -> Error {
     Error::Unsupported("the stream is not configured or has no buffers".into())
 }
 
-/// Set one format along the chain. Every stage has to pass it on unchanged.
-fn propagate(stages: &[(Subdev, PadId, PadId)], which: Which, format: MbusFormat) -> Result<()> {
-    for (stage, sink, source) in stages {
-        for got in [stage.set_format(sink.index, which, format)?, stage.set_format(source.index, which, format)?] {
-            if got != format {
-                return Err(Error::Unsupported(format!("entity {} turns {format} into {got}", sink.entity)));
+const NV12: FourCc = FourCc(u32::from_le_bytes(*b"NV12"));
+/// `MEDIA_BUS_FMT_YUYV8_1_5X8`, the bus code for NV12 between the pixel path and its node.
+const YUYV8_1_5X8: u32 = 0x2004;
+
+/// The smallest rectangle around both.
+fn around(a: Rect, b: Rect) -> Rect {
+    let side = |a: (i32, u32), b: (i32, u32)| {
+        let start = a.0.min(b.0);
+        let end = (i64::from(a.0) + i64::from(a.1)).max(i64::from(b.0) + i64::from(b.1));
+        (start, (end - i64::from(start)) as u32)
+    };
+    let (left, width) = side((a.left, a.width), (b.left, b.width));
+    let (top, height) = side((a.top, a.height), (b.top, b.height));
+    Rect { left, top, width, height }
+}
+
+/// Position and size of `part` as fractions of `whole`.
+fn share(part: Rect, whole: Rect) -> [f32; 4] {
+    let (width, height) = (whole.width.max(1) as f32, whole.height.max(1) as f32);
+    let (left, top) = ((part.left - whole.left) as f32, (part.top - whole.top) as f32);
+    [left / width, top / height, part.width as f32 / width, part.height as f32 / height]
+}
+
+/// Set one format along the chain. Every stage has to pass it on unchanged, and the last
+/// one has to deliver `last`.
+fn propagate(stages: &[(Subdev, PadId, PadId)], which: Which, format: MbusFormat, last: MbusFormat) -> Result<()> {
+    for (i, (stage, sink, source)) in stages.iter().enumerate() {
+        let out = if i + 1 == stages.len() { last } else { format };
+        for (pad, want) in [(sink.index, format), (source.index, out)] {
+            let got = stage.set_format(pad, which, want)?;
+            if got != want {
+                return Err(Error::Unsupported(format!("entity {} turns {want} into {got}", sink.entity)));
             }
         }
     }
     Ok(())
 }
 
-fn check_layout(got: &PixelFormat, want: MbusFormat, bayer: BayerOrder) -> Result<()> {
-    let line = want.width.div_ceil(4) * 5;
-    let fits = got.stride >= line && u64::from(got.stride) * u64::from(want.height) <= u64::from(got.size);
-    if (got.width, got.height, got.fourcc) != (want.width, want.height, bayer.packed()) || !fits {
-        return Err(Error::Unsupported(format!("video node answered {want} with {got:?}")));
+/// `line` is the least number of bytes in a line, and `halves` counts the planes' lines in
+/// halves of the picture's height.
+fn check_layout(got: &PixelFormat, size: (u32, u32), fourcc: FourCc, line: u32, halves: u32) -> Result<()> {
+    let bytes = u64::from(got.stride) * u64::from(size.1) * u64::from(halves) / 2;
+    if ((got.width, got.height), got.fourcc) != (size, fourcc) || got.stride < line || bytes > u64::from(got.size) {
+        return Err(Error::Unsupported(format!("video node answered {size:?} {fourcc} with {got:?}")));
     }
     Ok(())
 }
 
 impl PipelineBackend for CamssBackend {
     fn match_topology(&self, graph: &MediaGraph, camera: &Camera) -> bool {
-        graph.bridge.info.driver == "qcom-camss" && route(graph, camera.sensor, &HashSet::new()).is_some()
+        graph.bridge.info.driver == "qcom-camss" && route(graph, camera.sensor, Output::Raw, &HashSet::new()).is_some()
     }
 
     fn configure_streams(&mut self, graph: &MediaGraph, camera: &Camera, stream: StreamUse) -> Result<StreamConfig> {
@@ -372,6 +456,10 @@ impl PipelineBackend for CamssBackend {
     }
 
     fn start(&mut self) -> Result<()> {
+        // The driver refuses settings and statistics once pictures flow.
+        if let Some(isp) = self.active.as_mut().and_then(|a| a.isp.as_mut()) {
+            isp.start()?;
+        }
         Ok(self.pool()?.start()?)
     }
 
@@ -386,10 +474,32 @@ impl PipelineBackend for CamssBackend {
     fn teardown(&mut self) -> Result<()> {
         let Some(mut active) = self.active.take() else { return Ok(()) };
         let stopped = active.pool.as_mut().map_or(Ok(()), |p| p.stop().map_err(Error::from));
+        let stopped = stopped.and(active.isp.as_mut().map_or(Ok(()), Titan170::stop));
         // Links cannot change while a node or subdevice still streams.
+        active.isp = None;
         (active.pool, active.node, active.lens, active.sensor) = (None, None, None, None);
         let released = self.device.release(&active.entities);
         stopped.and(released)
+    }
+}
+
+impl CamssBackend {
+    fn isp(&mut self) -> Result<&mut Titan170> {
+        self.active.as_mut().and_then(|a| a.isp.as_mut()).ok_or_else(not_ready)
+    }
+}
+
+impl HardwareIspBackend for CamssBackend {
+    fn set_isp(&mut self, settings: &IspSettings) -> Result<()> {
+        self.isp()?.apply(settings)
+    }
+
+    fn locate(&mut self, sequence: u32, part: Rect) -> Result<Rect> {
+        self.isp()?.locate(sequence, part)
+    }
+
+    fn take_statistics(&mut self) -> Result<Option<FrameStats>> {
+        self.isp()?.take_statistics()
     }
 }
 

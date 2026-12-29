@@ -1,7 +1,9 @@
 //! The interface between the daemon and the code for one kind of capture hardware.
 
 pub mod camss;
+mod titan170;
 
+use opencam_3a::{FrameStats, LensShading};
 use opencam_discovery::{Camera, MediaGraph};
 use opencam_v4l2::{BayerOrder, ControlInfo, DmaBuf, Frame, PixelFormat, Rect};
 use std::{fmt, os::fd::BorrowedFd};
@@ -52,6 +54,9 @@ pub enum StreamUse {
     /// with four pixels per colour filter also offer 32 or 64 megapixels, which in low
     /// light are worse than their binned modes.
     Still { max_pixels: u32 },
+    /// Pictures of this size from the hardware image processor, which shrinks a readout
+    /// with the full view.
+    Processed { size: (u32, u32) },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -65,6 +70,8 @@ pub struct StreamConfig {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SensorMode {
+    /// Size of the readout. A processed picture can have another one.
+    pub size: (u32, u32),
     /// The part of the pixel array that the image shows.
     pub crop: Rect,
     /// Time to read one line. Exposure and vertical blanking count in lines.
@@ -140,13 +147,35 @@ pub trait PipelineBackend: Send {
     fn teardown(&mut self) -> Result<()>;
 }
 
-/// The extra queues of a hardware ISP, in the style of `rkisp1` and `mali-c55`.
-/// The blobs use the driver's own uAPI layout, which only its 3A code interprets.
-pub trait HardwareIspBackend: PipelineBackend {
-    fn queue_parameters(&mut self, sequence: u32, parameters: &[u8]) -> Result<()>;
+/// What a hardware image processor does to the readout. Rectangles are in its pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct IspSettings<'a> {
+    /// R, Gr, Gb and B as fractions of full scale.
+    pub black_level: [f32; 4],
+    pub digital_gain: f32,
+    pub white_balance: [f32; 3],
+    /// White-balanced sensor RGB to linear sRGB.
+    pub colour_matrix: [[f32; 3]; 3],
+    pub lens_shading: Option<&'a LensShading>,
+    /// The part to show, with the shape of the picture.
+    pub crop: Rect,
+    /// The part to measure instead of all that `crop` shows.
+    pub meter: Option<Rect>,
+}
 
-    /// Statistics of a finished frame and its sequence number.
-    fn take_statistics(&mut self) -> Result<Option<(u32, Vec<u8>)>>;
+/// A backend that can also process pictures, after `configure_streams` with
+/// [`StreamUse::Processed`]. Call `set_isp` once before `start`.
+pub trait HardwareIspBackend: PipelineBackend {
+    /// Change the settings. They take effect with the second frame from now, or later when
+    /// the driver is busy. So call this for every frame, also without a change.
+    fn set_isp(&mut self, settings: &IspSettings) -> Result<()>;
+
+    /// Where the picture of a frame shows `part` of the readout. A crop takes time to
+    /// apply, and hardware that cannot enlarge delivers more than a deep zoom needs.
+    fn locate(&mut self, sequence: u32, part: Rect) -> Result<Rect>;
+
+    /// Measurements of a finished frame, only from the part that `set_isp` asked for last.
+    fn take_statistics(&mut self) -> Result<Option<FrameStats>>;
 }
 
 // The daemon picks a backend at run time, so both traits have to stay object safe.

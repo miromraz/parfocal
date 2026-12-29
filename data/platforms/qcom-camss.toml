@@ -1,5 +1,6 @@
-# Qualcomm Snapdragon camera interfaces. Mainline has no ISP driver for these SoCs,
-# so opencam takes raw frames from the RDI outputs and processes them on the GPU.
+# Qualcomm Snapdragon camera interfaces. opencam uses the image processor if the kernel
+# driver offers it (the "pix" outputs with settings and statistics, not in mainline yet).
+# Otherwise it takes raw frames from the RDI outputs and processes them on the GPU.
 
 [[bridge]]
 # The Galaxy A52's SM7125 reports qcom,sc7180-camss (checked on 29 December 2026).

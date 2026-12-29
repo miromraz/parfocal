@@ -1,6 +1,7 @@
 //! Runs on a phone with free cameras: `hardware --ignored --nocapture`. Takes the
 //! directory with the profiles from OPENCAM_DATA. With OPENCAM_OUT it saves the last
-//! picture of each camera there as raw NV12.
+//! picture of each camera there as raw NV12. With OPENCAM_GPU the hardware image processor
+//! stays unused, and OPENCAM_TRACE prints the brightness of every picture.
 
 use opencam_3a::Tuning;
 use opencam_daemon::{largest, output_modes, CameraStream, SharedDevice, SoftIspCamera};
@@ -36,7 +37,9 @@ fn cameras() -> Vec<Found> {
             let sizes = camss::sizes(&graph, &camera).unwrap();
             let name = resolved.label.unwrap_or_else(|| camera.id.clone());
             let area = largest(&sizes).unwrap();
-            found.push((name, SoftIspCamera::new(device.clone(), graph.clone(), camera, tuning, area), sizes));
+            let mut camera = SoftIspCamera::new(device.clone(), graph.clone(), camera, tuning, area);
+            camera.processor = std::env::var_os("OPENCAM_GPU").is_none();
+            found.push((name, camera, sizes));
         }
     }
     found
@@ -85,6 +88,7 @@ fn finished_pictures() {
     let wanted = std::env::var("OPENCAM_SIZE").unwrap_or("1280x720".into());
     let frames: u32 = std::env::var("OPENCAM_FRAMES").map_or(75, |n| n.parse().unwrap());
     let only = std::env::var("OPENCAM_CAMERA").ok();
+    let trace = std::env::var_os("OPENCAM_TRACE").is_some();
     for (name, mut camera, sizes) in cameras() {
         if only.as_ref().is_some_and(|only| *only != name) {
             continue;
@@ -109,6 +113,17 @@ fn finished_pictures() {
                     seen += 1;
                     if seen % 25 == 0 {
                         println!("  {:?}", camera.status().unwrap());
+                    }
+                    if trace {
+                        let s = camera.status().unwrap();
+                        // SAFETY: the picture is finished and its buffer was not released.
+                        let picture = unsafe { camera.buffers()[f.buffer as usize].map() }.unwrap();
+                        let luma = picture[..(mode.format.stride * mode.format.height) as usize].iter().step_by(997);
+                        let mean = luma.clone().map(|&v| f64::from(v)).sum::<f64>() / luma.len() as f64;
+                        println!(
+                            "  {} {:.0} us x{:.2} lens {:?} luma {mean:.1}",
+                            f.sequence, s.exposure_us, s.gain, s.focus
+                        );
                     }
                     if seen < frames {
                         camera.release(f.buffer).unwrap();

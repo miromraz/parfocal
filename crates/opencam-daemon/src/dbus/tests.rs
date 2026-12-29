@@ -137,6 +137,7 @@ async fn exercise(address: &str) -> zbus::Result<()> {
         focus: Some(91),
         focus_state: None,
         gpu_ms: None,
+        processed: false,
     };
     let update = |status| {
         let cameras = vec![Reading { status, ..bus.last.cameras[0].clone() }];

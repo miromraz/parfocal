@@ -11,5 +11,6 @@ workspace = true
 
 [dependencies]
 libc.workspace = true
+opencam-3a.workspace = true
 opencam-discovery.workspace = true
 opencam-v4l2.workspace = true
