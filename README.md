@@ -178,6 +178,11 @@ start the cameras, alone and together, and check for lost frames and for a clean
 
 `crates/opencam-v4l2/src/abi.rs` is generated. Run `regen-abi.sh` after changing `abi.h`.
 
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). Code written with AI assistants is welcome if a person
+answers for it.
+
 ## License
 
 GPL-3.0-or-later, see [LICENSE](LICENSE).

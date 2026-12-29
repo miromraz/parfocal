@@ -6,9 +6,10 @@
 //! it, none of this runs.
 //!
 //! The arithmetic has to match bit for bit, down to where a value is rounded to `f32`. It was
-//! ported from the `ipe` and `a52q-bps` directories and `camss_bps.cpp` of a libcamera fork for the
-//! Galaxy A52 (LGPL-2.1-or-later), which was itself checked against recordings of the original camera. The tests compare with
-//! recordings of that fork. They need the tuning, so they do not run by default.
+//! ported from a libcamera fork for the Galaxy A52 (LGPL-2.1-or-later): its `ipe` and
+//! `a52q-bps` directories and `camss_bps.cpp`. That fork was itself checked against recordings
+//! of the original camera. The tests compare with recordings of the fork. They need the
+//! tuning, so they do not run by default.
 //!
 //! The names of the parts (ANR, TF, LTM, ...) are Qualcomm's.
 
