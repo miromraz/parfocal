@@ -125,6 +125,7 @@ def verify(name, count, size):
     return seqs
 a = verify("a",37,12288)
 b = verify("b",8,12288)
+assert min(a) > 4, "published the stale startup frames"
 assert len(a & b) >= 3 and max(a)>max(b)
 verify("c",5,16384)
 expected = ["NV12","YUYV"]

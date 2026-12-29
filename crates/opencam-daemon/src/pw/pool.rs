@@ -12,6 +12,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+const SUSPEND_AFTER: Duration = Duration::from_millis(500);
+
 struct Slot {
     memory: DmaBuf,
     raw: *mut pw_buffer,
@@ -131,7 +133,7 @@ impl Pool {
             if since.elapsed() > Duration::from_secs(2) {
                 return Err(io::Error::new(io::ErrorKind::TimedOut, "all camera buffers pinned"));
             }
-            if !self.suspending && since.elapsed() > Duration::from_millis(500) {
+            if !self.suspending && since.elapsed() > SUSPEND_AFTER {
                 suspend(core, stream.node_id())?;
                 self.suspending = true;
             }
@@ -146,13 +148,21 @@ impl Pool {
         Ok(())
     }
 
-    /// False while waiting for the initial set of buffers.
+    /// False if the caller can immediately reuse the slot.
     pub fn send(&mut self, stream: &Stream, index: u32, sequence: u32, pts: i64, rotation: u32) -> io::Result<bool> {
         let slot = self.slots.get_mut(index as usize).ok_or_else(invalid)?;
         if slot.sent.is_some() {
             return Err(io::ErrorKind::ResourceBusy.into());
         }
         if !slot.dequeued || stream.state() != pipewire::stream::StreamState::Streaming {
+            return Ok(false);
+        }
+        // A new pipewiresrc schedules every frame relative to the first PTS it
+        // sees. A stale first frame makes it hold fresh buffers past suspend,
+        // even after renegotiation. Any frame can be a new client's first.
+        // SAFETY: the live stream uses CLOCK_MONOTONIC, like the capture timestamps.
+        let now = unsafe { pipewire::sys::pw_stream_get_nsec(stream.as_raw_ptr()) } as i64;
+        if now.saturating_sub(pts) >= SUSPEND_AFTER.as_nanos() as i64 {
             return Ok(false);
         }
         // SAFETY: exclusive dequeue from this stream. The metadata array is valid
