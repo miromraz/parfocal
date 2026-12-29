@@ -1,13 +1,13 @@
 //! What Android's camera software on Titan 170 phones calculates for each frame: the settings
-//! of the image processor (IFE) and of the noise and sharpening processor (IPE), from the
-//! manufacturer's tuning and the measured light.
+//! of the image processor (IFE), of the noise and sharpening processor (IPE) and of the one that
+//! develops photos (BPS), from the manufacturer's tuning and the measured light.
 //!
 //! The tuning is not part of opencam. Its owner can export it from their own phone. Without
 //! it, none of this runs.
 //!
 //! The arithmetic has to match bit for bit, down to where a value is rounded to `f32`. It was
-//! ported from the `ipe` directory of a libcamera fork for the Galaxy A52 (LGPL-2.1-or-later),
-//! which was itself checked against recordings of the original camera. The tests compare with
+//! ported from the `ipe` and `a52q-bps` directories and `camss_bps.cpp` of a libcamera fork for the
+//! Galaxy A52 (LGPL-2.1-or-later), which was itself checked against recordings of the original camera. The tests compare with
 //! recordings of that fork. They need the tuning, so they do not run by default.
 //!
 //! The names of the parts (ANR, TF, LTM, ...) are Qualcomm's.
@@ -15,11 +15,13 @@
 pub mod anr;
 pub mod asf;
 pub mod block;
+pub mod bps;
 pub mod colour;
 pub mod ife;
 pub mod ltm;
 pub mod maths;
 pub mod motion;
+pub mod still;
 pub mod tf;
 mod tree;
 pub mod video;

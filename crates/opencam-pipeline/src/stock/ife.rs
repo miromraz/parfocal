@@ -13,7 +13,7 @@ const WHITE: f32 = 16383.0;
 /// Colours of the sensor's filter: R, Gr, Gb, B.
 const COLOURS: usize = 4;
 /// Points of a linearization curve: eight inputs, then nine outputs.
-const CURVE: usize = 17;
+pub(super) const CURVE: usize = 17;
 
 /// All blocks but crop, focus windows and lens shading. `readout` is the size of the
 /// sensor's image. Without the second processor, `alone`, its colours and tones go in here.
@@ -25,7 +25,8 @@ pub fn ife(tree: &Tree, shot: &Shot, alone: bool, readout: (u32, u32)) -> Result
     let mut blocks = vec![];
 
     if let Some(gtm) = ife.member("gtm") {
-        blocks.push(global_tone(&by_contrast(gtm, shot.contrast, "lux", shot.lux)?)?);
+        let words = global_tone(&by_contrast(gtm, shot.contrast, "lux", shot.lux)?)?;
+        blocks.push(Block::new(0x8009).longs(words).finish(520));
     }
 
     let levels = ife.get("bls")?;
@@ -95,7 +96,7 @@ fn by_contrast(regions: &Tree, contrast: f64, key: &str, trigger: f64) -> Result
     blend(&rows(pair.a)?, &rows(pair.b)?, pair.ratio)
 }
 
-fn rounded(value: f64, high: i64) -> i64 {
+pub(super) fn rounded(value: f64, high: i64) -> i64 {
     (value + 0.5).floor().clamp(0.0, high as f64) as i64
 }
 
@@ -103,10 +104,8 @@ fn values<const N: usize>(all: &[f64], what: &str) -> Result<[f64; N]> {
     all.try_into().map_err(|_| Refused(format!("{what}: {} values instead of {N}", all.len())))
 }
 
-fn black_level(region: &[f64]) -> Result<(u16, Vec<u8>)> {
-    let [level, red, blue, green_red, green_blue, ..] = *region else {
-        return Err(Refused("black level".into()));
-    };
+/// What to take off for black, and how much to stretch the rest.
+pub(super) fn black_offset(level: f64) -> (u16, u32) {
     let offset = (level + 0.5).floor() as i64;
     let scale = match offset {
         _ if level == 16384.0 => 2048,
@@ -116,14 +115,21 @@ fn black_level(region: &[f64]) -> Result<(u16, Vec<u8>)> {
             (f64::from((f64::from(stretch) * 2048.0) as f32) as i64).min(131_071) & 0xffff
         }
     };
-    let limit = |v: f64| (v as i64).min(16383) as u16;
-    let offset = offset.min(16383) as u16;
-    let thresholds = [red, green_blue, blue, green_red].map(limit);
-    Ok((offset, Block::new(0x8002).words([offset, 0]).longs([scale as u32]).words(thresholds).finish(32)))
+    (offset.min(16383) as u16, scale as u32)
 }
 
-/// Brightness ratios for 65 fixed levels.
-fn global_tone(region: &[f64]) -> Result<Vec<u8>> {
+fn black_level(region: &[f64]) -> Result<(u16, Vec<u8>)> {
+    let [level, red, blue, green_red, green_blue, ..] = *region else {
+        return Err(Refused("black level".into()));
+    };
+    let (offset, scale) = black_offset(level);
+    let limit = |v: f64| (v as i64).min(16383) as u16;
+    let thresholds = [red, green_blue, blue, green_red].map(limit);
+    Ok((offset, Block::new(0x8002).words([offset, 0]).longs([scale]).words(thresholds).finish(32)))
+}
+
+/// Brightness ratios for 64 fixed levels, then the slopes between them.
+pub(super) fn global_tone(region: &[f64]) -> Result<Vec<u32>> {
     const LEVELS: [i64; 65] = [
         0, 2, 4, 7, 13, 21, 31, 45, 62, 83, 107, 137, 169, 201, 233, 265, 297, 329, 361, 428, 463, 499, 538, 578, 621,
         665, 712, 760, 811, 863, 919, 976, 1037, 1098, 1164, 1230, 1300, 1371, 1447, 1524, 1605, 1687, 1774, 1861,
@@ -141,8 +147,7 @@ fn global_tone(region: &[f64]) -> Result<Vec<u8>> {
         let half = if rise >= 0 { width / 2 } else { -(width / 2) };
         ((rise + half) / width).clamp(-(1 << 25), (1 << 25) - 1) as u32
     });
-    let bases = ratios[..64].iter().map(|r| *r as u32 & 0x3_ffff);
-    Ok(Block::new(0x8009).longs(bases.chain(slopes)).finish(520))
+    Ok(ratios[..64].iter().map(|r| *r as u32 & 0x3_ffff).chain(slopes).collect())
 }
 
 /// The output of a linearization curve.
@@ -161,7 +166,7 @@ fn evaluate(curve: &[f64], x: f32) -> f32 {
     low + (x - from) * (high - low) / (to - from)
 }
 
-fn blend_curves(a: &[f64], b: &[f64], ratio: f32) -> Result<Vec<f64>> {
+pub(super) fn blend_curves(a: &[f64], b: &[f64], ratio: f32) -> Result<Vec<f64>> {
     require(a.len() == COLOURS * CURVE && b.len() == a.len(), "linearization")?;
     if ratio == 0.0 {
         return Ok(a.to_vec());

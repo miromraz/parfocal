@@ -3,16 +3,16 @@
 use super::{
     anr::anr10,
     asf::asf30,
-    colour::{cc13, cs20, gamma15, tdl10},
-    ltm::Ltm13,
+    colour::{cc13, cs20, exactly, gamma15, tdl10},
+    ltm::{Ltm13, Tables},
     motion::{ica2_lut, Motion},
-    tf::{tf10, TfJob},
+    tf::{tf10, Tf10, TfJob},
     Picture, Result, Shot, Tree,
 };
 
 /// Control numbers of the driver's `qcom-icp-ipe.h`.
 const BASE: u32 = 0x0098_0900 + 0x1300;
-const STAGES: u32 = BASE;
+pub(super) const STAGES: u32 = BASE;
 const CCM: u32 = BASE + 1;
 const CST: u32 = BASE + 2;
 const CV: u32 = BASE + 3;
@@ -28,6 +28,7 @@ const TF_PARAMS: u32 = BASE + 12;
 const TF_REGS: u32 = BASE + 13;
 const TF_REFINEMENT: u32 = BASE + 14;
 pub const TF_RESET: u32 = BASE + 15;
+pub(super) const INPUT_ICA: u32 = BASE + 17;
 const TDL: u32 = BASE + 18;
 const CS: u32 = BASE + 19;
 const GRA: u32 = BASE + 20;
@@ -46,7 +47,7 @@ const NO_PAST: u32 = 4;
 /// Smaller changes of the light do not count.
 const SAME: f64 = 1e-9;
 
-/// Controls with their content, sorted by number.
+/// Controls with their content, in the order in which they have to be set.
 pub type Controls = Vec<(u32, Vec<u8>)>;
 
 /// The settings of one stream, frame by frame.
@@ -124,54 +125,77 @@ impl Video {
         compared: bool,
     ) -> Result<Controls> {
         let (tree, picture) = (&self.tree, self.picture);
-        let Shot { gain, lux, temperature_k: cct, contrast, .. } = *shot;
-        let given = |name: &str| Ok(bytes(&tree.get(name)?.numbers()?.iter().map(|v| *v as u32).collect::<Vec<_>>()));
-
-        let suppression = cs20(tree.get("cs20")?, lux, gain, contrast)?;
-        let sharpening = asf30(tree.get("asf30")?, gain, lux, contrast, picture)?;
-        let noise = anr10(tree.get("anr10")?, gain, lux, contrast, id, picture)?;
+        let Shot { gain, lux, contrast, .. } = *shot;
         let time = tf10(tree.get("tf10")?, gain, lux, contrast, confidence, compared, picture, TfJob::default())?;
         let tones = self.tones.calculate(tree.get("ltm13")?, &self.gamma, lux, contrast, previous_lux)?;
 
-        // The tables hold several values in each number, and the driver takes them apart.
-        const ROWS: [usize; 9] = [4, 1, 1, 4, 1, 1, 2, 2, 2];
-        let mut table = vec![];
-        for (numbers, rows) in sharpening.tables.iter().zip(ROWS) {
-            for row in 0..rows {
-                let start = table.len();
-                table.extend(numbers.iter().map(|n| (n >> (8 * row)) as u8));
-                table.resize(start + 256, 0);
-            }
-        }
-
-        Ok(vec![
+        let mut controls = common(tree, shot, picture, id, given::<102>(tree, "gra")?, &time, &tones)?;
+        controls.extend([
             (STAGES, bytes(&[ALL_STAGES])),
-            (CCM, bytes(&cc13(tree.get("cc13")?, cct, lux, gain)?)),
-            (CST, given("cst")?),
-            (CV, given("cv")?),
-            (GAMMA, gamma15(tree.get("gamma15")?, cct, lux, gain)?.iter().flat_map(|v| v.to_le_bytes()).collect()),
-            (ASF_PARAMS, bytes(&sharpening.iq)),
-            (ASF_REGS, bytes(&sharpening.regs)),
-            (ASF_LUT, table),
-            (ANR_PARAMS, bytes(&noise.iq[..14])),
-            (ANR_REGS, bytes(&noise.regs[0])),
-            (LTM_PARAMS, bytes(&tones.iq)),
-            (LTM_LUTS, bytes(&tones.tables.concat())),
-            (TF_PARAMS, bytes(&time.iq[..86])),
-            (TF_REGS, bytes(&time.regs[0])),
-            (TF_REFINEMENT, bytes(&time.refinement)),
-            (TDL, bytes(&tdl10(tree.get("tdl10")?, cct, lux, gain)?)),
-            (CS, bytes(&suppression)),
-            (GRA, given("gra")?),
-            (ANR_DC_PARAMS, bytes(&noise.iq[14..])),
-            (ANR_DC_REGS, bytes(&noise.regs[1..].concat())),
             (TF_DC_PARAMS, bytes(&time.iq[86..86 * 3])),
             (TF_DC_REGS, bytes(&time.regs[1..3].concat())),
-        ])
+        ]);
+        controls.sort_by_key(|control| control.0);
+        Ok(controls)
     }
 }
 
-fn bytes(numbers: &[u32]) -> Vec<u8> {
+/// What a photo needs as well as a stream. `id` varies the noise that hides steps between
+/// colours. The order is that of the original's photos.
+pub(super) fn common(
+    tree: &Tree,
+    shot: &Shot,
+    picture: Picture,
+    id: u32,
+    grain: Vec<u8>,
+    time: &Tf10,
+    tones: &Tables,
+) -> Result<Controls> {
+    let Shot { gain, lux, temperature_k: cct, contrast, .. } = *shot;
+    let sharpening = asf30(tree.get("asf30")?, gain, lux, contrast, picture)?;
+    let noise = anr10(tree.get("anr10")?, gain, lux, contrast, id, picture)?;
+
+    // The tables hold several values in each number, and the driver takes them apart.
+    const ROWS: [usize; 9] = [4, 1, 1, 4, 1, 1, 2, 2, 2];
+    let mut table = vec![];
+    for (numbers, rows) in sharpening.tables.iter().zip(ROWS) {
+        for row in 0..rows {
+            let start = table.len();
+            table.extend(numbers.iter().map(|n| (n >> (8 * row)) as u8));
+            table.resize(start + 256, 0);
+        }
+    }
+
+    Ok(vec![
+        (CST, given::<21>(tree, "cst")?),
+        (CCM, bytes(&cc13(tree.get("cc13")?, cct, lux, gain)?)),
+        (CV, given::<14>(tree, "cv")?),
+        (GAMMA, gamma15(tree.get("gamma15")?, cct, lux, gain)?.iter().flat_map(|v| v.to_le_bytes()).collect()),
+        (LTM_PARAMS, bytes(&tones.iq)),
+        (LTM_LUTS, bytes(&tones.tables.concat())),
+        (TDL, bytes(&tdl10(tree.get("tdl10")?, cct, lux, gain)?)),
+        (CS, bytes(&cs20(tree.get("cs20")?, lux, gain, contrast)?)),
+        (GRA, grain),
+        (ASF_REGS, bytes(&sharpening.regs)),
+        (ASF_PARAMS, bytes(&sharpening.iq)),
+        (ASF_LUT, table),
+        (ANR_PARAMS, bytes(&noise.iq[..14])),
+        (ANR_REGS, bytes(&noise.regs[0])),
+        (ANR_DC_PARAMS, bytes(&noise.iq[14..])),
+        (ANR_DC_REGS, bytes(&noise.regs[1..].concat())),
+        (TF_PARAMS, bytes(&time.iq[..86])),
+        (TF_REGS, bytes(&time.regs[0])),
+        (TF_REFINEMENT, bytes(&time.refinement)),
+    ])
+}
+
+/// A control that the tuning has as it is, in `N` numbers.
+fn given<const N: usize>(tree: &Tree, name: &str) -> Result<Vec<u8>> {
+    let numbers: [f64; N] = exactly(tree.get(name)?.numbers()?, "a fixed control has a wrong size")?;
+    Ok(bytes(&numbers.map(|v| v as u32)))
+}
+
+pub(super) fn bytes(numbers: &[u32]) -> Vec<u8> {
     numbers.iter().flat_map(|n| n.to_le_bytes()).collect()
 }
 

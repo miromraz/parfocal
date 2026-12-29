@@ -4,6 +4,7 @@
 
 use crate::{
     ipe::{Ipe, Program},
+    photo::Photo,
     stock::Tree,
     titan170::{self, Stock, Titan170, Windows},
     ControlTiming, Error, FrameControls, HardwareIspBackend, IspSettings, PipelineBackend, Result, SensorMode,
@@ -130,7 +131,9 @@ pub fn rank_modes(mut modes: Vec<(MbusFormat, Rect)>, stream: StreamUse) -> Vec<
     // instead of 1080 cost it half a percent of the width.
     let kept = if matches!(stream, StreamUse::Processed { .. }) { 98 } else { 80 };
     let (mut good, mut rest): (Vec<_>, Vec<_>) = match stream {
-        StreamUse::Preview { min_size } | StreamUse::Processed { size: min_size } => {
+        StreamUse::Preview { min_size }
+        | StreamUse::Processed { size: min_size }
+        | StreamUse::Photo { size: min_size } => {
             // Sensor columns that remain when the image is cut to the wanted shape.
             let visible = |(format, crop): &(MbusFormat, Rect)| {
                 let shape = u64::from(format.height) * u64::from(min_size.0) / u64::from(min_size.1.max(1));
@@ -198,6 +201,7 @@ struct Active {
     pool: Option<BufferPool>,
     isp: Option<Titan170>,
     ipe: Option<Ipe>,
+    photo: Option<Photo>,
     /// Newest frame from the sensor that nobody asked for yet.
     captured: Option<u32>,
     /// What the last frame showed.
@@ -209,12 +213,14 @@ pub struct CamssBackend {
     active: Option<Active>,
     /// The manufacturer's.
     tuning: Option<Arc<Tree>>,
-    /// The second processor failed, so go on without it.
+    /// The processors behind the first one failed, so go on without them.
     ipe_failed: bool,
 }
 
 /// Frames for the image processor to fill, while a second one works on others.
 const INPUTS: u32 = 5;
+/// Photos are large. One is in the works, and the GPU has the others.
+const PHOTOS: u32 = 3;
 
 impl CamssBackend {
     pub fn new(device: Arc<CamssDevice>) -> Self {
@@ -258,6 +264,7 @@ impl CamssBackend {
                 pool: None,
                 isp: None,
                 ipe: None,
+                photo: None,
                 captured: None,
                 windows: None,
             });
@@ -330,7 +337,15 @@ impl CamssBackend {
             let pixels = node.set_format(format.width, format.height, bayer.packed())?;
             let line = format.width.div_ceil(4) * 5;
             check_layout(&pixels, (format.width, format.height), bayer.packed(), line, 2)?;
-            (pixels, Some(bayer))
+            if matches!(stream, StreamUse::Photo { .. }) {
+                let ready = self.tuning.clone().filter(|_| !self.ipe_failed);
+                let tree = ready.ok_or_else(|| Error::Unsupported("no tuning or no processor for photos".into()))?;
+                let (photo, pixels) = Photo::open(tree, pixels, bayer).inspect_err(|_| self.ipe_failed = true)?;
+                active.photo = Some(photo);
+                (pixels, None)
+            } else {
+                (pixels, Some(bayer))
+            }
         };
 
         // A missing or broken focus motor makes a fixed-focus camera, not an error.
@@ -422,6 +437,11 @@ impl PipelineBackend for CamssBackend {
     fn allocate_dmabufs(&mut self, count: u32) -> Result<&[DmaBuf]> {
         let active = self.active.as_mut().ok_or_else(not_ready)?;
         let node = active.node.take().ok_or_else(not_ready)?;
+        if let Some(photo) = &mut active.photo {
+            let pool = active.pool.insert(node.into_pool(count)?);
+            photo.allocate(pool.buffers(), PHOTOS).inspect_err(|_| self.ipe_failed = true)?;
+            return Ok(photo.outputs());
+        }
         let Some(ipe) = &mut active.ipe else { return Ok(active.pool.insert(node.into_pool(count)?).buffers()) };
         let pool = active.pool.insert(node.into_pool(INPUTS)?);
         ipe.allocate(pool.buffers(), count).inspect_err(|_| self.ipe_failed = true)?;
@@ -479,9 +499,10 @@ impl PipelineBackend for CamssBackend {
 
     fn queue_request(&mut self, buffer: u32, controls: &FrameControls) -> Result<ControlTiming> {
         self.set_controls(controls)?;
-        match self.active.as_mut().and_then(|a| a.ipe.as_mut()) {
-            Some(ipe) => ipe.give(buffer).inspect_err(|_| self.ipe_failed = true)?,
-            None => self.pool()?.queue(buffer, None)?,
+        match &mut self.active {
+            Some(Active { photo: Some(photo), .. }) => photo.give(buffer).inspect_err(|_| self.ipe_failed = true)?,
+            Some(Active { ipe: Some(ipe), .. }) => ipe.give(buffer).inspect_err(|_| self.ipe_failed = true)?,
+            _ => self.pool()?.queue(buffer, None)?,
         }
         // CAMSS has no Request API.
         Ok(ControlTiming::Delayed)
@@ -506,7 +527,7 @@ impl PipelineBackend for CamssBackend {
         }
         let active = self.active.as_mut().ok_or_else(not_ready)?;
         let pool = active.pool.as_mut().ok_or_else(not_ready)?;
-        if active.ipe.is_some() {
+        if active.ipe.is_some() || active.photo.is_some() {
             (0..pool.buffers().len() as u32).try_for_each(|index| pool.queue(index, None))?;
         }
         Ok(pool.start()?)
@@ -514,12 +535,26 @@ impl PipelineBackend for CamssBackend {
 
     fn poll_fds(&self) -> Vec<BorrowedFd<'_>> {
         let active = self.active.iter();
-        active.flat_map(|a| a.pool.iter().map(|p| p.as_fd()).chain(a.ipe.iter().flat_map(Ipe::poll_fds))).collect()
+        active
+            .flat_map(|a| {
+                let pool = a.pool.iter().map(|p| p.as_fd());
+                pool.chain(a.ipe.iter().flat_map(Ipe::poll_fds)).chain(a.photo.iter().flat_map(Photo::poll_fds))
+            })
+            .collect()
     }
 
     fn handle_frame_done(&mut self) -> Result<Option<Frame>> {
         let active = self.active.as_mut().ok_or_else(not_ready)?;
         let pool = active.pool.as_ref().ok_or_else(not_ready)?;
+        if let Some(photo) = &mut active.photo {
+            while let Some(frame) = pool.dequeue()? {
+                active.captured = Some(frame.sequence);
+                photo.take(frame).map_or(Ok(()), |unused| pool.queue(unused.index, None))?;
+            }
+            let (raw, done) = photo.advance().inspect_err(|_| self.ipe_failed = true)?;
+            raw.map_or(Ok(()), |raw| pool.queue(raw.index, None))?;
+            return Ok(done);
+        }
         let (Some(ipe), Some(isp)) = (&mut active.ipe, &mut active.isp) else {
             let frame = pool.dequeue()?;
             active.captured = frame.map(|f| f.sequence).or(active.captured);
@@ -542,8 +577,8 @@ impl PipelineBackend for CamssBackend {
 
     fn teardown(&mut self) -> Result<()> {
         let Some(mut active) = self.active.take() else { return Ok(()) };
-        // It still reads the pool's buffers.
-        active.ipe = None;
+        // They still read the pool's buffers.
+        (active.ipe, active.photo) = (None, None);
         let stopped = active.pool.as_mut().map_or(Ok(()), |p| p.stop().map_err(Error::from));
         let stopped = stopped.and(active.isp.as_mut().map_or(Ok(()), Titan170::stop));
         // Links cannot change while a node or subdevice still streams.
@@ -558,6 +593,10 @@ impl CamssBackend {
     fn isp(&mut self) -> Result<&mut Titan170> {
         self.active.as_mut().and_then(|a| a.isp.as_mut()).ok_or_else(not_ready)
     }
+
+    fn photo(&mut self) -> Option<&mut Photo> {
+        self.active.as_mut()?.photo.as_mut()
+    }
 }
 
 impl HardwareIspBackend for CamssBackend {
@@ -571,15 +610,23 @@ impl HardwareIspBackend for CamssBackend {
     }
 
     fn set_isp(&mut self, settings: &IspSettings) -> Result<()> {
-        self.isp()?.apply(settings)
+        let Some(Active { photo: Some(photo), pool, .. }) = &mut self.active else {
+            return self.isp()?.apply(settings);
+        };
+        let unused = photo.apply(settings).inspect_err(|_| self.ipe_failed = true)?;
+        Ok(unused.zip(pool.as_ref()).map_or(Ok(()), |(frame, pool)| pool.queue(frame.index, None))?)
     }
 
     fn locate(&mut self, sequence: u32, part: Rect) -> Result<Rect> {
-        self.isp()?.locate(sequence, part)
+        // A photo shows the whole readout.
+        self.photo().map(|_| Ok(part)).unwrap_or_else(|| self.isp()?.locate(sequence, part))
     }
 
     fn take_statistics(&mut self) -> Result<Option<FrameStats>> {
-        self.isp()?.take_statistics()
+        match self.photo() {
+            Some(photo) => Ok(photo.take_statistics()),
+            None => self.isp()?.take_statistics(),
+        }
     }
 }
 

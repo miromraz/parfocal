@@ -73,19 +73,26 @@ impl SharedDevice {
 pub struct StockTuning {
     pictures: Option<Arc<[u8]>>,
     video: Option<Arc<[u8]>>,
+    photos: Option<Arc<[u8]>>,
 }
 
 impl StockTuning {
-    /// They lie beside our tuning file: `NAME.tree`, and `NAME-video.tree` for recordings.
+    /// They lie beside our tuning file: `NAME.tree`, `NAME-video.tree` for recordings and
+    /// `NAME-photo.tree`.
     pub fn beside(tuning: &Path) -> Self {
         let name = tuning.file_stem().unwrap_or_default().to_string_lossy();
         let read = |what: &str| fs::read(tuning.with_file_name(format!("{name}{what}.tree"))).ok().map(Arc::from);
-        Self { pictures: read(""), video: read("-video") }
+        Self { pictures: read(""), video: read("-video"), photos: read("-photo") }
     }
 
-    fn for_size(&self, size: (u32, u32)) -> Option<Arc<[u8]>> {
+    /// How the hardware makes pictures of this size, if it can, and the settings for that.
+    fn plan(&self, mode: Mode) -> (Option<StreamUse>, Option<Arc<[u8]>>) {
+        let size = (mode.format.width, mode.format.height);
+        if let Some(photos) = self.photos.as_ref().filter(|_| size.0 > VIDEO.0) {
+            return (Some(StreamUse::Photo { size }), Some(photos.clone()));
+        }
         let video = self.video.as_ref().filter(|_| size == VIDEO);
-        video.or(self.pictures.as_ref()).cloned()
+        (hardware_fits(mode).then_some(StreamUse::Processed { size }), video.or(self.pictures.as_ref()).cloned())
     }
 }
 
@@ -345,6 +352,7 @@ impl SoftIspCamera {
     }
 
     fn job(&self, mode: Mode, cancelled: Arc<AtomicBool>) -> Job {
+        let (hardware, stock) = self.stock.plan(mode);
         Job {
             graph: self.graph.clone(),
             camera: self.camera.clone(),
@@ -354,8 +362,8 @@ impl SoftIspCamera {
             area: self.area,
             reached: self.reached,
             mode,
-            processed: self.processor && hardware_fits(mode),
-            stock: self.stock.for_size((mode.format.width, mode.format.height)),
+            hardware: hardware.filter(|_| self.processor),
+            stock,
             cancelled,
         }
     }
@@ -393,8 +401,8 @@ struct Job {
     area: (u32, u32),
     reached: Option<(Reached, f64)>,
     mode: Mode,
-    /// Try the hardware image processor first.
-    processed: bool,
+    /// Try the hardware image processors first.
+    hardware: Option<StreamUse>,
     stock: Option<Arc<[u8]>>,
     cancelled: Arc<AtomicBool>,
 }
@@ -406,9 +414,9 @@ impl Job {
         }
         let deadline = Instant::now() + CLOSING;
         let mut retried = false;
-        let mut processed = self.processed;
+        let mut hardware = self.hardware;
         loop {
-            let e = match capture(&mut backend, &mut isp, &self, processed) {
+            let e = match capture(&mut backend, &mut isp, &self, hardware) {
                 Ok(started) => return Ok(Parts { isp, capture: backend, started }),
                 Err(e) => e,
             };
@@ -416,14 +424,17 @@ impl Job {
             if self.check().is_err() {
                 return Err(e);
             }
-            if processed && e.kind() == io::ErrorKind::Unsupported {
-                processed = false;
+            if hardware.is_some() && e.kind() == io::ErrorKind::Unsupported {
+                if matches!(hardware, Some(StreamUse::Photo { .. })) {
+                    eprintln!("{}: {e}, the GPU makes the photos", self.camera.id);
+                }
+                hardware = None;
                 continue;
             }
             let closing = e.kind() == io::ErrorKind::ResourceBusy && Instant::now() < deadline;
-            if !closing && retried && processed {
+            if !closing && retried && hardware.is_some() {
                 eprintln!("{}: {e}, going on without the image processor", self.camera.id);
-                (processed, retried) = (false, false);
+                (hardware, retried) = (None, false);
             } else if !closing {
                 if mem::replace(&mut retried, true) {
                     return Err(e);
@@ -452,11 +463,17 @@ fn hardware_fits(mode: Mode) -> bool {
 }
 
 /// Configure and start capture, and point the GPU at the new buffers.
-fn capture(backend: &mut CamssBackend, isp: &mut VulkanIsp, job: &Job, processed: bool) -> io::Result<Started> {
+fn capture(
+    backend: &mut CamssBackend,
+    isp: &mut VulkanIsp,
+    job: &Job,
+    hardware: Option<StreamUse>,
+) -> io::Result<Started> {
     job.check()?;
     let mode = job.mode;
     let size = (mode.format.width, mode.format.height);
-    let stream = if processed { StreamUse::Processed { size } } else { StreamUse::Preview { min_size: size } };
+    let processed = hardware.is_some();
+    let stream = hardware.unwrap_or(StreamUse::Preview { min_size: size });
     let config = backend.configure_streams(&job.graph, &job.camera, stream).map_err(|e| match e {
         Error::Busy(_) => io::Error::new(io::ErrorKind::ResourceBusy, e),
         Error::Unsupported(_) => io::Error::new(io::ErrorKind::Unsupported, e),
@@ -892,6 +909,21 @@ mod tests {
         assert_eq!(sizes(&[(1296, 972)]), [(1280, 720), (1280, 960), (640, 480)]);
         assert_eq!(sizes(&[]), []);
         assert_eq!(sizes(&[(0, 480), (640, 0)]), []);
+    }
+
+    #[test]
+    fn each_size_gets_its_processors() {
+        let tree = |name: &str| Some(Arc::from(name.as_bytes()));
+        let all = StockTuning { pictures: tree("pictures"), video: tree("video"), photos: tree("photos") };
+        let plan =
+            |stock: &StockTuning, w, h| stock.plan(Mode { format: output_format(w, h, NV12).unwrap(), fps: (30, 1) });
+        let size = (1440, 1080);
+        assert_eq!(plan(&all, 1440, 1080), (Some(StreamUse::Processed { size }), all.pictures.clone()));
+        assert_eq!(plan(&all, VIDEO.0, VIDEO.1), (Some(StreamUse::Processed { size: VIDEO }), all.video.clone()));
+        let size = (4608, 3456);
+        assert_eq!(plan(&all, 4608, 3456), (Some(StreamUse::Photo { size }), all.photos.clone()));
+        // Too large for the image processor, so the GPU has to do it.
+        assert_eq!(plan(&StockTuning { photos: None, ..all }, 4608, 3456).0, None);
     }
 
     #[test]

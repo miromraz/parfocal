@@ -260,7 +260,7 @@ fn container(blocks: &[&Vec<u8>]) -> Vec<u8> {
 }
 
 /// The light that these settings are for.
-fn shot(s: &IspSettings) -> Shot {
+pub(crate) fn shot(s: &IspSettings) -> Shot {
     let white_balance = s.white_balance.map(f64::from);
     Shot {
         gain: f64::from(s.gain).max(1.0),

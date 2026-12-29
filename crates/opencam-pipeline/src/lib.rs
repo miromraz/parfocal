@@ -2,6 +2,7 @@
 
 pub mod camss;
 mod ipe;
+mod photo;
 mod stock;
 mod titan170;
 
@@ -65,6 +66,10 @@ pub enum StreamUse {
     /// Pictures of this size from the hardware image processor, which shrinks a readout
     /// with the full view.
     Processed { size: (u32, u32) },
+    /// Photos from the hardware, each made from one raw frame with all care and slower than
+    /// the frames come. They have the size of the smallest readout that covers `size`. This
+    /// needs the manufacturer's tuning.
+    Photo { size: (u32, u32) },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -176,7 +181,7 @@ pub struct IspSettings<'a> {
 }
 
 /// A backend that can also process pictures, after `configure_streams` with
-/// [`StreamUse::Processed`]. Call `set_isp` once before `start`.
+/// [`StreamUse::Processed`] or [`StreamUse::Photo`]. Call `set_isp` once before `start`.
 pub trait HardwareIspBackend: PipelineBackend {
     /// Give the hardware the manufacturer's own tuning, in a format that only this backend
     /// knows. It then decides about noise, sharpness, colours and tones. Without it, the

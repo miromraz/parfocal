@@ -22,7 +22,8 @@ was tested in daylight yet. No package exists. AI assistants wrote most of the c
 | Torch over D-Bus | Not tried on a phone |
 | Colour matrices and lens shading | Supported in the tuning files, no sensor measured |
 | Image processor of the Snapdragon 720G (Titan 170) | Works on all five cameras of the Galaxy A52, with a kernel driver that is not in mainline yet. Uses crop, scaling, black level, lens shading, white balance, colour matrix, gamma and the brightness and focus statistics |
-| Its noise and sharpening processor (IPE), with the motion estimator (LRME) | Works for preview and video up to 1920x1088 on all five cameras of the Galaxy A52, at 30 frames per second. Needs drivers that are not in mainline yet and the phone's own tuning, see [stock tuning](#stock-tuning). Photos do not use it yet |
+| Its noise and sharpening processor (IPE), with the motion estimator (LRME) | Works for preview and video up to 1920x1088 on all five cameras of the Galaxy A52, at 30 frames per second. Needs drivers that are not in mainline yet and the phone's own tuning, see [stock tuning](#stock-tuning) |
+| The two photo processors (BPS and IPE) | Work for full-size photos of a single frame on four cameras of the Galaxy A52, about 7 per second at 16 megapixels. The depth camera has no tuning for them, so the GPU develops its photos. Same drivers and tuning needed |
 
 ## Try it
 
@@ -125,11 +126,12 @@ a wrong value.
 Android's camera software computes the settings of the Titan 170 image processors from tables
 that the manufacturer made for each camera. `opencam-pipeline/src/stock` does the same
 calculation. It gives the same values as libcamera's port of it in a private fork, bit for bit,
-in all 13,000 recorded cases. That port was checked against recordings of the original.
+in all 29,600 recorded cases. That port was checked against recordings of the original.
 
 The tables belong to the manufacturer and are not in this repository. Owners can export them
 from their own phone into a `.tree` file. opencam looks for it next to the sensor's tuning file:
-`samsung,s5kgw1p.tree`, and `samsung,s5kgw1p-video.tree` for recordings. The tool for the export
+`samsung,s5kgw1p.tree`, `samsung,s5kgw1p-video.tree` for recordings and
+`samsung,s5kgw1p-photo.tree` for photos. The tool for the export
 is not published yet. Without the file, opencam sets up the first processor (IFE) itself and
 leaves out the second (IPE).
 
@@ -139,7 +141,9 @@ follows the plan only while the noise filters run.
 
 In a dark room at 720p, fine noise in the flattest parts of the picture was 0.1 to 1.6 with
 stock tuning and 0.7 to 1.8 with GPU processing. Only the macro camera got noisier, because its
-plan exposes for 50 instead of 66 ms. No picture was compared with Android's own camera yet.
+plan exposes for 50 instead of 66 ms. In room light, full-size photos had 0.3 to 1.0 with the photo
+processors and 0.9 to 3.9 with GPU processing. Not there yet: photos merged from several
+frames, HDR, and straightening the ultra-wide camera's lines. No picture was compared with Android's own camera yet.
 
 ## What the kernel has to provide
 

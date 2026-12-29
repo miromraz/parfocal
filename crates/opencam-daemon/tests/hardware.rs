@@ -1,10 +1,11 @@
 //! Runs on a phone with free cameras: `hardware --ignored --nocapture`. Takes the
 //! directory with the profiles from OPENCAM_DATA. With OPENCAM_OUT it saves the last
 //! picture of each camera there as raw NV12. With OPENCAM_GPU the hardware image processor
-//! stays unused, and OPENCAM_TRACE prints the brightness of every picture.
+//! stays unused, and OPENCAM_TRACE prints the brightness of every picture. OPENCAM_SIZE is
+//! `WIDTHxHEIGHT` or `photo` for the largest.
 
 use opencam_3a::Tuning;
-use opencam_daemon::{largest, output_modes, CameraStream, SharedDevice, SoftIspCamera, StockTuning};
+use opencam_daemon::{largest, output_modes, CameraStream, Mode, SharedDevice, SoftIspCamera, StockTuning};
 use opencam_discovery::{MediaGraph, Profiles, Roots};
 use opencam_pipeline::camss;
 use opencam_v4l2::MediaDevice;
@@ -96,7 +97,12 @@ fn finished_pictures() {
             continue;
         }
         let modes = output_modes(&sizes);
-        let mode = *modes.iter().find(|m| wanted == format!("{}x{}", m.format.width, m.format.height)).unwrap();
+        let size = |m: &&Mode| (m.format.width, m.format.height);
+        let mode = match wanted.as_str() {
+            "photo" => modes.iter().step_by(3).max_by_key(size),
+            _ => modes.iter().find(|m| wanted == format!("{}x{}", m.format.width, m.format.height)),
+        };
+        let mode = *mode.unwrap();
         for round in 0..2 {
             let begin = Instant::now();
             camera.start(mode).unwrap();

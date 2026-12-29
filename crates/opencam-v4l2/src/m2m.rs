@@ -1,4 +1,4 @@
-use crate::{abi, ioctl, open_rw, subdev::control_error, DmaBuf, Error, Result};
+use crate::{abi, ioctl, open_rw, subdev::control_error, DmaBuf, Error, FourCc, Result};
 use std::{
     fs::File,
     os::fd::{AsFd, AsRawFd, BorrowedFd},
@@ -15,11 +15,13 @@ pub struct Converter {
     busy: bool,
 }
 
-/// Size of a picture and the bytes that each of its memory planes needs.
+/// Size and format of a picture, and the bytes that each of its memory planes needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Planes {
     pub width: u32,
     pub height: u32,
+    pub fourcc: FourCc,
+    /// Of the first one.
     pub stride: u32,
     pub sizes: Vec<u32>,
 }
@@ -27,17 +29,19 @@ pub struct Planes {
 const SIDES: [u32; 2] = [abi::V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, abi::V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE];
 
 impl Converter {
-    /// `size` selects a picture size for the input. `None` keeps what the driver starts with.
-    /// Returns the formats of the input and the output, too.
-    pub fn open(path: &Path, size: Option<(u32, u32)>) -> Result<(Self, [Planes; 2])> {
+    /// `input` asks for a width, height and format. `None` keeps what the driver starts with,
+    /// and `FourCc(0)` leaves the format to it. Returns the formats of the input and the
+    /// output, too.
+    pub fn open(path: &Path, input: Option<(u32, u32, FourCc)>) -> Result<(Self, [Planes; 2])> {
         let file = open_rw(path)?;
-        let format = |side: u32, size: Option<(u32, u32)>| -> Result<Planes> {
+        let format = |side: u32, wanted: Option<(u32, u32, FourCc)>| -> Result<Planes> {
             let mut f = abi::v4l2_format { type_: side, ..Default::default() };
             // SAFETY: the requests take a v4l2_format, and both buffer types select the
             // multiplane member, which holds plain integers.
             let p = unsafe {
-                if let Some((width, height)) = size {
-                    f.fmt.pix_mp = abi::v4l2_pix_format_mplane { width, height, ..Default::default() };
+                if let Some((width, height, fourcc)) = wanted {
+                    f.fmt.pix_mp =
+                        abi::v4l2_pix_format_mplane { width, height, pixelformat: fourcc.0, ..Default::default() };
                     ioctl!(&file, IO_VIDIOC_S_FMT, &mut f)?;
                 } else {
                     ioctl!(&file, IO_VIDIOC_G_FMT, &mut f)?;
@@ -51,12 +55,13 @@ impl Converter {
             Ok(Planes {
                 width: p.width,
                 height: p.height,
+                fourcc: FourCc(p.pixelformat),
                 stride: used[0].bytesperline,
                 sizes: used.iter().map(|plane| plane.sizeimage).collect(),
             })
         };
         // The size of the input decides that of the output.
-        let formats = [format(SIDES[0], size)?, format(SIDES[1], None)?];
+        let formats = [format(SIDES[0], input)?, format(SIDES[1], None)?];
         let planes = [formats[0].sizes.len(), formats[1].sizes.len()];
         Ok((Self { file, planes, busy: false }, formats))
     }
