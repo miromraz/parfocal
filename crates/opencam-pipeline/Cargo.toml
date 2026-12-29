@@ -1,6 +1,6 @@
 [package]
 name = "opencam-pipeline"
-description = "Capture pipeline backend interface"
+description = "Capture pipeline backends"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,5 +10,6 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+libc.workspace = true
 opencam-discovery.workspace = true
 opencam-v4l2.workspace = true

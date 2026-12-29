@@ -1,9 +1,9 @@
 //! The interface between the daemon and the code for one kind of capture hardware.
-//!
-//! Phase 1 fixes the interface. The Qualcomm CAMSS backend follows in phase 2.
+
+pub mod camss;
 
 use opencam_discovery::{Camera, MediaGraph};
-use opencam_v4l2::{BayerOrder, DmaBuf, Frame, PixelFormat};
+use opencam_v4l2::{BayerOrder, ControlInfo, DmaBuf, Frame, PixelFormat, Rect};
 use std::{fmt, os::fd::BorrowedFd};
 
 #[derive(Debug)]
@@ -45,18 +45,42 @@ impl From<opencam_discovery::Error> for Error {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamUse {
-    /// Smallest readout that covers `min_size` with the full field of view.
-    /// On both reference phones that is the 2x2-binned mode.
+    /// Smallest readout that covers `min_size` and nearly the full width of the view.
+    /// On both reference phones that is a 2x2-binned mode.
     Preview { min_size: (u32, u32) },
-    /// Every pixel of the sensor.
-    Still,
+    /// The largest readout up to `max_pixels` that the whole path can carry. Sensors
+    /// with four pixels per colour filter also offer 32 or 64 megapixels, which in low
+    /// light are worse than their binned modes.
+    Still { max_pixels: u32 },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StreamConfig {
     pub format: PixelFormat,
     /// Set for raw frames, which still need the software ISP.
     pub bayer: Option<BayerOrder>,
+    /// Absent when the hardware hides its sensor.
+    pub sensor: Option<SensorMode>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SensorMode {
+    /// The part of the pixel array that the image shows.
+    pub crop: Rect,
+    /// Time to read one line. Exposure and vertical blanking count in lines.
+    pub line_ns: f64,
+}
+
+/// Current sensor and lens settings with their limits. The limits depend on the mode,
+/// and that of the exposure also on `vblank`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SensorState {
+    pub exposure_lines: ControlInfo,
+    pub analogue_gain: ControlInfo,
+    pub digital_gain: Option<ControlInfo>,
+    pub vblank: ControlInfo,
+    /// `None` means fixed focus.
+    pub focus: Option<ControlInfo>,
 }
 
 /// Sensor and lens settings for one frame, in the driver's own units.
@@ -87,7 +111,8 @@ pub trait PipelineBackend: Send {
     /// Whether this backend can drive `camera`. It only looks at the graph.
     fn match_topology(&self, graph: &MediaGraph, camera: &Camera) -> bool;
 
-    /// Set links and formats. On failure the previous state has to be restored.
+    /// Set links and formats, replacing an earlier configuration. After a failure
+    /// nothing stays configured.
     fn configure_streams(&mut self, graph: &MediaGraph, camera: &Camera, stream: StreamUse) -> Result<StreamConfig>;
 
     /// The driver can return a different number of buffers.
@@ -95,6 +120,8 @@ pub trait PipelineBackend: Send {
 
     /// Hand a buffer to the hardware, with settings for the frame it will hold.
     fn queue_request(&mut self, buffer: u32, controls: &FrameControls) -> Result<ControlTiming>;
+
+    fn sensor_state(&self) -> Result<SensorState>;
 
     fn start(&mut self) -> Result<()>;
 

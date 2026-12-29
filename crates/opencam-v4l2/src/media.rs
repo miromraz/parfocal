@@ -234,6 +234,23 @@ impl MediaDevice {
         Ok(Self(open_rw(path)?))
     }
 
+    /// Reserve the device until this value is dropped. Fails with `EAGAIN` or `EACCES`
+    /// while another program holds it. libcamera takes the same lock, so the two
+    /// never reconfigure one device at the same time.
+    pub fn lock(&self) -> Result<()> {
+        // An open file description lock, unlike lockf(), survives when this process
+        // opens and closes the device a second time.
+        // SAFETY: all fields of `flock` are integers.
+        let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+        lock.l_type = libc::F_WRLCK as _;
+        lock.l_whence = libc::SEEK_SET as _;
+        // SAFETY: `lock` is initialised and outlives the call.
+        if unsafe { libc::fcntl(self.0.as_raw_fd(), libc::F_OFD_SETLK, &lock) } < 0 {
+            return Err(Error { op: "lock media device".into(), source: std::io::Error::last_os_error() });
+        }
+        Ok(())
+    }
+
     pub fn info(&self) -> Result<DeviceInfo> {
         let mut i = abi::media_device_info::default();
         // SAFETY: the request takes a media_device_info, which holds no pointers.

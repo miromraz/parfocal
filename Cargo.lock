@@ -49,7 +49,9 @@ name = "opencam-daemon"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "opencam-3a",
  "opencam-discovery",
+ "opencam-pipeline",
  "opencam-v4l2",
 ]
 
@@ -67,6 +69,7 @@ dependencies = [
 name = "opencam-pipeline"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "opencam-discovery",
  "opencam-v4l2",
 ]

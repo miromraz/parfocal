@@ -11,9 +11,11 @@ workspace = true
 
 [dependencies]
 libc.workspace = true
+opencam-3a.workspace = true
 opencam-discovery.workspace = true
+opencam-pipeline.workspace = true
 opencam-v4l2.workspace = true
 
 [[bin]]
 name = "opencam-ctl"
-path = "src/bin/opencam-ctl.rs"
+path = "src/bin/opencam-ctl/main.rs"

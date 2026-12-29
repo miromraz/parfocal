@@ -1,7 +1,10 @@
-//! Diagnostic tool: shows what opencam sees on this machine. It changes nothing.
+//! Diagnostic tool: shows what opencam sees on this machine and captures raw frames.
+
+mod capture;
+mod dng;
 
 use opencam_discovery::{Entity, MediaGraph, Profiles, Roots};
-use opencam_v4l2::{control, function, MediaDevice, Subdev, VideoNode, Which};
+use opencam_v4l2::{control, function, selection, MbusFormat, MediaDevice, Subdev, VideoNode, Which};
 use std::{
     collections::HashSet,
     error::Error,
@@ -15,10 +18,19 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const USAGE: &str = "\
 usage: opencam-ctl [--data DIR] list
        opencam-ctl dump-graph [--device /dev/mediaN] [--raw]
+       opencam-ctl [--data DIR] capture-raw --device CAMERA [--frames N] [--out DIR] [options]
 
 list         show each camera with its matched backend, profile and tuning
 dump-graph   show every entity, link and active format
   --raw      print the kernel's topology in the form the unit tests read
+capture-raw  save frames as the sensor sent them: packed .bin, .toml facts and .dng
+  --device   id or label from `list`
+  --frames   how many frames to save (default 1)
+  --skip     frames to drop first (default 0)
+  --out      existing or new directory (default .)
+  --full     the largest readout instead of the preview mode
+  --exposure lines, --gain code, --digital-gain code, --vblank lines, --focus position:
+             sensor settings in the driver's units, see dump-graph for the limits
 --data DIR   profile directory (default /usr/share/opencam)
 ";
 
@@ -27,30 +39,56 @@ struct Args {
     data: PathBuf,
     device: Option<PathBuf>,
     raw: bool,
+    capture: capture::Options,
 }
 
 fn parse_args(args: impl Iterator<Item = String>) -> std::result::Result<Args, String> {
     let mut args = args.peekable();
-    let mut parsed = Args { command: String::new(), data: "/usr/share/opencam".into(), device: None, raw: false };
+    let mut parsed = Args {
+        command: String::new(),
+        data: "/usr/share/opencam".into(),
+        device: None,
+        raw: false,
+        capture: Default::default(),
+    };
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
+        let number = |text: String| text.parse::<i32>().ok().filter(|n| *n >= 0).ok_or(format!("bad number {text}"));
+        let capture = &mut parsed.capture;
         match arg.as_str() {
             "--data" => parsed.data = value()?.into(),
             "--device" => parsed.device = Some(value()?.into()),
             "--raw" => parsed.raw = true,
-            "list" | "dump-graph" if parsed.command.is_empty() => parsed.command = arg,
+            "--frames" => capture.frames = number(value()?)? as u32,
+            "--skip" => capture.skip = number(value()?)? as u32,
+            "--out" => capture.out = value()?.into(),
+            "--full" => capture.full = true,
+            "--exposure" => capture.controls.exposure_lines = Some(number(value()?)?),
+            "--gain" => capture.controls.analogue_gain = Some(number(value()?)?),
+            "--digital-gain" => capture.controls.digital_gain = Some(number(value()?)?),
+            "--vblank" => capture.controls.vblank = Some(number(value()?)?),
+            "--focus" => capture.controls.focus = Some(number(value()?)?),
+            "list" | "dump-graph" | "capture-raw" if parsed.command.is_empty() => parsed.command = arg,
             _ => return Err(format!("unexpected argument {arg}")),
         }
     }
-    let graph_only = parsed.raw || parsed.device.is_some();
+    let capturing = parsed.command == "capture-raw";
     match parsed.command.as_str() {
         "" => Err("no command given".into()),
-        "list" if graph_only => Err("--device and --raw belong to dump-graph".into()),
+        "list" if parsed.device.is_some() => Err("list takes no --device".into()),
+        "capture-raw" if parsed.device.is_none() => Err("capture-raw needs --device".into()),
+        "capture-raw" if parsed.capture.frames == 0 => Err("--frames has to be at least 1".into()),
+        c if parsed.raw && c != "dump-graph" => Err("--raw belongs to dump-graph".into()),
+        _ if !capturing && parsed.capture != Default::default() => Err("capture options need capture-raw".into()),
         _ => Ok(parsed),
     }
 }
 
 fn main() -> ExitCode {
+    if std::env::args().skip(1).any(|a| a == "--help" || a == "-h") {
+        print!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
     let args = match parse_args(std::env::args().skip(1)) {
         Ok(args) => args,
         Err(reason) => {
@@ -59,7 +97,11 @@ fn main() -> ExitCode {
         }
     };
     let out = &mut io::stdout().lock();
-    let done = if args.command == "list" { list(out, &args) } else { dump_graph(out, &args) };
+    let done = match args.command.as_str() {
+        "list" => list(out, &args),
+        "dump-graph" => dump_graph(out, &args),
+        _ => capture::run(out, &args),
+    };
     match done {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::FAILURE,
@@ -267,6 +309,9 @@ fn dump_entity(out: &mut impl Write, graph: &MediaGraph, entity: &Entity) -> Res
             writeln!(out, "      -> {}:{} [{state}]", sink.name, link.sink.index)?;
         }
     }
+    if let Some(subdev) = subdev.as_ref().filter(|_| entity.function == function::SENSOR) {
+        dump_modes(out, subdev)?;
+    }
     if let Some(subdev) = subdev.filter(|_| matches!(entity.function, function::SENSOR | function::LENS)) {
         for (name, id) in [
             ("exposure", control::EXPOSURE),
@@ -278,6 +323,24 @@ fn dump_entity(out: &mut impl Write, graph: &MediaGraph, entity: &Entity) -> Res
         ] {
             if let Ok(c) = subdev.control(id) {
                 writeln!(out, "    {name}: {} ({} to {}, step {})", c.value, c.min, c.max, c.step)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Sensor modes, with the part of the pixel array each one reads. TRY formats belong to
+/// this file handle, so a running camera is not disturbed.
+fn dump_modes(out: &mut impl Write, sensor: &Subdev) -> Result<()> {
+    for code in sensor.bus_codes(0).unwrap_or_default() {
+        for (width, height) in sensor.frame_sizes(0, code).unwrap_or_default() {
+            let mode = MbusFormat { width, height, code };
+            write!(out, "    mode: {mode}")?;
+            let crop =
+                sensor.set_format(0, Which::Try, mode).and_then(|_| sensor.selection(0, Which::Try, selection::CROP));
+            match crop {
+                Ok(c) => writeln!(out, ", reads {}x{} at {},{}", c.width, c.height, c.left, c.top)?,
+                Err(_) => writeln!(out)?,
             }
         }
     }
@@ -297,7 +360,9 @@ mod tests {
         assert_eq!(parse("--data d list").unwrap().data, Path::new("d"));
         let dump = parse("dump-graph --device /dev/media1 --raw").unwrap();
         assert!(dump.raw && dump.device.as_deref() == Some(Path::new("/dev/media1")));
-        for bad in ["", "list list", "list --raw", "dump-graph --device", "stream"] {
+        let capture = parse("capture-raw --device Main --frames 5 --gain 32").unwrap().capture;
+        assert_eq!((capture.frames, capture.controls.analogue_gain), (5, Some(32)));
+        for bad in ["", "list list", "list --raw", "dump-graph --device", "stream", "capture-raw", "list --full"] {
             assert!(parse(bad).is_err(), "accepted {bad:?}");
         }
     }

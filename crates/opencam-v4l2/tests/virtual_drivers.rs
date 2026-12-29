@@ -67,6 +67,8 @@ fn capture_exports_buffers_and_counts_frames() {
             assert_eq!((frame.bytes_used, frame.corrupt), (got.size, false), "round {round}");
             assert!(last.is_none_or(|(s, t)| frame.sequence > s && frame.timestamp_ns > t));
             last = Some((frame.sequence, frame.timestamp_ns));
+            let picture = pool.buffers()[frame.index as usize].map().unwrap();
+            assert!(picture.iter().any(|&byte| byte != picture[0]), "the test pattern is not one flat value");
             pool.queue(frame.index, None).unwrap();
         }
         pool.stop().unwrap();

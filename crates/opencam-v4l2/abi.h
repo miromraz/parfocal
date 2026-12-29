@@ -1,4 +1,5 @@
 /* Input for regen-abi.sh. bindgen cannot evaluate _IOWR() or v4l2_fourcc(), the constants below make it. */
+#include <linux/dma-buf.h>
 #include <linux/media.h>
 #include <linux/v4l2-subdev.h>
 #include <linux/videodev2.h>
@@ -16,8 +17,11 @@ OP(VIDIOC_SUBDEV_G_FMT);
 OP(VIDIOC_SUBDEV_S_FMT);
 OP(VIDIOC_SUBDEV_G_SELECTION);
 OP(VIDIOC_SUBDEV_S_SELECTION);
+OP(VIDIOC_SUBDEV_ENUM_MBUS_CODE);
+OP(VIDIOC_SUBDEV_ENUM_FRAME_SIZE);
 OP(VIDIOC_G_CTRL);
 OP(VIDIOC_QUERYCTRL);
+OP(VIDIOC_G_EXT_CTRLS);
 OP(VIDIOC_S_EXT_CTRLS);
 OP(VIDIOC_QUERYCAP);
 OP(VIDIOC_G_FMT);
@@ -29,6 +33,7 @@ OP(VIDIOC_QBUF);
 OP(VIDIOC_DQBUF);
 OP(VIDIOC_STREAMON);
 OP(VIDIOC_STREAMOFF);
+OP(DMA_BUF_IOCTL_SYNC);
 
 FOURCC(SRGGB10P);
 FOURCC(SGRBG10P);

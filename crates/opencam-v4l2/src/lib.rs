@@ -15,7 +15,7 @@ mod media;
 mod subdev;
 mod video;
 
-pub use dmabuf::DmaBuf;
+pub use dmabuf::{DmaBuf, Mapping};
 pub use format::{BayerOrder, FourCc, MbusFormat, Rect};
 pub use media::{function, DeviceInfo, Entity, Link, MediaDevice, MediaTopology, Pad, PadId, RawTopology, Request};
 pub use subdev::{control, selection, ControlInfo, Subdev, Which};

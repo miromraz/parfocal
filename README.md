@@ -3,13 +3,13 @@
 A camera stack for phones and embedded boards that run mainline Linux. It talks to the
 kernel's Media Controller and V4L2 interfaces directly and does not use libcamera.
 
-**Status:** phase 1 of 5. opencam finds cameras and describes them. It does not capture
-images yet. AI assistants wrote most of the code.
+**Status:** phase 2 of 5. opencam finds cameras and saves raw frames from them. It does not
+make finished pictures yet, and apps cannot use it yet. AI assistants wrote most of the code.
 
 | Phase | Content | State |
 |-|-|-|
 | 1 | Kernel interface, discovery, `opencam-ctl` | Done on 29 December 2026 |
-| 2 | Raw capture on Qualcomm CAMSS | Not started |
+| 2 | Raw capture on Qualcomm CAMSS | Done on 29 December 2026 |
 | 3 | Image processing with Vulkan | Not started |
 | 4 | Exposure, white balance and focus control | Not started, apart from the exposure calculation |
 | 5 | Daemon and PipeWire nodes | Not started |
@@ -21,15 +21,30 @@ images yet. AI assistants wrote most of the code.
     sudo target/release/opencam-ctl dump-graph
 
 `list` shows each camera with the backend, profile and tuning file it matched. `dump-graph`
-shows every entity, link and active format. Both only read. Members of the `video` group
-do not need `sudo`.
+shows every entity, link, active format and sensor mode. Both only read. Members of the
+`video` group do not need `sudo`.
+
+    sudo target/release/opencam-ctl --data data capture-raw --device Main --frames 5 --out raw
+
+This saves each frame as the sensor sent it (`.bin`), its settings (`.toml`) and a `.dng`
+for raw converters. It reports the time, sequence number and lost frames. `--device` takes
+a label or id from `list`. `--full` uses the largest sensor mode. Exposure and gain stay
+where the driver has them unless you set them, see `opencam-ctl --help`.
+
+The `.dng` has no colour matrix, because none has been measured. Colours will look wrong.
 
 ## Tested on
 
 | Phone | Kernel | Result |
 |-|-|-|
-| Google Pixel 4a | 7.4.0-sm7150-sunfish-review17 | Both cameras found, rear focus motor linked |
-| Samsung Galaxy A52 4G | 7.4.0-sm7125-a52q-review27 | All five cameras found, main focus motor linked |
+| Google Pixel 4a | 7.4.0-sm7150-sunfish-review17 | Both cameras deliver raw frames, also at the same time |
+| Samsung Galaxy A52 4G | 7.4.0-sm7125-a52q-review27 | All five cameras deliver raw frames, up to three at the same time |
+
+On 29 December 2026 every camera ran at 30 frames per second in its preview mode and also
+delivered its largest mode. No frame was lost in these short runs of 4 to 45 frames. The
+largest modes are 4032x3024 and 3280x2464 on the Pixel, and 9248x6936 (main), 6528x4896
+(front), 4000x3000 (ultrawide) and 2600x1944 (depth, macro) on the Galaxy A52. The
+ultrawide and macro cameras of the A52 share a receiver, so only one of them can run.
 
 ## Crates
 
@@ -37,7 +52,7 @@ do not need `sudo`.
 |-|-|
 | `opencam-v4l2` | Safe wrappers for the media, subdevice, video, DMA-BUF and request ioctls |
 | `opencam-discovery` | Media graph, device tree matching, profiles, hotplug events |
-| `opencam-pipeline` | `PipelineBackend` trait. The CAMSS backend comes in phase 2. |
+| `opencam-pipeline` | `PipelineBackend` trait and the Qualcomm CAMSS raw capture backend |
 | `opencam-softisp` | `SoftIsp` trait. The Vulkan code comes in phase 3. |
 | `opencam-3a` | Exposure calculation, tuning file format, white balance and focus traits |
 | `opencam-daemon` | `opencam-ctl` and the `Frontend` trait. The daemon comes in phase 5. |
@@ -69,7 +84,7 @@ a wrong value.
 - `lens-focus` on the sensor node. Without it, opencam treats the camera as fixed focus.
 - `orientation` and `rotation` on the sensor node.
 - For settings that apply to an exact frame: Request API support in the capture driver.
-  CAMSS reports none on either phone, so settings will be written directly to the sensor.
+  CAMSS reports none on either phone, so settings are written directly to the sensor.
 
 Not measured yet: colour matrices, lens shading and control delays for every sensor. The
 files in `data/tuning/` leave them out.
@@ -81,6 +96,9 @@ To add a device, record its graph with `opencam-ctl dump-graph --raw`.
 
 `crates/opencam-v4l2/tests/vm/run.sh` runs the remaining tests in a VM on the kernel's
 `vivid` and `vimc` drivers. They cover streaming, DMA-BUF export, requests, links and hotplug.
+
+`crates/opencam-pipeline/tests/hardware.rs` runs on a phone. It starts every camera that can
+run next to the others and checks for lost frames.
 
 `crates/opencam-v4l2/src/abi.rs` is generated. Run `regen-abi.sh` after changing `abi.h`.
 

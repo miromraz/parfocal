@@ -53,6 +53,38 @@ impl Subdev {
         Ok(Self(open_rw(path)?))
     }
 
+    /// Every media bus code the pad supports.
+    pub fn bus_codes(&self, pad: u16) -> Result<Vec<u32>> {
+        let mut codes = vec![];
+        loop {
+            let index = codes.len() as u32;
+            let mut e = abi::v4l2_subdev_mbus_code_enum { pad: pad.into(), index, ..Default::default() };
+            e.which = Which::Active.raw();
+            // SAFETY: the request takes a v4l2_subdev_mbus_code_enum, which holds no pointers.
+            match unsafe { ioctl!(&self.0, IO_VIDIOC_SUBDEV_ENUM_MBUS_CODE, &mut e) } {
+                Ok(()) => codes.push(e.code),
+                Err(e) if e.errno() == Some(libc::EINVAL) && index > 0 => return Ok(codes),
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// Every fixed image size for a bus code, largest dimensions of a range otherwise.
+    pub fn frame_sizes(&self, pad: u16, code: u32) -> Result<Vec<(u32, u32)>> {
+        let mut sizes = vec![];
+        loop {
+            let index = sizes.len() as u32;
+            let mut e = abi::v4l2_subdev_frame_size_enum { pad: pad.into(), code, index, ..Default::default() };
+            e.which = Which::Active.raw();
+            // SAFETY: the request takes a v4l2_subdev_frame_size_enum, which holds no pointers.
+            match unsafe { ioctl!(&self.0, IO_VIDIOC_SUBDEV_ENUM_FRAME_SIZE, &mut e) } {
+                Ok(()) => sizes.push((e.max_width, e.max_height)),
+                Err(e) if e.errno() == Some(libc::EINVAL) && index > 0 => return Ok(sizes),
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
     pub fn format(&self, pad: u16, which: Which) -> Result<MbusFormat> {
         let mut f = abi::v4l2_subdev_format { pad: pad.into(), which: which.raw(), ..Default::default() };
         // SAFETY: the request takes a v4l2_subdev_format, which holds no pointers.
@@ -91,6 +123,11 @@ impl Subdev {
         get_control(&self.0, id)
     }
 
+    /// Pixels per second the sensor reads out, for turning lines into time.
+    pub fn pixel_rate(&self) -> Result<i64> {
+        get_control64(&self.0, control::PIXEL_RATE)
+    }
+
     /// Set several controls in one call. With a request they apply to its frame.
     /// Without one they apply at once, and the sensor's own latency decides which
     /// frame shows them.
@@ -108,6 +145,17 @@ pub(crate) fn get_control(fd: &impl AsRawFd, id: u32) -> Result<ControlInfo> {
         ioctl!(fd, IO_VIDIOC_G_CTRL, &mut c)?;
     }
     Ok(ControlInfo { value: c.value, min: q.minimum, max: q.maximum, step: q.step, default: q.default_value })
+}
+
+/// Read a 64-bit control such as the pixel rate.
+pub(crate) fn get_control64(fd: &impl AsRawFd, id: u32) -> Result<i64> {
+    let mut c = abi::v4l2_ext_control { id, ..Default::default() };
+    let mut arg = abi::v4l2_ext_controls { count: 1, controls: &mut c, ..Default::default() };
+    // SAFETY: `controls` points to one initialised entry that outlives the call.
+    unsafe {
+        ioctl!(fd, IO_VIDIOC_G_EXT_CTRLS, &mut arg)?;
+        Ok(c.__bindgen_anon_1.value64)
+    }
 }
 
 pub(crate) fn set_controls(fd: &impl AsRawFd, values: &[(u32, i32)], request: Option<&Request>) -> Result<()> {
