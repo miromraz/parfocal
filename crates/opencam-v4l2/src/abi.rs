@@ -184,6 +184,25 @@ const _: () = {
     ["Offset of field: dma_buf_sync::flags"][::core::mem::offset_of!(dma_buf_sync, flags) - 0usize];
 };
 #[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
+pub struct dma_heap_allocation_data {
+    pub len: __u64,
+    pub fd: __u32,
+    pub fd_flags: __u32,
+    pub heap_flags: __u64,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of dma_heap_allocation_data"][::core::mem::size_of::<dma_heap_allocation_data>() - 24usize];
+    ["Alignment of dma_heap_allocation_data"][::core::mem::align_of::<dma_heap_allocation_data>() - 8usize];
+    ["Offset of field: dma_heap_allocation_data::len"][::core::mem::offset_of!(dma_heap_allocation_data, len) - 0usize];
+    ["Offset of field: dma_heap_allocation_data::fd"][::core::mem::offset_of!(dma_heap_allocation_data, fd) - 8usize];
+    ["Offset of field: dma_heap_allocation_data::fd_flags"]
+        [::core::mem::offset_of!(dma_heap_allocation_data, fd_flags) - 12usize];
+    ["Offset of field: dma_heap_allocation_data::heap_flags"]
+        [::core::mem::offset_of!(dma_heap_allocation_data, heap_flags) - 16usize];
+};
+#[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct media_device_info {
     pub driver: [::core::ffi::c_char; 16usize],
@@ -3353,6 +3372,7 @@ pub const IO_VIDIOC_DQBUF: ::core::ffi::c_ulong = 3227014673;
 pub const IO_VIDIOC_STREAMON: ::core::ffi::c_ulong = 1074026002;
 pub const IO_VIDIOC_STREAMOFF: ::core::ffi::c_ulong = 1074026003;
 pub const IO_DMA_BUF_IOCTL_SYNC: ::core::ffi::c_ulong = 1074291200;
+pub const IO_DMA_HEAP_IOCTL_ALLOC: ::core::ffi::c_ulong = 3222816768;
 pub const FOURCC_SRGGB10P: __u32 = 1094799984;
 pub const FOURCC_SGRBG10P: __u32 = 1094805360;
 pub const FOURCC_SGBRG10P: __u32 = 1094797168;

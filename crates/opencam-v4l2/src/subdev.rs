@@ -179,13 +179,17 @@ pub(crate) fn set_controls(fd: &impl AsRawFd, values: &[(u32, i32)], request: Op
     }
     // SAFETY: `controls` points to `count` initialised entries that outlive the call.
     // They are all integer controls (size 0), so the kernel follows no other pointer.
-    unsafe { ioctl!(fd, IO_VIDIOC_S_EXT_CTRLS, &mut arg) }.map_err(|mut e: Error| {
-        // error_idx names the culprit, unless it equals count (validation failed).
-        if let Some((id, value)) = values.get(arg.error_idx as usize) {
-            e.op = format!("{} control {id:#x} = {value}", e.op);
-        }
-        e
-    })?;
+    unsafe { ioctl!(fd, IO_VIDIOC_S_EXT_CTRLS, &mut arg) }
+        .map_err(|e| control_error(e, values.get(arg.error_idx as usize).map(|(id, _)| *id)))?;
     // SAFETY: all of them are integer controls, see above.
     Ok(list.iter().map(|c| unsafe { c.__bindgen_anon_1.value }).collect())
+}
+
+/// Names the control that the kernel refused. It gives no number when the call as a whole
+/// was wrong.
+pub(crate) fn control_error(mut e: Error, id: Option<u32>) -> Error {
+    if let Some(id) = id {
+        e.op = format!("{} control {id:#x}", e.op);
+    }
+    e
 }

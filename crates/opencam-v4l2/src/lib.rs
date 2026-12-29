@@ -11,6 +11,7 @@ compile_error!("opencam-v4l2 needs little-endian 64-bit Linux; regenerate abi.rs
 mod abi;
 mod dmabuf;
 mod format;
+mod m2m;
 mod media;
 mod meta;
 mod subdev;
@@ -18,6 +19,7 @@ mod video;
 
 pub use dmabuf::{DmaBuf, Mapping};
 pub use format::{BayerOrder, FourCc, MbusFormat, Rect};
+pub use m2m::{Converter, Planes};
 pub use media::{function, DeviceInfo, Entity, Link, MediaDevice, MediaTopology, Pad, PadId, RawTopology, Request};
 pub use meta::MetaQueue;
 pub use subdev::{control, selection, ControlInfo, Subdev, Which};

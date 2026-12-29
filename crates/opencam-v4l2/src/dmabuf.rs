@@ -1,9 +1,13 @@
-use crate::{abi, ioctl, Error, Result};
+use crate::{abi, ioctl, own_fd, Error, Result};
 use std::{
+    fs::File,
     ops::Deref,
     os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd},
     ptr::NonNull,
 };
+
+/// Where programs get memory that devices can share.
+const HEAP: &str = "/dev/dma_heap/system";
 
 /// An owned DMA-BUF. Dropping it releases this reference to the memory.
 #[derive(Debug)]
@@ -13,6 +17,22 @@ pub struct DmaBuf {
 }
 
 impl DmaBuf {
+    /// New memory, filled with zeros.
+    pub fn allocate(len: usize) -> Result<Self> {
+        let heap = File::open(HEAP).map_err(|source| Error { op: format!("open {HEAP}"), source })?;
+        let mut arg = abi::dma_heap_allocation_data {
+            len: len as u64,
+            fd_flags: (libc::O_CLOEXEC | libc::O_RDWR) as u32,
+            ..Default::default()
+        };
+        // SAFETY: the request takes a dma_heap_allocation_data and returns a new descriptor.
+        let fd = unsafe {
+            ioctl!(&heap, IO_DMA_HEAP_IOCTL_ALLOC, &mut arg)?;
+            own_fd("DMA_HEAP_IOCTL_ALLOC", arg.fd as i32)?
+        };
+        Self::from_fd(fd)
+    }
+
     /// Adopt a descriptor, for example one a PipeWire consumer allocated.
     /// The size comes from the exporter. Descriptors that cannot report one are refused.
     pub fn from_fd(fd: OwnedFd) -> Result<Self> {
@@ -43,26 +63,51 @@ impl DmaBuf {
     /// Nothing may write to the memory until the mapping is dropped. In particular, do not
     /// hand the buffer back to a driver before that. The kernel does not prevent it.
     pub unsafe fn map(&self) -> Result<Mapping<'_>> {
+        Ok(Mapping {
+            buffer: self,
+            address: self.mapped(libc::PROT_READ, abi::DMA_BUF_SYNC_READ)?,
+            access: abi::DMA_BUF_SYNC_READ,
+        })
+    }
+
+    /// Fill the start of the memory.
+    ///
+    /// # Safety
+    ///
+    /// Nothing else may use the memory meanwhile, neither a device nor a mapping.
+    pub unsafe fn write(&self, data: &[u8]) -> Result<()> {
+        if data.len() > self.len {
+            return Err(Error::invalid("write DMA-BUF", format!("{} bytes do not fit into {}", data.len(), self.len)));
+        }
+        let access = abi::DMA_BUF_SYNC_WRITE;
+        let mapping = Mapping { buffer: self, address: self.mapped(libc::PROT_WRITE, access)?, access };
+        // SAFETY: the mapping is writable and at least this long. The caller promised that
+        // nothing else uses the memory, so `data` is not part of it.
+        unsafe { mapping.address.as_ptr().copy_from_nonoverlapping(data.as_ptr(), data.len()) };
+        Ok(())
+    }
+
+    /// Map all of it and get the CPU's caches ready. `Mapping` undoes both.
+    fn mapped(&self, protection: i32, access: u32) -> Result<NonNull<u8>> {
         // SAFETY: a new shared mapping of an open descriptor, within its size.
-        let address = unsafe {
-            libc::mmap(std::ptr::null_mut(), self.len, libc::PROT_READ, libc::MAP_SHARED, self.fd.as_raw_fd(), 0)
-        };
+        let address =
+            unsafe { libc::mmap(std::ptr::null_mut(), self.len, protection, libc::MAP_SHARED, self.fd.as_raw_fd(), 0) };
         if address == libc::MAP_FAILED {
             return Err(Error { op: "map DMA-BUF".into(), source: std::io::Error::last_os_error() });
         }
         let address: NonNull<u8> =
             NonNull::new(address.cast()).ok_or_else(|| Error::invalid("map DMA-BUF", "mapped at null"))?;
-        if let Err(e) = self.sync(abi::DMA_BUF_SYNC_START) {
+        if let Err(e) = self.sync(access | abi::DMA_BUF_SYNC_START) {
             // SAFETY: unmaps what was just mapped and never handed out.
             unsafe { libc::munmap(address.as_ptr().cast(), self.len) };
             return Err(e);
         }
-        Ok(Mapping { buffer: self, address })
+        Ok(address)
     }
 
-    /// Make CPU caches agree with the device before and after reading.
-    fn sync(&self, step: u32) -> Result<()> {
-        let mut arg = abi::dma_buf_sync { flags: u64::from(abi::DMA_BUF_SYNC_READ | step) };
+    /// Make CPU caches agree with the device before and after an access.
+    fn sync(&self, flags: u32) -> Result<()> {
+        let mut arg = abi::dma_buf_sync { flags: flags.into() };
         loop {
             // SAFETY: the request takes a dma_buf_sync, which holds no pointers.
             match unsafe { ioctl!(&self.fd, IO_DMA_BUF_IOCTL_SYNC, &mut arg) } {
@@ -79,6 +124,8 @@ impl DmaBuf {
 pub struct Mapping<'a> {
     buffer: &'a DmaBuf,
     address: NonNull<u8>,
+    /// `DMA_BUF_SYNC_READ` or `_WRITE`.
+    access: u32,
 }
 
 impl Deref for Mapping<'_> {
@@ -93,8 +140,8 @@ impl Deref for Mapping<'_> {
 
 impl Drop for Mapping<'_> {
     fn drop(&mut self) {
-        // Ending a read never writes data back, so an error here loses nothing.
-        let _ = self.buffer.sync(abi::DMA_BUF_SYNC_END);
+        // It fails only for a wrong descriptor or flag, and beginning worked with both.
+        let _ = self.buffer.sync(self.access | abi::DMA_BUF_SYNC_END);
         // SAFETY: unmaps exactly what `map` mapped. No slice outlives `self`.
         unsafe { libc::munmap(self.address.as_ptr().cast(), self.buffer.len) };
     }

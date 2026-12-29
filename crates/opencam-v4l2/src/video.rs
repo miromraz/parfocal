@@ -68,15 +68,26 @@ impl VideoNode {
 
     /// Returns what the driver chose, which can differ from what was asked.
     pub fn set_format(&self, width: u32, height: u32, fourcc: FourCc) -> Result<PixelFormat> {
+        self.set_layout(PixelFormat { width, height, fourcc, stride: 0, size: 0 })
+    }
+
+    /// Also ask for a line length and for the bytes of a frame, which some drivers use for
+    /// more than the picture. Drivers may ignore either.
+    pub fn set_layout(&self, wanted: PixelFormat) -> Result<PixelFormat> {
+        let PixelFormat { width, height, fourcc, stride, size } = wanted;
         let mut f = abi::v4l2_format { type_: self.buf_type, ..Default::default() };
         if self.mplane() {
             let mut p = abi::v4l2_pix_format_mplane { width, height, pixelformat: fourcc.0, ..Default::default() };
             p.field = abi::V4L2_FIELD_NONE;
             p.num_planes = 1;
+            p.plane_fmt[0].bytesperline = stride;
+            p.plane_fmt[0].sizeimage = size;
             f.fmt.pix_mp = p;
         } else {
             let mut p = abi::v4l2_pix_format { width, height, pixelformat: fourcc.0, ..Default::default() };
             p.field = abi::V4L2_FIELD_NONE;
+            p.bytesperline = stride;
+            p.sizeimage = size;
             f.fmt.pix = p;
         }
         // SAFETY: as in `format`.
