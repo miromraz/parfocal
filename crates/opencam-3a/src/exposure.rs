@@ -93,19 +93,20 @@ impl MeanLumaExposure {
             *self = new;
         }
     }
-}
 
-impl AutoExposure for MeanLumaExposure {
-    fn update(&mut self, stats: &FrameStats, used: Exposure) -> Exposure {
-        let Some(mean) = stats.mean_luma() else {
-            return used; // Nothing was measured.
-        };
+    pub(crate) fn update_mean(&self, mean: f32, used: Exposure) -> Exposure {
         // A black frame gives infinity here, and the clamp turns it into one full step.
         let ratio = (self.target / mean).clamp(1.0 / Self::MAX_STEP, Self::MAX_STEP);
         if (ratio - 1.0).abs() <= Self::TOLERANCE {
             return used;
         }
         self.limits.split(used.total() * f64::from(ratio))
+    }
+}
+
+impl AutoExposure for MeanLumaExposure {
+    fn update(&mut self, stats: &FrameStats, used: Exposure) -> Exposure {
+        stats.mean_luma().map_or(used, |mean| self.update_mean(mean, used))
     }
 }
 

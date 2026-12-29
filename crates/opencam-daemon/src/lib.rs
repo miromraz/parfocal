@@ -1,6 +1,8 @@
 //! Camera ownership and publication on the daemon's poll thread.
 
 mod daemon;
+#[cfg(feature = "dbus")]
+pub mod dbus;
 mod pw;
 mod stream;
 
@@ -24,7 +26,7 @@ pub struct CameraDescription {
     pub id: String,
     pub name: String,
     pub facing: Option<Facing>,
-    /// Counterclockwise correction in degrees from the device tree.
+    /// How the sensor is mounted, in degrees from the device tree.
     pub rotation: Option<u32>,
     pub modes: Vec<Mode>,
     /// The exporter permits coherent CPU reads through mmap without an explicit sync.

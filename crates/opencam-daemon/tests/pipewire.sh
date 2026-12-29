@@ -107,7 +107,7 @@ for key, value in {"media.role":"Camera","media.class":"Video/Source","node.desc
 def verify(name, count, size):
     log = Path(name+'.log').read_text()
     transport = "DmaBuf" if name == "dma" else "MemFd"
-    assert "wrap data (" + transport in log and "rotate-90" in log, name
+    assert "wrap data (" + transport in log and "rotate-270" in log, name
     raw = Path(name+'.bin').read_bytes()
     frames = re.findall(r'chain .*?pts: (\d+:\d+:\d+\.\d+).*?offset: (\d+),', log)
     assert len(frames) == count and len(raw) == count*size, (name,len(frames), len(raw))

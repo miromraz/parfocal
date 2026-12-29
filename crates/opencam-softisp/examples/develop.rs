@@ -75,7 +75,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         stats.mean_luma().unwrap_or_default(),
         stats.sharpness
     );
-    let image = buffers[0].map()?;
+    // SAFETY: the GPU has finished.
+    let image = unsafe { buffers[0].map() }?;
     let mut file = BufWriter::new(File::create(&args[4])?);
     writeln!(file, "P6\n{} {}\n255", output.width, output.height)?;
     for bgra in image[..output.size as usize].chunks_exact(4) {

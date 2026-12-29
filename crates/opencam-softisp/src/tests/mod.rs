@@ -73,7 +73,8 @@ fn pixels(isp: &VulkanIsp, i: usize) -> Vec<u8> {
     let buf = &pool.buffers[i];
     let len = pool.format.size as usize;
     if let Some(dma) = &buf.dma {
-        dma.map().unwrap()[..len].to_vec()
+        // SAFETY: the GPU has finished.
+        unsafe { dma.map() }.unwrap()[..len].to_vec()
     } else {
         let mut words = vec![0; len.div_ceil(4)];
         buf.read(&mut words).unwrap();
@@ -300,7 +301,8 @@ fn large_modes() {
         isp.submit(42, 0, 0, &IspParams { demosaic: Demosaic::Malvar, ..Default::default() }).unwrap();
         let stats = finish(&mut isp);
         assert_eq!(stats.luma_histogram[255], w.div_ceil(8) * h.div_ceil(8));
-        let image = buffers[0].map().unwrap();
+        // SAFETY: the GPU has finished.
+        let image = unsafe { buffers[0].map() }.unwrap();
         let end = out.size as usize;
         let (first, last) = if out.fourcc == NV12 { (235, 128) } else { (255, 255) };
         assert_eq!(&image[..4], &[first; 4]);

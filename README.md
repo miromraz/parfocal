@@ -3,16 +3,22 @@
 A camera stack for phones and embedded boards that run mainline Linux. It talks to the
 kernel's Media Controller and V4L2 interfaces directly and does not use libcamera.
 
-**Status:** phase 2 of 5. opencam finds cameras and saves raw frames from them. It does not
-make finished pictures yet, and apps cannot use it yet. AI assistants wrote most of the code.
+**Status, 29 December 2026:** the daemon `opencamd` gives the cameras of a Pixel 4a and a
+Galaxy A52 4G to apps through PipeWire. GStreamer takes pictures from it on both phones, and
+GNOME Snapshot 51 streams from it on the Pixel.
+Nothing is calibrated yet, so colours are only roughly right, and all tests so far were in a
+dark room at 15 frames per second. No package exists. AI assistants wrote most of the code.
 
-| Phase | Content | State |
-|-|-|-|
-| 1 | Kernel interface, discovery, `opencam-ctl` | Done on 29 December 2026 |
-| 2 | Raw capture on Qualcomm CAMSS | Done on 29 December 2026 |
-| 3 | Image processing with Vulkan | Not started |
-| 4 | Exposure, white balance and focus control | Not started, apart from the exposure calculation |
-| 5 | Daemon and PipeWire nodes | Not started |
+| Part | State |
+|-|-|
+| Discovery, raw capture on Qualcomm CAMSS | Works on both phones |
+| Image processing with Vulkan (demosaic, white balance, gamma, NV12, YUYV, BGRA) | Works on Adreno 618 |
+| Exposure, white balance and focus control | Work, not judged in daylight yet |
+| PipeWire cameras, several apps per camera, power-down when unused | Work on both phones |
+| D-Bus control of manual settings | Works on both phones |
+| Torch over D-Bus | Not tried on a phone |
+| Colour matrices and lens shading | Supported in the tuning files, no sensor measured |
+| Hardware image processors (`HardwareIspBackend`) | Only the interface exists |
 
 ## Try it
 
@@ -21,15 +27,24 @@ make finished pictures yet, and apps cannot use it yet. AI assistants wrote most
     sudo target/release/opencam-ctl dump-graph
 
 `list` shows each camera with the backend, profile and tuning file it matched. `dump-graph`
-shows every entity, link, active format and sensor mode. Both only read. Members of the
-`video` group do not need `sudo`.
+shows every entity and link, the active formats of the subdevices and the sensor modes. Both
+only read. The user at the screen usually does not need `sudo`, see
+[packaging](packaging/README.md).
+
+    target/release/opencamd --data data
+
+This publishes the cameras in your PipeWire session until you stop it. Then open Snapshot,
+or run `gst-launch-1.0 pipewiresrc ! videoconvert ! autovideosink`.
+[packaging](packaging/README.md) has the systemd service, the device rules, the D-Bus
+interface and how to stop WirePlumber from publishing the same cameras through libcamera.
 
     sudo target/release/opencam-ctl --data data capture-raw --device Main --frames 5 --out raw
 
 This saves each frame as the sensor sent it (`.bin`), its settings (`.toml`) and a `.dng`
 for raw converters. It reports the time, sequence number and lost frames. `--device` takes
 a label or id from `list`. `--full` uses the largest sensor mode. Exposure and gain stay
-where the driver has them unless you set them, see `opencam-ctl --help`.
+where the driver has them unless you set them, see `opencam-ctl --help`. The driver shortens
+an exposure that does not fit into the frame time.
 
 The `.dng` has no colour matrix, because none has been measured. Colours will look wrong.
 
@@ -37,14 +52,27 @@ The `.dng` has no colour matrix, because none has been measured. Colours will lo
 
 | Phone | Kernel | Result |
 |-|-|-|
-| Google Pixel 4a | 7.4.0-sm7150-sunfish-review17 | Both cameras deliver raw frames, also at the same time |
-| Samsung Galaxy A52 4G | 7.4.0-sm7125-a52q-review27 | All five cameras deliver raw frames, up to three at the same time |
+| Google Pixel 4a | 7.4.0-sm7150-sunfish-review17 | Both cameras, also at the same time |
+| Samsung Galaxy A52 4G | 7.4.0-sm7125-a52q-review27 | All five cameras, two of them at the same time |
 
-On 29 December 2026 every camera ran at 30 frames per second in its preview mode and also
-delivered its largest mode. No frame was lost in these short runs of 4 to 45 frames. The
-largest modes are 4032x3024 and 3280x2464 on the Pixel, and 9248x6936 (main), 6528x4896
-(front), 4000x3000 (ultrawide) and 2600x1944 (depth, macro) on the Galaxy A52. The
-ultrawide and macro cameras of the A52 share a receiver, so only one of them can run.
+On 29 December 2026 `opencamd` delivered every frame that the sensors sent in runs of 25 to
+130 frames, at 1280x720 and 1920x1080. It used 7 to 8% of one processor core. The GPU needed
+6 to 29 ms per 1280x720 picture. All camera devices were closed 0.1 seconds after the last
+app stopped.
+
+Raw capture ran at 30 frames per second on every camera and also delivered the largest modes:
+4032x3024 and 3280x2464 on the Pixel, and 9248x6936 (main), 6528x4896 (front), 4000x3000
+(ultrawide) and 2600x1944 (depth, macro) on the Galaxy A52.
+
+Known limits:
+
+- The main camera of the A52 needs two seconds to start. Its driver sends about 2000 register
+  writes one by one. Closing it during that time holds up the other cameras.
+- The ultrawide and macro cameras of the A52 share a receiver, so only one of them can run.
+- In the dark the frame rate drops to 15 per second, also for apps that asked for 30.
+- opencam and libcamera cannot use the same phone's cameras at the same time. Whichever comes
+  second gets an error.
+- Plasma Camera 26.08 uses libcamera directly and does not see PipeWire cameras.
 
 ## Crates
 
@@ -53,9 +81,9 @@ ultrawide and macro cameras of the A52 share a receiver, so only one of them can
 | `opencam-v4l2` | Safe wrappers for the media, subdevice, video, DMA-BUF and request ioctls |
 | `opencam-discovery` | Media graph, device tree matching, profiles, hotplug events |
 | `opencam-pipeline` | `PipelineBackend` trait and the Qualcomm CAMSS raw capture backend |
-| `opencam-softisp` | `SoftIsp` trait. The Vulkan code comes in phase 3. |
-| `opencam-3a` | Exposure calculation, tuning file format, white balance and focus traits |
-| `opencam-daemon` | `opencam-ctl` and the `Frontend` trait. The daemon comes in phase 5. |
+| `opencam-softisp` | `SoftIsp` trait and its Vulkan compute implementation |
+| `opencam-3a` | Exposure, white balance and focus control, tuning file format |
+| `opencam-daemon` | `opencamd` with its PipeWire and D-Bus sides, and `opencam-ctl` |
 
 ## Profiles
 
@@ -86,19 +114,25 @@ a wrong value.
 - For settings that apply to an exact frame: Request API support in the capture driver.
   CAMSS reports none on either phone, so settings are written directly to the sensor.
 
-Not measured yet: colour matrices, lens shading and control delays for every sensor. The
-files in `data/tuning/` leave them out.
+Not measured yet: colour matrices and lens shading for every sensor, the control delays of the
+IMX363 and the gain delay of the IMX355. The files in `data/tuning/` leave them out. A missing
+delay counts as two frames. `opencam-ctl measure-delays --device Rear` measures it and needs a
+bright, steady scene.
 
 ## Tests
 
-`cargo test` needs no camera. It runs discovery on media graphs recorded from both phones.
-To add a device, record its graph with `opencam-ctl dump-graph --raw`.
+`cargo test` needs no camera. It runs discovery on media graphs recorded from both phones. The
+image tests need a Vulkan driver, for which Mesa's lavapipe is enough, and the D-Bus tests need
+`dbus-daemon`. To add a device, record its graph with `opencam-ctl dump-graph --raw`.
+
+`crates/opencam-daemon/tests/pipewire.sh` checks the PipeWire side with a test source instead
+of a camera.
 
 `crates/opencam-v4l2/tests/vm/run.sh` runs the remaining tests in a VM on the kernel's
 `vivid` and `vimc` drivers. They cover streaming, DMA-BUF export, requests, links and hotplug.
 
-`crates/opencam-pipeline/tests/hardware.rs` runs on a phone. It starts every camera that can
-run next to the others and checks for lost frames.
+The `tests/hardware.rs` programs of `opencam-pipeline` and `opencam-daemon` run on a phone. They
+start the cameras, alone and together, and check for lost frames and for a clean restart.
 
 `crates/opencam-v4l2/src/abi.rs` is generated. Run `regen-abi.sh` after changing `abi.h`.
 

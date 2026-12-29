@@ -118,7 +118,7 @@ impl VideoNode {
     }
 
     /// See `Subdev::set_controls`. Webcams have their controls here instead.
-    pub fn set_controls(&self, values: &[(u32, i32)], request: Option<&Request>) -> Result<()> {
+    pub fn set_controls(&self, values: &[(u32, i32)], request: Option<&Request>) -> Result<Vec<i32>> {
         set_controls(&self.file, values, request)
     }
 
@@ -229,6 +229,9 @@ impl BufferPool {
         let known = self.buffers.get(b.index as usize).is_some_and(|d| bytes_used as usize <= d.size());
         if !known {
             return Err(Error::invalid("VIDIOC_DQBUF", "frame does not fit the buffer it names"));
+        }
+        if self.node.mplane() && plane.data_offset != 0 {
+            return Err(Error::invalid("VIDIOC_DQBUF", "image does not start at the start of the buffer"));
         }
         Ok(Some(Frame {
             index: b.index,

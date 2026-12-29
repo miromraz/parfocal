@@ -25,11 +25,11 @@ pub fn run(out: &mut impl Write, args: &Args) -> Result<bool> {
     }
     backend.start()?;
     let mut complete = true;
+    let mut stream = Stream { backend: &mut backend, config: &config, buffers: &buffers, last: None };
     for (name, low, high) in [
         ("exposure_delay", FrameControls { exposure_lines: Some(long / 8), ..Default::default() }, base),
         ("gain_delay", FrameControls { analogue_gain: Some(state.analogue_gain.min), ..Default::default() }, base),
     ] {
-        let mut stream = Stream { backend: &mut backend, config: &config, buffers: &buffers };
         match measure(&mut stream, low, high)? {
             Some(delays) if delays.iter().all(|d| *d == delays[0]) => {
                 writeln!(out, "{name} = {} ({} of {} steps agree)", delays[0], delays.len(), STEPS)?;
@@ -52,20 +52,28 @@ struct Stream<'a> {
     backend: &'a mut CamssBackend,
     config: &'a StreamConfig,
     buffers: &'a [DmaBuf],
+    /// Sequence number of the last frame.
+    last: Option<u32>,
 }
 
 impl Stream<'_> {
     /// Brightness of the next frame. The controls are written as soon as it is complete.
     fn next(&mut self, controls: &FrameControls) -> Result<f64> {
         let frame = wait(self.backend)?;
+        self.backend.set_controls(controls)?;
+        if frame.corrupt || self.last.is_some_and(|last| frame.sequence != last + 1) {
+            return Err("a frame was lost or damaged, try again".into());
+        }
+        self.last = Some(frame.sequence);
         let format = &self.config.format;
         let sum: f64 = {
-            let data = self.buffers[frame.index as usize].map()?;
+            // SAFETY: the frame is complete, and the mapping ends before the buffer is queued again.
+            let data = unsafe { self.buffers[frame.index as usize].map() }?;
             let bayer = self.config.bayer.ok_or("not a raw stream")?;
             let (width, height, stride) = (format.width, format.height, format.stride);
             means(&dng::Raw { data: &data, width, height, stride, bayer, black: None, model: "" }).iter().sum()
         };
-        self.backend.queue_request(frame.index, controls)?;
+        self.backend.queue_request(frame.index, &FrameControls::default())?;
         Ok(sum)
     }
 }

@@ -155,7 +155,7 @@ impl fmt::Display for RawTopology {
             writeln!(f, "entity {} {:#x} {:#x} {}", { e.id }, { e.function }, { e.flags }, text(&{ e.name }))?;
         }
         for i in &self.interfaces {
-            // SAFETY: both union members are plain integers of the same total size.
+            // SAFETY: plain integers in the first bytes of the union, which the kernel fills in.
             let node = unsafe { i.__bindgen_anon_1.devnode };
             writeln!(f, "interface {} {:#x} {} {}", { i.id }, { i.intf_type }, { node.major }, { node.minor })?;
         }

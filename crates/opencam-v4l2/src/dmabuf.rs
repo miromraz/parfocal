@@ -36,8 +36,13 @@ impl DmaBuf {
         Ok(Self { fd, len: self.len })
     }
 
-    /// Map the memory to read it with the CPU. Do this only while no device writes to it.
-    pub fn map(&self) -> Result<Mapping<'_>> {
+    /// Map the memory to read it with the CPU.
+    ///
+    /// # Safety
+    ///
+    /// Nothing may write to the memory until the mapping is dropped. In particular, do not
+    /// hand the buffer back to a driver before that. The kernel does not prevent it.
+    pub unsafe fn map(&self) -> Result<Mapping<'_>> {
         // SAFETY: a new shared mapping of an open descriptor, within its size.
         let address = unsafe {
             libc::mmap(std::ptr::null_mut(), self.len, libc::PROT_READ, libc::MAP_SHARED, self.fd.as_raw_fd(), 0)
@@ -45,17 +50,27 @@ impl DmaBuf {
         if address == libc::MAP_FAILED {
             return Err(Error { op: "map DMA-BUF".into(), source: std::io::Error::last_os_error() });
         }
-        let address = NonNull::new(address.cast()).ok_or_else(|| Error::invalid("map DMA-BUF", "mapped at null"))?;
-        let mapping = Mapping { buffer: self, address };
-        self.sync(abi::DMA_BUF_SYNC_START)?;
-        Ok(mapping)
+        let address: NonNull<u8> =
+            NonNull::new(address.cast()).ok_or_else(|| Error::invalid("map DMA-BUF", "mapped at null"))?;
+        if let Err(e) = self.sync(abi::DMA_BUF_SYNC_START) {
+            // SAFETY: unmaps what was just mapped and never handed out.
+            unsafe { libc::munmap(address.as_ptr().cast(), self.len) };
+            return Err(e);
+        }
+        Ok(Mapping { buffer: self, address })
     }
 
     /// Make CPU caches agree with the device before and after reading.
     fn sync(&self, step: u32) -> Result<()> {
         let mut arg = abi::dma_buf_sync { flags: u64::from(abi::DMA_BUF_SYNC_READ | step) };
-        // SAFETY: the request takes a dma_buf_sync, which holds no pointers.
-        unsafe { ioctl!(&self.fd, IO_DMA_BUF_IOCTL_SYNC, &mut arg) }
+        loop {
+            // SAFETY: the request takes a dma_buf_sync, which holds no pointers.
+            match unsafe { ioctl!(&self.fd, IO_DMA_BUF_IOCTL_SYNC, &mut arg) } {
+                // The kernel asks for this. `ioctl!` already repeats interrupted calls.
+                Err(e) if e.errno() == Some(libc::EAGAIN) => {}
+                r => return r,
+            }
+        }
     }
 }
 
@@ -71,7 +86,7 @@ impl Deref for Mapping<'_> {
 
     fn deref(&self) -> &[u8] {
         // SAFETY: `map` created a readable mapping of exactly this size, and it lives
-        // until drop. The caller keeps devices from writing to it, see `map`.
+        // until drop. Whoever called `map` promised that nothing writes to it.
         unsafe { std::slice::from_raw_parts(self.address.as_ptr(), self.buffer.len) }
     }
 }

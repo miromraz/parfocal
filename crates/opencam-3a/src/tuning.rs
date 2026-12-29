@@ -79,6 +79,9 @@ impl Tuning {
         if (t.gain.m0 == 0) == (t.gain.m1 == 0) {
             return fail("exactly one of gain.m0 and gain.m1 has to be zero");
         }
+        if t.exposure_delay == Some(0) || t.gain_delay == Some(0) {
+            return fail("exposure_delay and gain_delay must be at least one frame");
+        }
         if !t.colour_matrix.is_sorted_by(|a, b| a.temperature_k < b.temperature_k) {
             return fail("colour_matrix entries have to be sorted by temperature_k");
         }
@@ -98,6 +101,17 @@ impl Tuning {
 }
 
 impl GainModel {
+    pub(crate) fn range(&self, (min, max): (i32, i32)) -> Option<(f32, f32)> {
+        // With no pole between the endpoints, the gain is monotone.
+        let denominator = |code| i64::from(self.m1) * i64::from(code) + i64::from(self.c1);
+        let (a, b) = (denominator(min), denominator(max));
+        if min > max || a == 0 || a.signum() != b.signum() {
+            return None;
+        }
+        let (a, b) = (self.gain(min), self.gain(max));
+        (a.is_finite() && b.is_finite() && a > 0.0 && b > 0.0).then_some((a.min(b), a.max(b)))
+    }
+
     pub fn gain(&self, code: i32) -> f32 {
         let at = |m: i32, c: i32| (i64::from(m) * i64::from(code) + i64::from(c)) as f32;
         at(self.m0, self.c0) / at(self.m1, self.c1)
@@ -105,8 +119,14 @@ impl GainModel {
 
     /// The nearest code. Clamp it to the driver's control range.
     pub fn code(&self, gain: f32) -> i32 {
-        let [m0, c0, m1, c1] = [self.m0, self.c0, self.m1, self.c1].map(|v| v as f32);
-        ((c0 - c1 * gain) / (m1 * gain - m0)).round() as i32
+        self.raw_code(gain).round() as i32
+    }
+
+    /// Keep the fraction until the driver step is known.
+    pub(crate) fn raw_code(&self, gain: f32) -> f64 {
+        let [m0, c0, m1, c1] = [self.m0, self.c0, self.m1, self.c1].map(f64::from);
+        let gain = f64::from(gain);
+        (c0 - c1 * gain) / (m1 * gain - m0)
     }
 }
 
@@ -146,6 +166,8 @@ mod tests {
         let bad = [
             MINIMAL.replace("64, 64]", "64, 1024]"),
             MINIMAL.replace("m0 = 0", "m0 = 1"),
+            format!("{MINIMAL}exposure_delay = 0"),
+            format!("{MINIMAL}gain_delay = 0"),
             MINIMAL.replace("bit_depth", "bit_dept"),
             format!("{MINIMAL}[lens_shading]\ncolumns = 2\nrows = 2\nr = [1.0]\ngr = []\ngb = []\nb = []\n"),
         ];

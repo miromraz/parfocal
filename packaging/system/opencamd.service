@@ -1,0 +1,26 @@
+[Unit]
+Description=OpenCam camera sources
+Wants=pipewire.service
+After=pipewire.service
+
+[Service]
+ExecStart=/usr/bin/opencamd
+Environment=PIPEWIRE_RUNTIME_DIR=/run/pipewire
+DynamicUser=yes
+SupplementaryGroups=video render
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+LockPersonality=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+
+[Install]
+WantedBy=multi-user.target

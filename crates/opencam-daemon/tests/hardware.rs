@@ -10,7 +10,7 @@ use opencam_v4l2::MediaDevice;
 use std::{
     fs,
     path::Path,
-    rc::Rc,
+    sync::Arc,
     thread::sleep,
     time::{Duration, Instant},
 };
@@ -25,7 +25,7 @@ fn cameras() -> Vec<Found> {
     let board = roots.board_compatible().unwrap();
     let mut found = vec![];
     for path in roots.nodes("media").unwrap() {
-        let graph = Rc::new(MediaGraph::read(&roots, &path, &MediaDevice::open(&path).unwrap()).unwrap());
+        let graph = Arc::new(MediaGraph::read(&roots, &path, &MediaDevice::open(&path).unwrap()).unwrap());
         if graph.bridge.info.driver != "qcom-camss" {
             continue;
         }
@@ -39,6 +39,42 @@ fn cameras() -> Vec<Found> {
         }
     }
     found
+}
+
+/// A client holds some buffers while capture starts over. They stay valid, the others go
+/// on being filled, and the picture keeps its brightness.
+#[test]
+#[ignore = "needs a phone with Qualcomm CAMSS and Vulkan"]
+fn capture_restarts_under_a_client() {
+    let (name, mut camera, sizes) = cameras().pop().unwrap();
+    let mode = output_modes(&sizes)[3];
+    camera.start(mode).unwrap();
+    let mut held = vec![];
+    for round in 0..4 {
+        let begin = Instant::now();
+        let mut seen = 0;
+        while seen < 20 {
+            assert!(begin.elapsed() < Duration::from_secs(10), "{name}, round {round}: only {seen} frames");
+            for f in camera.process().unwrap() {
+                seen += 1;
+                assert!(!held.contains(&f.buffer), "a held buffer was filled again");
+                if seen == 20 && held.len() < 3 {
+                    held.push(f.buffer);
+                } else {
+                    camera.release(f.buffer).unwrap();
+                }
+            }
+            sleep(Duration::from_millis(1));
+        }
+        println!("{name}, round {round}: {:?}", camera.status().unwrap());
+        let begin = Instant::now();
+        camera.restart().unwrap();
+        println!("restart took {} ms", begin.elapsed().as_millis());
+    }
+    for buffer in held {
+        camera.release(buffer).unwrap();
+        assert!(camera.release(buffer).is_err(), "accepted twice");
+    }
 }
 
 /// Each camera delivers finished pictures at a steady rate, twice in a row.
@@ -87,7 +123,8 @@ fn finished_pictures() {
                 first_at.as_millis()
             );
             if let (Ok(out), 1) = (std::env::var("OPENCAM_OUT"), round) {
-                let picture = camera.buffers()[last.buffer as usize].map().unwrap();
+                // SAFETY: the picture is finished and its buffer was not released.
+                let picture = unsafe { camera.buffers()[last.buffer as usize].map() }.unwrap();
                 let f = mode.format;
                 fs::write(format!("{out}/{name}-{}x{}.nv12", f.width, f.height), &picture[..f.size as usize]).unwrap();
             }

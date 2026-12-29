@@ -49,6 +49,12 @@ impl<C: CameraStream> Daemon<C> {
         }
     }
 
+    /// Access camera controls even while no client is streaming.
+    #[cfg(feature = "dbus")]
+    pub fn camera(&mut self, id: &str) -> Option<&mut C> {
+        self.cameras.get_mut(id).map(|c| &mut c.stream)
+    }
+
     pub fn active(&mut self, id: &str) -> Option<&mut C> {
         self.cameras.get_mut(id).filter(|c| c.users > 0).map(|c| &mut c.stream)
     }

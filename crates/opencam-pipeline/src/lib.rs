@@ -119,8 +119,8 @@ pub trait PipelineBackend: Send {
     fn allocate_dmabufs(&mut self, count: u32) -> Result<&[DmaBuf]>;
 
     /// Write settings at once, whether or not a buffer is free. The sensor's delay decides
-    /// which frame shows them.
-    fn set_controls(&mut self, controls: &FrameControls) -> Result<()>;
+    /// which frame shows them. Returns what the drivers took. They round to their steps.
+    fn set_controls(&mut self, controls: &FrameControls) -> Result<FrameControls>;
 
     /// Hand a buffer to the hardware, with settings for the frame it will hold.
     fn queue_request(&mut self, buffer: u32, controls: &FrameControls) -> Result<ControlTiming>;

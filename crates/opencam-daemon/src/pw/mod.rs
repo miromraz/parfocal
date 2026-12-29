@@ -88,7 +88,7 @@ struct Node {
     state: Rc<RefCell<State>>,
 }
 
-fn node_name(id: &str) -> String {
+pub(crate) fn node_name(id: &str) -> String {
     use std::fmt::Write;
     let mut name = String::from("opencam.");
     for b in id.bytes() {
@@ -222,6 +222,11 @@ impl PipeWireFrontend {
         }
         self.connection = Some(Connection { nodes, _listener: listener, core, lost });
         Ok(())
+    }
+
+    #[cfg(feature = "dbus")]
+    pub(crate) fn streams(&self) -> impl Iterator<Item = (&str, &Stream)> {
+        self.connection.iter().flat_map(|c| c.nodes.iter().map(|(id, node)| (id.as_str(), &*node.stream)))
     }
 
     pub fn poll_fd(&self) -> BorrowedFd<'_> {

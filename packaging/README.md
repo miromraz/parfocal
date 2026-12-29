@@ -1,0 +1,118 @@
+# Running opencamd
+
+Use the user service on a desktop or phone. It publishes the cameras in the
+same PipeWire session as the apps and camera portal. Choose only one service
+per machine.
+
+## Install
+
+Build and stage the package from the workspace root with Rust 1.85 or newer.
+Cargo installs executables alone, so the make target also installs the profiles,
+units, activation file and device rules.
+
+    cargo build --locked --release -p opencam-daemon
+    make -C packaging install DESTDIR="$PWD/stage"
+
+For a cross build pass an absolute `BINDIR` pointing to the target's release
+directory. Install the staged tree under `/` through the package manager.
+Run `systemd-sysusers` and reload the udev rules at install time. Reboot or
+replug the devices to apply the rules. Logind gives the active seat access
+to video, subdevice, media and DRM render nodes.
+
+The torch needs separate permission because sysfs attributes have no seat
+ACL. On systems with `72-feedbackd.rules`, leave the LED under the control of
+the `feedbackd` group. Otherwise `72-opencam.rules` grants the `opencam-torch`
+group write access only to `brightness` on `white:flash` and `white:torch`.
+Check the actual group with `ls -l /sys/class/leds/*/brightness`. Add only
+users who need the torch to that group and start a fresh login session.
+This group permission continues while the seat is inactive.
+
+## WirePlumber 0.5
+
+The libcamera monitor and opencamd can publish the same sensors twice.
+Both stacks also lock the media device, so opening one can prevent the
+other from starting. Close other camera users first. Save the following in
+`~/.config/wireplumber/wireplumber.conf.d/90-opencam.conf` for the default
+profile, or under `/etc/wireplumber/wireplumber.conf.d/` for the whole system.
+
+```ini
+wireplumber.profiles = {
+  main = {
+    monitor.libcamera = disabled
+  }
+}
+```
+
+This disables libcamera discovery for all cameras. V4L2 discovery remains
+enabled. With separate WirePlumber instances use `video-capture` in place
+of `main`. The feature names and profile inheritance are in WirePlumber
+0.5.21, `src/config/wireplumber.conf`. See also the
+[profile fragment guide](https://pipewire.pages.freedesktop.org/wireplumber/daemon/configuration/modifying_configuration.html).
+
+    systemctl --user daemon-reload
+    systemctl --user restart wireplumber.service
+    systemctl --user enable --now opencamd.service
+
+For a system-wide PipeWire appliance, use the system unit instead. The
+dynamic service user needs the `video` and `render` groups and access to
+`/run/pipewire/pipewire-0`. Set `PIPEWIRE_RUNTIME_DIR` and adjust supplementary
+groups in a unit override if the server uses another directory or socket
+group. Run `systemctl enable --now opencamd.service` after installing the
+system-wide WirePlumber fragment and restarting that instance. The appliance
+publishes video without a desktop bus. It exposes no system-bus controls.
+
+## Session D-Bus API
+
+The service and root interface are `local.opencam.OpenCam1` at
+`/local/opencam/OpenCam1`. The local prefix avoids claiming a public domain.
+Session clients can control all published cameras and the torch. The
+activation file starts the same user unit. Neither a missing session bus nor
+a busy name prevents capture. Build with `--no-default-features` to omit the
+control interface and leave the D-Bus activation file out of that package.
+
+    service=local.opencam.OpenCam1
+    root=/local/opencam/OpenCam1
+    busctl --user call "$service" "$root" org.freedesktop.DBus.ObjectManager GetManagedObjects
+
+Each child implements `local.opencam.OpenCam1.Camera`. Use the returned
+object path for controls, `Id` for preferences, and `NodeName` to select the
+PipeWire source. `Name` is the display label. `Facing` is front, back, external
+or unknown. `Rotation` is the mounting angle in degrees or −1 if unknown.
+`Modes` contains tuples of FourCC, width, height, fps numerator and denominator.
+
+Watch `PropertiesChanged` for `Active` and live readings. While streaming,
+changed readings are grouped at about four samples per second.
+`ExposureTime` is in microseconds, `Gain` combines sensor and ISP gain,
+`WhiteBalance` is an RGB triple and `FocusPosition` uses lens driver units.
+Idle values are zero except focus, which is −1 when idle or fixed.
+
+| Writable camera property | D-Bus type | Request | Reset |
+|---|---|---|---|
+| ManualExposureTime | u | 1 to 66667 µs | 0 |
+| ManualGain | d | 1 to 256 | 0 |
+| ExposureCompensation | d | −3 to +3 stops | 0 |
+| ManualWhiteBalance | (ddd) | 0.1 to 8 per channel | (0, 0, 0) |
+| ManualFocusPosition | i | 0 to 65535 | −1 |
+
+Settings survive stream stops. The control loop clamps requests to the
+sensor mode and lens range. Setting time or gain freezes the other at its
+last value. Clear both to resume automatic exposure with compensation.
+Call `TriggerAutofocus()` on an active camera with a movable lens in automatic
+focus mode.
+
+The root has two writable properties.
+
+* `DefaultCamera` (s) holds a camera Id or the empty string for no preference.
+  The selected node gets `priority.session` 1100. Clearing or moving the
+  preference restores zero. WirePlumber considers this on its next video
+  source rescan. A priority change alone need not cause a rescan, and stored
+  selections can take precedence. Existing clients keep their links.
+* `Torch` (d) controls the board's profiled flash LED from 0 (off) to 1
+  (maximum). Reads and writes report an error if it is missing or inaccessible.
+  Normal shutdown, including SIGTERM and SIGINT, turns off a torch lit by
+  opencamd. There is no cleanup after SIGKILL or a power failure.
+
+`cargo test -p opencam-daemon --lib dbus` needs `dbus-daemon`. It starts a
+private bus and uses a fake camera. It never switches on a torch.
+
+AI assistance was used for this implementation, packaging and testing.

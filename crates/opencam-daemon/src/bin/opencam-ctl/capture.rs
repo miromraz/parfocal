@@ -44,7 +44,15 @@ pub fn find(args: &Args) -> Result<Found> {
     let profiles = Profiles::load(&args.data)?;
     let board = roots.board_compatible()?;
     for path in roots.nodes("media")? {
-        let graph = MediaGraph::read(&roots, &path, &MediaDevice::open(&path)?)?;
+        let graph = match MediaDevice::open(&path).map_err(Into::into).and_then(|m| MediaGraph::read(&roots, &path, &m))
+        {
+            Ok(graph) => graph,
+            // The camera may be on another device.
+            Err(e) => {
+                eprintln!("opencam-ctl: {}: {e}", path.display());
+                continue;
+            }
+        };
         for camera in graph.cameras() {
             let resolved = profiles.resolve(&board, &graph, &camera);
             if camera.id != wanted && !resolved.label.as_ref().is_some_and(|l| l.eq_ignore_ascii_case(wanted)) {
@@ -107,7 +115,7 @@ pub fn run(out: &mut impl Write, args: &Args) -> Result<bool> {
     )?;
 
     backend.start()?;
-    let (mut previous, mut first, mut dropped, mut damaged) = (None::<Frame>, None::<Frame>, 0, 0);
+    let (mut previous, mut first, mut dropped, mut damaged, mut late) = (None::<Frame>, None::<Frame>, 0, 0, 0);
     let (mut count, total) = (0, options.skip + options.frames);
     while count < total {
         let frame = wait(&mut backend)?;
@@ -116,14 +124,17 @@ pub fn run(out: &mut impl Write, args: &Args) -> Result<bool> {
         let short = frame.bytes_used < config.format.stride * config.format.height;
         let bad = frame.corrupt || short;
         if count >= options.skip {
-            let data = buffers[frame.index as usize].map()?;
+            // SAFETY: the frame is complete, and the mapping ends before the buffer is queued again.
+            let data = unsafe { buffers[frame.index as usize].map() }?;
             let raw = dng::Raw {
                 data: &data,
                 width: config.format.width,
                 height: config.format.height,
                 stride: config.format.stride,
                 bayer,
-                black: tuning.as_ref().map(|t| t.black_level),
+                black: tuning
+                    .as_ref()
+                    .map(|t| t.black_level.map(|b| (u32::from(b) * 1023 / ((1 << t.bit_depth) - 1)) as u16)),
                 model: sensor,
             };
             save(args, &raw, &frame, camera, &config, &state)?;
@@ -139,6 +150,8 @@ pub fn run(out: &mut impl Write, args: &Args) -> Result<bool> {
             )?;
         }
         dropped += gap;
+        // Without a free buffer CAMSS does not count the frame, so only the time shows it.
+        late += u32::from(gap == 0 && interval * 1e6 > 1.5 * expected);
         damaged += u32::from(bad);
         first = first.or(Some(frame));
         previous = Some(frame);
@@ -153,7 +166,7 @@ pub fn run(out: &mut impl Write, args: &Args) -> Result<bool> {
         let measured = (last.timestamp_ns - first.timestamp_ns) as f64 / 1e6 / steps;
         writeln!(
             out,
-            "{total} frames, {dropped} lost, {damaged} damaged, {measured:.3} ms per frame ({:.3} expected)",
+            "{total} frames, {dropped} lost, {late} late, {damaged} damaged, {measured:.3} ms per frame ({:.3} expected)",
             expected / 1e6
         )?;
     }

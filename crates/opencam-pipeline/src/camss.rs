@@ -136,6 +136,10 @@ fn sensor_modes(sensor: &Subdev) -> Result<Vec<(MbusFormat, Rect)>> {
     for code in sensor.bus_codes(0)?.into_iter().filter(|&c| BayerOrder::from_mbus(c).is_some()) {
         for (width, height) in sensor.frame_sizes(0, code)? {
             let mode = sensor.set_format(0, Which::Try, MbusFormat { width, height, code })?;
+            // The driver may answer with something else than it listed.
+            if mode.code != code || mode.width == 0 || mode.height == 0 {
+                continue;
+            }
             // Without selection support, assume that the mode shows the whole view.
             let whole = Rect { left: 0, top: 0, width: u32::MAX, height: u32::MAX };
             modes.push((mode, sensor.selection(0, Which::Try, selection::CROP).unwrap_or(whole)));
@@ -172,12 +176,13 @@ impl CamssBackend {
 
     /// The caller cleans up through `teardown`, also after an error.
     fn configure(&mut self, graph: &MediaGraph, camera: &Camera, stream: StreamUse) -> Result<StreamConfig> {
-        // Another program may have changed links since the graph was read.
         let mut graph = graph.clone();
-        graph.links = self.device.media.topology()?.links;
-        let graph = &graph;
         let route = {
+            // Held until the links are set, so that no other stream puts them back meanwhile.
             let mut in_use = self.device.in_use();
+            // Another program may have changed links since the graph was read.
+            graph.links = self.device.media.topology()?.links;
+            let graph = &graph;
             let sensor_busy = in_use.contains(&camera.sensor);
             let Some(route) = route(graph, camera.sensor, &in_use).filter(|_| !sensor_busy) else {
                 return Err(match self::route(graph, camera.sensor, &HashSet::new()) {
@@ -188,14 +193,14 @@ impl CamssBackend {
             let entities: Vec<u32> = [camera.sensor].into_iter().chain(route.iter().map(|l| l.sink.entity)).collect();
             in_use.extend(&entities);
             self.active = Some(Active { entities, sensor: None, lens: None, node: None, pool: None });
+            let steps = conflicts(graph, &route).map(|l| (l, false));
+            for (link, enable) in steps.chain(route.iter().filter(|l| !l.enabled()).map(|l| (l, true))) {
+                self.device.media.setup_link(link, enable)?;
+            }
             route
         };
+        let graph = &graph;
         let Some(active) = &mut self.active else { unreachable!("set above") };
-
-        let steps = conflicts(graph, &route).map(|l| (l, false));
-        for (link, enable) in steps.chain(route.iter().filter(|l| !l.enabled()).map(|l| (l, true))) {
-            self.device.media.setup_link(link, enable)?;
-        }
 
         let open = |id: u32| -> Result<Subdev> {
             let devnode = graph.entities.get(&id).and_then(|e| e.devnode.as_ref());
@@ -288,24 +293,43 @@ impl PipelineBackend for CamssBackend {
         Ok(active.pool.insert(node.into_pool(count)?).buffers())
     }
 
-    fn set_controls(&mut self, controls: &FrameControls) -> Result<()> {
+    fn set_controls(&mut self, controls: &FrameControls) -> Result<FrameControls> {
         let active = self.active.as_ref().ok_or_else(not_ready)?;
         let sensor = active.sensor.as_ref().ok_or_else(not_ready)?;
-        if let Some(vblank) = controls.vblank {
-            // Changes the exposure limit, so it cannot share a call with the exposure.
-            sensor.set_controls(&[(control::VBLANK, vblank)], None)?;
+        let mut taken = *controls;
+        let set = |device: &Subdev, controls: &mut [(u32, &mut Option<i32>)]| -> Result<()> {
+            let given: Vec<_> = controls.iter().filter_map(|(id, value)| Some((*id, (**value)?))).collect();
+            let got = device.set_controls(&given, None)?;
+            for (value, got) in controls.iter_mut().filter_map(|(_, v)| v.as_mut()).zip(got) {
+                *value = got;
+            }
+            Ok(())
+        };
+        // The frame length limits the exposure, so they cannot share a call. The longer
+        // frame has to come first, and the shorter one last. Otherwise the driver cuts the
+        // old exposure to the new frame, and one picture can show that.
+        let shorter = match controls.vblank {
+            Some(vblank) => vblank < sensor.control(control::VBLANK)?.value,
+            None => false,
+        };
+        if !shorter {
+            set(sensor, &mut [(control::VBLANK, &mut taken.vblank)])?;
         }
-        let rest = [
-            (control::EXPOSURE, controls.exposure_lines),
-            (control::ANALOGUE_GAIN, controls.analogue_gain),
-            (control::DIGITAL_GAIN, controls.digital_gain),
-        ];
-        let rest: Vec<_> = rest.into_iter().filter_map(|(id, value)| Some((id, value?))).collect();
-        sensor.set_controls(&rest, None)?;
-        if let (Some(focus), Some(lens)) = (controls.focus, &active.lens) {
-            lens.set_controls(&[(control::FOCUS_ABSOLUTE, focus)], None)?;
+        set(
+            sensor,
+            &mut [
+                (control::EXPOSURE, &mut taken.exposure_lines),
+                (control::ANALOGUE_GAIN, &mut taken.analogue_gain),
+                (control::DIGITAL_GAIN, &mut taken.digital_gain),
+            ],
+        )?;
+        if shorter {
+            set(sensor, &mut [(control::VBLANK, &mut taken.vblank)])?;
         }
-        Ok(())
+        if let Some(lens) = &active.lens {
+            set(lens, &mut [(control::FOCUS_ABSOLUTE, &mut taken.focus)])?;
+        }
+        Ok(taken)
     }
 
     fn queue_request(&mut self, buffer: u32, controls: &FrameControls) -> Result<ControlTiming> {

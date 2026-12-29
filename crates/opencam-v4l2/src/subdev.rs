@@ -130,8 +130,9 @@ impl Subdev {
 
     /// Set several controls in one call. With a request they apply to its frame.
     /// Without one they apply at once, and the sensor's own latency decides which
-    /// frame shows them.
-    pub fn set_controls(&self, values: &[(u32, i32)], request: Option<&Request>) -> Result<()> {
+    /// frame shows them. Returns the values that the driver took. It rounds to its steps
+    /// and limits.
+    pub fn set_controls(&self, values: &[(u32, i32)], request: Option<&Request>) -> Result<Vec<i32>> {
         set_controls(&self.0, values, request)
     }
 }
@@ -158,9 +159,9 @@ pub(crate) fn get_control64(fd: &impl AsRawFd, id: u32) -> Result<i64> {
     }
 }
 
-pub(crate) fn set_controls(fd: &impl AsRawFd, values: &[(u32, i32)], request: Option<&Request>) -> Result<()> {
+pub(crate) fn set_controls(fd: &impl AsRawFd, values: &[(u32, i32)], request: Option<&Request>) -> Result<Vec<i32>> {
     if values.is_empty() {
-        return Ok(());
+        return Ok(vec![]);
     }
     let mut list: Vec<abi::v4l2_ext_control> = values
         .iter()
@@ -184,5 +185,7 @@ pub(crate) fn set_controls(fd: &impl AsRawFd, values: &[(u32, i32)], request: Op
             e.op = format!("{} control {id:#x} = {value}", e.op);
         }
         e
-    })
+    })?;
+    // SAFETY: all of them are integer controls, see above.
+    Ok(list.iter().map(|c| unsafe { c.__bindgen_anon_1.value }).collect())
 }

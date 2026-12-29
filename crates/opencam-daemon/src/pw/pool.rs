@@ -172,7 +172,9 @@ impl Pool {
                     kind if kind == SPA_META_VideoTransform
                         && meta.size as usize >= size_of::<spa_meta_videotransform>() =>
                     {
-                        (*meta.data.cast::<spa_meta_videotransform>()).transform = rotation / 90;
+                        // The mounting rotation counts clockwise, the transform counterclockwise.
+                        // PipeWire's libcamera plugin converts it the same way.
+                        (*meta.data.cast::<spa_meta_videotransform>()).transform = (360 - rotation % 360) / 90 % 4;
                     }
                     _ => {}
                 }

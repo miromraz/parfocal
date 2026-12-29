@@ -1,0 +1,4 @@
+[D-BUS Service]
+Name=local.opencam.OpenCam1
+Exec=/usr/bin/opencamd
+SystemdService=opencamd.service

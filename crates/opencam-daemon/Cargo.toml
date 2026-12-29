@@ -9,7 +9,13 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = ["dbus"]
+dbus = ["dep:zbus", "dep:async-io"]
+
 [dependencies]
+async-io = { version = "2", optional = true }
+zbus = { version = "~5.13.2", default-features = false, features = ["async-io"], optional = true }
 libc.workspace = true
 pipewire = { version = "0.9.2", features = ["v0_3_65"] }
 opencam-3a.workspace = true
@@ -17,6 +23,9 @@ opencam-discovery.workspace = true
 opencam-pipeline.workspace = true
 opencam-softisp.workspace = true
 opencam-v4l2.workspace = true
+
+[dev-dependencies]
+futures-lite = "2"
 
 [[bin]]
 name = "opencam-ctl"

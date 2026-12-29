@@ -7,6 +7,7 @@ pub struct ContrastFocus {
     range: (i32, i32),
     fallback: i32,
     state: State,
+    wait: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -16,6 +17,8 @@ enum State {
 }
 
 impl ContrastFocus {
+    /// Flickering light may never give us steady exposure.
+    const FOCUS_ANYWAY: u32 = 15;
     const COARSE_STEPS: i32 = 10;
     /// Frames until the lens has moved and a frame was exposed at the new place.
     const SETTLE: u32 = 3;
@@ -28,8 +31,20 @@ impl ContrastFocus {
     /// `fallback` is used when no position is sharper than the others, as in the dark.
     /// Returns `None` for an empty range.
     pub fn new(range: (i32, i32), fallback: i32) -> Option<Self> {
-        let state = Self::coarse(range);
-        (range.0 < range.1).then(|| Self { range, fallback: fallback.clamp(range.0, range.1), state })
+        if range.1.checked_sub(range.0)? <= 0 {
+            return None;
+        }
+        Some(Self {
+            range,
+            fallback: fallback.clamp(range.0, range.1),
+            state: Self::coarse(range),
+            wait: Self::FOCUS_ANYWAY,
+        })
+    }
+
+    pub(crate) fn ready(&mut self, steady: bool) -> bool {
+        self.wait = if steady { 0 } else { self.wait.saturating_sub(1) };
+        self.wait == 0
     }
 
     fn coarse((min, max): (i32, i32)) -> State {
@@ -57,7 +72,7 @@ impl ContrastFocus {
         if fine || step < 4 {
             return Self::hold(positions[best]);
         }
-        let around = [-3, -2, -1, 0, 1, 2, 3].map(|i| positions[best] + step * i / 4);
+        let around = [-3, -2, -1, 0, 1, 2, 3].map(|i| positions[best].saturating_add(step * i / 4));
         State::Scan {
             positions: around.into_iter().filter(|p| (self.range.0..=self.range.1).contains(p)).collect(),
             sharpness: vec![],
@@ -101,6 +116,7 @@ impl AutoFocus for ContrastFocus {
                 *changed = if steady { 0 } else { *changed + 1 };
                 if *changed >= Self::PATIENCE {
                     self.trigger();
+                    self.wait = Self::FOCUS_ANYWAY;
                 }
                 None
             }
@@ -109,6 +125,7 @@ impl AutoFocus for ContrastFocus {
 
     fn trigger(&mut self) {
         self.state = Self::coarse(self.range);
+        self.wait = 0;
     }
 }
 
