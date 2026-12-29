@@ -86,6 +86,8 @@ pub struct ControlLoop {
     range: SensorRange,
     model: GainModel,
     delays: (u32, u32),
+    /// The same for both when the sensor waits before the next frame.
+    long_frame_delay: Option<u32>,
     matrix: [[f32; 3]; 3],
     exposure: MeanLumaExposure,
     white_balance: GreyWorld,
@@ -100,8 +102,17 @@ pub struct ControlLoop {
     steady: u32,
     /// Keep the request separate so a driver adjustment does not cause a retry.
     requested: Option<Settings>,
-    /// Settings and the frame after which they were written, oldest first.
-    written: VecDeque<(i64, Settings)>,
+    /// Oldest first.
+    written: VecDeque<Written>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Written {
+    /// The frame after which it happened.
+    after: i64,
+    /// That frame was a long one.
+    long: bool,
+    settings: Settings,
 }
 
 impl ControlLoop {
@@ -118,6 +129,8 @@ impl ControlLoop {
     /// Frames until a lens move shows. Measured on a Galaxy A52: nothing in the first
     /// frame after the write, 97 % of the move in the second.
     const LENS_DELAY: u32 = 2;
+    /// Blank time that a write needs to arrive before the sensor ends the frame.
+    const WRITE_NS: f64 = 4e6;
 
     /// `frame_ns` is the usual and the longest frame time. In the dark the frame rate
     /// drops from one to the other. `start` comes from an earlier stream.
@@ -181,6 +194,7 @@ impl ControlLoop {
             range,
             model,
             delays,
+            long_frame_delay: tuning.and_then(|t| t.long_frame_delay).map(u32::from),
             matrix,
             exposure,
             white_balance: GreyWorld { gains },
@@ -195,7 +209,7 @@ impl ControlLoop {
             written: VecDeque::new(),
         };
         // Written before the stream starts, so every frame has them.
-        new.written.push_back((i64::MIN / 2, new.settings()));
+        new.written.push_back(Written { after: i64::MIN / 2, long: false, settings: new.settings() });
         Some(new)
     }
 
@@ -272,7 +286,7 @@ impl ControlLoop {
             focus.once = manual.focus_once;
         }
         if self.requested.is_none() {
-            self.written[0].1 = self.settings();
+            self.written[0].settings = self.settings();
         }
     }
 
@@ -326,33 +340,44 @@ impl ControlLoop {
         if self.requested.is_none() {
             self.requested = Some(self.settings());
         }
-        if let Some((_, last)) = self.written.back_mut() {
-            *last = settings;
+        if let Some(last) = self.written.back_mut() {
+            last.settings = settings;
         }
     }
 
     /// The newest settings that frame `sequence` can show, for a setting with `delay`.
     fn shown(&self, sequence: u32, delay: u32) -> Settings {
-        let visible = |&&(at, _): &&(i64, Settings)| at + i64::from(delay) <= i64::from(sequence);
-        self.written.iter().rev().find(visible).or(self.written.front()).map_or_else(|| self.settings(), |w| w.1)
+        self.visible(sequence, |_| delay)
+    }
+
+    fn visible(&self, sequence: u32, delay: impl Fn(&Written) -> u32) -> Settings {
+        let visible = |w: &&Written| w.after + i64::from(delay(w)) <= i64::from(sequence);
+        self.written.iter().rev().find(visible).or(self.written.front()).map_or_else(|| self.settings(), |w| w.settings)
+    }
+
+    /// The same for the sensor, whose delay can depend on the frame time.
+    fn sensor(&self, sequence: u32, delay: u32) -> Settings {
+        self.visible(sequence, |w| self.long_frame_delay.filter(|_| w.long).unwrap_or(delay))
     }
 
     /// The exposure that frame `sequence` was taken with.
     fn used(&self, sequence: u32) -> Exposure {
         Exposure {
-            lines: self.shown(sequence, self.delays.0).exposure_lines as u32,
-            gain: self.model.gain(self.shown(sequence, self.delays.1).gain_code),
+            lines: self.sensor(sequence, self.delays.0).exposure_lines as u32,
+            gain: self.model.gain(self.sensor(sequence, self.delays.1).gain_code),
         }
     }
 
     /// Frame `sequence` is complete. Write the returned settings now.
     pub fn frame_done(&mut self, sequence: u32) -> Option<Settings> {
         let new = self.settings();
-        let previous = self.requested.replace(new).unwrap_or(self.written[0].1);
+        let previous = self.requested.replace(new).unwrap_or(self.written[0].settings);
         if previous == new {
             return None;
         }
-        self.written.push_back((sequence.into(), new));
+        let blank = self.sensor(sequence, self.delays.0).vblank - self.range.vblank.0;
+        let long = f64::from(blank) * self.range.line_ns > Self::WRITE_NS;
+        self.written.push_back(Written { after: sequence.into(), long, settings: new });
         // `processing` can ask for the four frames of a backlog.
         if self.written.len() > self.delays.0.max(self.delays.1).max(Self::LENS_DELAY) as usize + 4 + 1 {
             self.written.pop_front();
@@ -408,7 +433,7 @@ impl ControlLoop {
             self.white_balance.update(stats);
             self.whole |= !self.manual.spot && self.white_balance.gains.is_some();
         }
-        let written = self.requested.map_or(self.written[0].1.focus, |r| r.focus);
+        let written = self.requested.map_or(self.written[0].settings.focus, |r| r.focus);
         if let (Some(focus), Some(position), None) = (&mut self.focus, used.focus, self.manual.focus) {
             if focus.ready(self.steady >= Self::FOCUS_AFTER) {
                 self.want_focus = focus.update(stats, position, written.unwrap_or(position)).or(self.want_focus);
@@ -506,6 +531,47 @@ mod tests {
                 assert!(control.frame_done(1000).is_none(), "still moving, {case}");
             }
         }
+    }
+
+    /// Like the GalaxyCore GC5035. In the dark its frames get longer, and settings that
+    /// needed three frames then need two.
+    #[test]
+    fn exposure_is_steady_when_long_frames_shorten_the_delay() {
+        let tuning = Tuning { long_frame_delay: Some(2), ..tuning(3, 3) };
+        let range = SensorRange { focus: None, vblank: (3783, 64389), ..RANGE };
+        let mut control = ControlLoop::new(range, Some(&tuning), FRAME_NS, None).unwrap();
+        // The settings of each frame. The last ones stay until a write replaces them.
+        let mut frames = vec![control.initial(); 4];
+        let mut seen = vec![];
+        let mut late = None;
+        for n in 0..80 {
+            let used = control.processing(n as u32);
+            if let Some(next) = control.frame_done(n as u32) {
+                let first = n + if frames[n].vblank > range.vblank.0 + 1000 { 2 } else { 3 };
+                frames.truncate(first);
+                frames.push(next);
+            }
+            let last = frames[frames.len() - 1];
+            frames.resize(n + 5, last);
+            let real =
+                Exposure { lines: frames[n].exposure_lines as u32, gain: control.model.gain(frames[n].gain_code) };
+            assert_eq!(used.exposure, real, "frame {n}");
+            // The light changes while the frames are long.
+            let raw = if n < 40 { 2.2e-6 } else { 3e-6 } * real.total();
+            let mut luma_histogram = vec![0; 1024];
+            luma_histogram[(raw.min(1.0) * 1023.0).round() as usize] = 1;
+            let stats = FrameStats { sequence: n as u32, luma_histogram, mean_rgb: [0.1, 0.2, 0.1], sharpness: 0.1 };
+            seen.push(raw * f64::from(used.digital_gain));
+            // They arrive one frame later, as in `run`.
+            if let Some((stats, used)) = late.replace((stats, used)) {
+                control.measured(&stats, &used);
+            }
+        }
+        assert!(frames[79].vblank > range.vblank.0 + 1000, "the scene is not dark enough for this test");
+        assert!(
+            seen[30..40].iter().chain(&seen[60..]).all(|v| (v / f64::from(ControlLoop::TARGET) - 1.0).abs() < 0.12),
+            "{seen:.3?}"
+        );
     }
 
     #[test]

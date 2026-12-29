@@ -26,9 +26,14 @@ pub fn run(out: &mut impl Write, args: &Args) -> Result<bool> {
     backend.start()?;
     let mut complete = true;
     let mut stream = Stream { backend: &mut backend, config: &config, buffers: &buffers, last: None };
+    let gain = FrameControls { analogue_gain: Some(state.analogue_gain.min), ..Default::default() };
+    // Twice the frame time, as in the dark.
+    let blank = state.vblank.value + config.format.height as i32 + state.vblank.value;
+    let slow = FrameControls { vblank: Some(blank.min(state.vblank.max)), ..base };
     for (name, low, high) in [
         ("exposure_delay", FrameControls { exposure_lines: Some(long / 8), ..Default::default() }, base),
-        ("gain_delay", FrameControls { analogue_gain: Some(state.analogue_gain.min), ..Default::default() }, base),
+        ("gain_delay", gain, base),
+        ("long_frame_delay", gain, slow),
     ] {
         match measure(&mut stream, low, high)? {
             Some(delays) if delays.iter().all(|d| *d == delays[0]) => {
