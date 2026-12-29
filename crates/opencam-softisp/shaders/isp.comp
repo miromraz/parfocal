@@ -1,0 +1,191 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "raw.glsl"
+
+layout(local_size_x = 16, local_size_y = 8) in;
+// 0/1: general bilinear/Malvar. 2/3/4: aligned and unshaded at 1x, up to 2x, or Malvar 1x.
+layout(constant_id = 0) const int mode = 0;
+const bool malvar = mode == 1 || mode == 4;
+const bool nativeSize = mode == 2 || mode == 4;
+const bool fast = mode >= 2;
+layout(binding = 1, std430) buffer Image { uint outWords[]; };
+layout(binding = 3, std430) readonly buffer Grid { vec4 shading[]; };
+
+// One tile covers up to 4x downscaling with a two-sample halo on each side.
+const int limit = nativeSize ? 1 : (mode == 3 ? 2 : 4);
+const int pitch = 16 * limit + 12;
+shared float tile[pitch * (8 * limit + 6)];
+shared vec3 yuv[128];
+
+float linear(ivec2 pos) {
+    // Reflect at the sensor edge. Clamping would change the Bayer phase.
+    // Unused lanes of a four-pixel load may extend past the reflected
+    // region on very small sensors. Keep those addresses in bounds too.
+    uvec2 xy = uvec2(max(ivec2(0), min(abs(pos), 2 * ivec2(src.xy) - 2 - abs(pos))));
+    uint channel = phase(xy);
+    float b = float(black[channel]);
+    float v = max(0., float(raw10(xy)) - b) / (1023. - b);
+    if (!fast && red.w > 0.) {
+        vec2 last = vec2(red.w, green.w) - 1.;
+        vec2 loc = vec2(xy) * last / vec2(src.xy - 1u);
+        uvec2 base = uvec2(min(floor(loc), last - 1.));
+        vec2 f = loc - vec2(base);
+        uint i = base.y * uint(red.w) + base.x;
+        uint j = i + uint(red.w);
+        v *= mix(mix(shading[i][channel], shading[i+1][channel], f.x),
+                 mix(shading[j][channel], shading[j+1][channel], f.x), f.y);
+    }
+    return v;
+}
+
+// Every RAW10 group fits in two words, including when a line is unaligned.
+vec4 four(ivec2 pos) {
+    if (pos.x < 0 || pos.x >= int(src.x)) {
+        return vec4(linear(pos), linear(pos + ivec2(1,0)),
+                    linear(pos + ivec2(2,0)), linear(pos + ivec2(3,0)));
+    }
+    uint y = uint(min(abs(pos.y), 2 * int(src.y) - 2 - pos.y));
+    uint base = y * src.z + uint(pos.x >> 2) * 5u;
+    uint lo = packedRaw[base >> 2];
+    uint hi = packedRaw[(base >> 2) + 1u];
+    uint shift = (base & 3u) * 8u;
+    uint msb = shift == 0 ? lo : (lo >> shift) | (hi << (32u - shift));
+    uvec4 high = (uvec4(msb) >> uvec4(0,8,16,24)) & 255u;
+    uvec4 low = (uvec4(hi >> shift) >> uvec4(0,2,4,6)) & 3u;
+    vec4 blackRow = ((y ^ (src.w >> 1)) & 1u) == 0u ? vec4(black.xyxy) : vec4(black.zwzw);
+    if ((src.w & 1u) != 0u) blackRow = blackRow.yxwz;
+    return max(vec4(0.), vec4(high * 4u + low) - blackRow) / (1023. - blackRow);
+}
+
+vec3 demosaic(int i, uint cfa) {
+    float x = tile[i];
+    float h = tile[i-1] + tile[i+1];
+    float v = tile[i-pitch] + tile[i+pitch];
+    float d = tile[i-pitch-1] + tile[i-pitch+1] + tile[i+pitch-1] + tile[i+pitch+1];
+    float g = (h + v) * .25;
+    float opposite = d * .25;
+    vec2 atGreen = vec2(h, v) * .5;
+    if (malvar) {
+        // Malvar-He-Cutler's 5x5 filters, factored into axial and diagonal sums.
+        float hh = tile[i-2] + tile[i+2];
+        float vv = tile[i-2*pitch] + tile[i+2*pitch];
+        float correction = (4. * x - hh - vv) * .125;
+        g += correction;
+        opposite += 1.5 * correction;
+        atGreen += ((5. * x - d) + .5 * vec2(vv, hh) - vec2(hh, vv)) * .125;
+    }
+    vec3 rgb = (cfa == 1 || cfa == 2) ? vec3(atGreen.x, x, atGreen.y) : vec3(x, g, opposite);
+    return cfa >= 2 ? rgb.bgr : rgb;
+}
+
+vec3 develop(vec3 sensor) {
+    vec3 s = sensor * gain.rgb;
+    vec3 l = clamp(vec3(dot(red.xyz, s), dot(green.xyz, s), dot(blue.xyz, s)), 0., 1.);
+    // A blown neutral surface can otherwise turn pink after red and blue gains.
+    // Fade to white as the weakest channel approaches clipping. Also catch
+    // sensor saturation even if gains or a matrix row would pull it below white.
+    float weakest = min(s.r, min(s.g, s.b));
+    float peak = max(s.r, max(s.g, s.b));
+    float shoulder = smoothstep(.75, .90, weakest) * smoothstep(.98, 1., peak);
+    float blown = smoothstep(.90, 1., min(sensor.r, min(sensor.g, sensor.b)));
+    l = mix(l, vec3(1.), max(shoulder, blown));
+    return mix(12.92 * l, 1.055 * pow(l, vec3(1. / 2.4)) - .055, greaterThan(l, vec3(.0031308)));
+}
+
+// Each output byte has one writer. Odd pitches can give independent invocations
+// parts of the same word. Never mix plain and atomic accesses to such a word.
+void store(uint address, uint value, uint bytes) {
+    uint i = address >> 2;
+    uint shift = (address & 3u) * 8u;
+    if (fast || (shift == 0 && bytes == 4)) {
+        outWords[i] = value;
+        return;
+    }
+    uint mask = bytes == 2 ? 65535u : ~0u;
+    atomicAnd(outWords[i], ~(mask << shift));
+    atomicOr(outWords[i], (value & mask) << shift);
+    if (shift + 8u * bytes > 32u) {
+        atomicAnd(outWords[i+1], ~(mask >> (32u-shift)));
+        atomicOr(outWords[i+1], (value & mask) >> (32u-shift));
+    }
+}
+
+uint byteCode(float v) { return uint(v + .5); }
+
+uint chroma(uint i) {
+    vec2 uv = (yuv[i].yz + yuv[i+1].yz + yuv[i+16].yz + yuv[i+17].yz) * .25;
+    return byteCode(uv.x) | (byteCode(uv.y) << 8);
+}
+
+void main() {
+    uvec2 block = uvec2(16, 8) >> (fast ? 0u : groupShift);
+    uvec2 lane = gl_LocalInvocationID.xy;
+    uvec2 first = gl_WorkGroupID.xy * block;
+    uvec2 id = first + lane;
+    vec2 scale = nativeSize ? vec2(1.) : vec2(crop.zw) / vec2(dst.xy);
+    ivec2 origin = ivec2(floor(vec2(first) * scale)) - 2;
+    ivec2 end = ivec2(ceil(vec2(min(first + block, dst.xy)) * scale)) + 3;
+    if (fast) {
+        origin.x -= (origin.x + int(crop.x)) & 3;
+        int groups = (end.x - origin.x + 3) / 4;
+        for (int n = int(gl_LocalInvocationIndex); n < groups * (end.y - origin.y); n += 128) {
+            int y = n / groups;
+            int x = (n - y * groups) * 4;
+            int j = y * pitch + x;
+            vec4 row = four(ivec2(crop.xy) + origin + ivec2(x,y));
+            tile[j] = row.x;
+            tile[j+1] = row.y;
+            tile[j+2] = row.z;
+            tile[j+3] = row.w;
+        }
+    } else {
+        for (int y = int(lane.y); y < end.y - origin.y; y += 8)
+            for (int x = int(lane.x); x < end.x - origin.x; x += 16)
+                tile[y * pitch + x] = linear(ivec2(crop.xy) + origin + ivec2(x, y));
+    }
+    barrier();
+
+    bool inside = all(lessThan(lane, block)) && all(lessThan(id, dst.xy));
+    uint i = gl_LocalInvocationIndex;
+    uint row = id.y * dst.z;
+    if (inside) {
+        // Centre-aligned bilinear resampling in linear light.
+        vec2 pos = (vec2(id) + .5) * scale - .5;
+        ivec2 offset = ivec2(floor(pos)) - origin;
+        int k = offset.y * pitch + offset.x;
+        uint cfa = phase(crop.xy + uvec2(floor(pos)));
+        vec3 s = demosaic(k, cfa);
+        if (!nativeSize && crop.zw != dst.xy) {
+            vec2 f = fract(pos);
+            s = mix(mix(s, demosaic(k+1, cfa ^ 1u), f.x),
+                    mix(demosaic(k+pitch, cfa ^ 2u), demosaic(k+pitch+1, cfa ^ 3u), f.x), f.y);
+        }
+        vec3 rgb = develop(s);
+        if (dst.w == 2) {
+            store(row + 4u * id.x, packUnorm4x8(vec4(rgb.bgr, 1.)), 4u);
+        } else {
+            float y = dot(rgb, vec3(.2126, .7152, .0722));
+            yuv[i] = vec3(16. + 219. * y, 128. + (rgb.b - y) * (112. / .9278),
+                         128. + (rgb.r - y) * (112. / .7874));
+        }
+    }
+    if (dst.w == 2) return;
+    barrier();
+    if (!inside || (id.x & 1u) != 0) return;
+    if (dst.w == 1) {
+        vec2 uv = (yuv[i].yz + yuv[i+1].yz) * .5;
+        uint word = byteCode(yuv[i].x) | (byteCode(uv.x) << 8)
+                  | (byteCode(yuv[i+1].x) << 16) | (byteCode(uv.y) << 24);
+        store(row + 2u * id.x, word, 4u);
+    } else if ((id.x & 3u) == 0) {
+        uint n = fast ? 4u : min(4u, dst.x - id.x);
+        uint luma = byteCode(yuv[i].x) | (byteCode(yuv[i+1].x) << 8);
+        if (n == 4) luma |= (byteCode(yuv[i+2].x) << 16) | (byteCode(yuv[i+3].x) << 24);
+        store(row + id.x, luma, n);
+        if ((id.y & 1u) == 0) {
+            uint uv = chroma(i);
+            if (n == 4) uv |= chroma(i+2) << 16;
+            store((dst.y + id.y / 2u) * dst.z + id.x, uv, n);
+        }
+    }
+}

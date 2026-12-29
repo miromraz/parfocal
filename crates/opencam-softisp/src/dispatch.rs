@@ -1,0 +1,231 @@
+use crate::buffer::{Buffer, Memory};
+use crate::gpu::{vk_err, Gpu, COMPUTE, STORAGE};
+use crate::sync::Sync;
+use crate::Demosaic;
+use ash::vk::{self, AccessFlags as Access, PipelineStageFlags as Stage};
+use opencam_3a::FrameStats;
+use std::io::Result;
+
+const COUNTERS: usize = 256 + 6;
+
+pub struct Dispatch<'a> {
+    pub images: [&'a Buffer; 2],
+    pub grid: &'a Buffer,
+    pub params: [[u32; 4]; 8],
+    pub demosaic: Demosaic,
+}
+
+/// A command buffer and everything that must not be changed before its fence.
+pub struct Slot {
+    dev: ash::Device,
+    command: vk::CommandBuffer,
+    set: vk::DescriptorSet,
+    fence: vk::Fence,
+    queries: vk::QueryPool,
+    meter: Buffer,
+}
+
+impl Slot {
+    pub fn new(gpu: &Gpu) -> Result<Self> {
+        let d = &gpu.dev;
+        let mut slot = Self {
+            dev: d.clone(),
+            command: Default::default(),
+            set: Default::default(),
+            fence: Default::default(),
+            queries: Default::default(),
+            meter: Buffer::new(gpu, COUNTERS * 4, Memory::Host)?,
+        };
+        // SAFETY: the two pools have space for both slots. Pools own the command
+        // buffers and sets. The slot owns its own fence and optional query pool.
+        unsafe {
+            slot.command = d
+                .allocate_command_buffers(
+                    &vk::CommandBufferAllocateInfo::default().command_pool(gpu.commands).command_buffer_count(1),
+                )
+                .map_err(vk_err)?[0];
+            slot.set = d
+                .allocate_descriptor_sets(
+                    &vk::DescriptorSetAllocateInfo::default()
+                        .descriptor_pool(gpu.descriptors)
+                        .set_layouts(&[gpu.bindings]),
+                )
+                .map_err(vk_err)?[0];
+            slot.fence = d.create_fence(&vk::FenceCreateInfo::default(), None).map_err(vk_err)?;
+            if gpu.timestamp_bits > 0 {
+                slot.queries = d
+                    .create_query_pool(
+                        &vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2),
+                        None,
+                    )
+                    .map_err(vk_err)?;
+            }
+        }
+        Ok(slot)
+    }
+
+    pub fn submit(&mut self, gpu: &Gpu, frame: Dispatch<'_>) -> Result<Sync> {
+        let mut sync = Sync::acquire(gpu, frame.images)?;
+        let d = &self.dev;
+        let cmd = self.command;
+        let [raw, output] = frame.images;
+        let buffers = [raw, output, &self.meter, frame.grid];
+        let descriptors = buffers.map(|b| vk::DescriptorBufferInfo::default().buffer(b.handle).range(vk::WHOLE_SIZE));
+        let writes = [0, 1, 2, 3].map(|i| {
+            vk::WriteDescriptorSet::default()
+                .dst_set(self.set)
+                .dst_binding(i as u32)
+                .descriptor_type(STORAGE)
+                .buffer_info(&descriptors[i..=i])
+        });
+        let [width, height, stride, code] = frame.params[1];
+        let [_, _, crop_w, crop_h] = frame.params[2];
+        let aligned = stride % 4 == 0 && (code != 0 || width % 4 == 0);
+        let unshaded = frame.params[5][3] == 0;
+        let native = (width, height) == (crop_w, crop_h);
+        let pipeline = match frame.demosaic {
+            Demosaic::Bilinear if aligned && unshaded && crop_w <= width * 2 && crop_h <= height * 2 => {
+                gpu.fast[usize::from(!native)]
+            }
+            Demosaic::Malvar if aligned && unshaded && native => gpu.fast[2],
+            Demosaic::Bilinear => gpu.bilinear,
+            Demosaic::Malvar => gpu.malvar,
+        };
+        // SAFETY: only idle slots are reused. All referenced handles belong to gpu
+        // and remain live through the slot fence. Each descriptor covers a checked
+        // buffer. Both shaders use the same fully initialised, padding-free block.
+        unsafe {
+            d.reset_fences(&[self.fence]).map_err(vk_err)?;
+            d.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()).map_err(vk_err)?;
+            d.update_descriptor_sets(&writes, &[]);
+            d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default()).map_err(vk_err)?;
+            if gpu.timestamp_bits > 0 {
+                d.cmd_reset_query_pool(cmd, self.queries, 0, 2);
+                d.cmd_write_timestamp(cmd, Stage::TOP_OF_PIPE, self.queries, 0);
+            }
+            let transfer = |acquire: bool| {
+                let mut barriers = Vec::new();
+                for (b, access) in
+                    frame.images.into_iter().zip([Access::SHADER_READ, Access::SHADER_READ | Access::SHADER_WRITE])
+                {
+                    if b.dma.is_none() {
+                        continue;
+                    }
+                    let barrier = vk::BufferMemoryBarrier::default().buffer(b.handle).size(vk::WHOLE_SIZE);
+                    barriers.push(if acquire {
+                        barrier
+                            .src_queue_family_index(gpu.foreign)
+                            .dst_queue_family_index(gpu.family)
+                            .dst_access_mask(access)
+                    } else {
+                        barrier
+                            .src_queue_family_index(gpu.family)
+                            .dst_queue_family_index(gpu.foreign)
+                            .src_access_mask(access)
+                    });
+                }
+                if !barriers.is_empty() {
+                    d.cmd_pipeline_barrier(
+                        cmd,
+                        Stage::ALL_COMMANDS,
+                        Stage::ALL_COMMANDS,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &barriers,
+                        &[],
+                    );
+                }
+            };
+            transfer(true);
+            d.cmd_fill_buffer(cmd, self.meter.handle, 0, vk::WHOLE_SIZE, 0);
+            d.cmd_pipeline_barrier(
+                cmd,
+                Stage::TRANSFER,
+                Stage::COMPUTE_SHADER,
+                vk::DependencyFlags::empty(),
+                &[vk::MemoryBarrier::default()
+                    .src_access_mask(Access::TRANSFER_WRITE)
+                    .dst_access_mask(Access::SHADER_READ | Access::SHADER_WRITE)],
+                &[],
+                &[],
+            );
+            let data = std::slice::from_raw_parts(frame.params.as_ptr().cast(), size_of_val(&frame.params));
+            d.cmd_push_constants(cmd, gpu.layout, COMPUTE, 0, data);
+            d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, gpu.layout, 0, &[self.set], &[]);
+            d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, gpu.stats);
+            d.cmd_dispatch(cmd, crop_w.div_ceil(128), crop_h.div_ceil(64), 1);
+            d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
+            let shift = frame.params[4][3];
+            d.cmd_dispatch(cmd, width.div_ceil(16 >> shift), height.div_ceil(8 >> shift), 1);
+            transfer(false);
+            d.cmd_pipeline_barrier(
+                cmd,
+                Stage::COMPUTE_SHADER,
+                Stage::HOST,
+                vk::DependencyFlags::empty(),
+                &[vk::MemoryBarrier::default()
+                    .src_access_mask(Access::SHADER_WRITE)
+                    .dst_access_mask(Access::HOST_READ)],
+                &[],
+                &[],
+            );
+            if gpu.timestamp_bits > 0 {
+                d.cmd_write_timestamp(cmd, Stage::BOTTOM_OF_PIPE, self.queries, 1);
+            }
+            d.end_command_buffer(cmd).map_err(vk_err)?;
+            let commands = [cmd];
+            let stages = [Stage::ALL_COMMANDS; 2];
+            let submit = vk::SubmitInfo::default()
+                .command_buffers(&commands)
+                .wait_semaphores(&sync.waits)
+                .wait_dst_stage_mask(&stages[..sync.waits.len()])
+                .signal_semaphores(&sync.signals);
+            d.queue_submit(d.get_device_queue(gpu.family, 0), &[submit], self.fence).map_err(vk_err)?;
+        }
+        if let Err(e) = sync.publish(gpu, frame.images, self.fence) {
+            // SAFETY: submission succeeded but we cannot publish its fence. Drain
+            // this exceptional path before giving the caller its buffers back.
+            unsafe { d.wait_for_fences(&[self.fence], true, u64::MAX) }.map_err(vk_err)?;
+            return Err(e);
+        }
+        Ok(sync)
+    }
+
+    pub fn done(&self) -> Result<bool> {
+        // SAFETY: only queried for a live slot with a submitted fence.
+        unsafe { self.dev.get_fence_status(self.fence) }.map_err(vk_err)
+    }
+
+    pub fn result(&self, gpu: &Gpu, sequence: u32) -> Result<(FrameStats, Option<f64>)> {
+        let mut counters = [0; COUNTERS];
+        self.meter.read(&mut counters)?;
+        let [r, g, b, count, edges, level] = <[u32; 6]>::try_from(&counters[256..]).unwrap();
+        let stats = FrameStats {
+            sequence,
+            luma_histogram: counters[..256].to_vec(),
+            mean_rgb: [r, g, b].map(|sum| sum as f32 / (count.max(1) as f32 * 1023.)),
+            sharpness: edges as f32 / level.max(1) as f32,
+        };
+        let ms = if gpu.timestamp_bits == 0 {
+            None
+        } else {
+            let mut times = [0u64; 2];
+            // SAFETY: the fence covers both timestamps, each backed by a u64.
+            unsafe { self.dev.get_query_pool_results(self.queries, 0, &mut times, vk::QueryResultFlags::TYPE_64) }
+                .map_err(vk_err)?;
+            let ticks = times[1].wrapping_sub(times[0]) & (u64::MAX >> (64 - gpu.timestamp_bits));
+            Some(ticks as f64 * f64::from(gpu.period) / 1e6)
+        };
+        Ok((stats, ms))
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        // SAFETY: the owner drains work and joins any fence waiter first.
+        unsafe {
+            self.dev.destroy_query_pool(self.queries, None);
+            self.dev.destroy_fence(self.fence, None);
+        }
+    }
+}

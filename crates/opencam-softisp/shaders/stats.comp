@@ -1,0 +1,46 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "raw.glsl"
+
+layout(local_size_x = 16, local_size_y = 8) in;
+layout(binding = 2, std430) buffer Meter {
+    uint bins[256];
+    uint sumR, sumG, sumB, valid, edges, level;
+};
+
+// Keep metering integer and independent of shading, gain, output size and quality.
+uint linear10(uvec2 xy) {
+    uint b = black[phase(xy)];
+    uint span = 1023u - b;
+    return ((max(raw10(xy), b) - b) * 1023u + span / 2u) / span;
+}
+
+void main() {
+    // At most 2048^2 samples, so even a sum of all white values fits a uint.
+    uvec2 p = gl_GlobalInvocationID.xy * 8u;
+    if (any(greaterThanEqual(p + 1u, crop.zw))) return;
+    uvec2 base = crop.xy + p;
+    uvec2 r = base + (uvec2(phase(base), phase(base) >> 1) & 1u);
+    uvec2 delta = r - base;
+    uvec2 gr = base + (delta ^ uvec2(1, 0));
+    uint a = linear10(r);
+    uint b = linear10(gr);
+    uint c = linear10(base + (delta ^ uvec2(0, 1)));
+    uint d = linear10(base + (delta ^ 1u));
+    uint g = (b + c + 1u) / 2u;
+    atomicAdd(bins[(54u * a + 183u * g + 19u * d) >> 10], 1u);
+    if (min(min(a, b), min(c, d)) > 0u && max(max(a, b), max(c, d)) < 1023u) {
+        atomicAdd(sumR, a);
+        atomicAdd(sumG, g);
+        atomicAdd(sumB, d);
+        atomicAdd(valid, 1u);
+    }
+    // Same-colour green differences in the centre half, normalised by green in finish().
+    if (all(greaterThanEqual(p * 4u, crop.zw)) && all(lessThan(p * 4u, 3u * crop.zw))
+        && all(lessThan(gr + 2u, crop.xy + crop.zw))) {
+        int dx = int(linear10(gr + uvec2(2, 0))) - int(b);
+        int dy = int(linear10(gr + uvec2(0, 2))) - int(b);
+        atomicAdd(edges, uint(abs(dx) + abs(dy)) / 2u);
+        atomicAdd(level, b);
+    }
+}
