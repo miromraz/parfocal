@@ -3,7 +3,8 @@
 
 use opencam_3a::Tuning;
 use opencam_daemon::{
-    largest, output_modes, CameraDescription, Daemon, Finished, Frontend, PipeWireFrontend, SharedDevice, SoftIspCamera,
+    largest, output_modes, CameraDescription, Daemon, Finished, Frontend, PipeWireFrontend, SharedDevice,
+    SoftIspCamera, StockTuning,
 };
 use opencam_discovery::{BackendKind, Camera, MediaGraph, Monitor, Profiles, Roots};
 use opencam_pipeline::camss;
@@ -132,7 +133,9 @@ fn find_cameras(profiles: &Profiles, devices: &mut Devices) -> Result<Scan> {
             let parts = graph.downstream(camera.sensor).into_iter().chain(camera.lens);
             let nodes = parts.map(|id| (id, graph.entities.get(&id).and_then(|e| e.devnode.clone()))).collect();
             let new = Published { description, hardware: (path.clone(), camera.clone(), nodes) };
-            scan.found.push((new, SoftIspCamera::new(device.clone(), graph.clone(), camera, tuning, area)));
+            let mut camera = SoftIspCamera::new(device.clone(), graph.clone(), camera, tuning, area);
+            camera.stock = resolved.tuning.map_or_else(StockTuning::default, |t| StockTuning::beside(&t.path));
+            scan.found.push((new, camera));
         }
     }
     Ok(scan)

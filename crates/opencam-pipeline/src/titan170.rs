@@ -4,10 +4,13 @@
 //! Both nodes carry the generic container of `linux/v4l2-isp.h`. The blocks and their units
 //! are those of the driver's `qcom-camss-config.h`, version 1.
 
-use crate::{Error, IspSettings, Result};
+use crate::{
+    stock::{block::Block, ife::ife, temperature, Shot, Tree},
+    Error, IspSettings, Result,
+};
 use opencam_3a::{FrameStats, LensShading};
 use opencam_v4l2::{BayerOrder, FourCc, MbusFormat, MetaQueue, Rect};
-use std::{collections::VecDeque, path::Path};
+use std::{collections::VecDeque, path::Path, sync::Arc};
 
 const SETTINGS: FourCc = FourCc(u32::from_le_bytes(*b"QCIP"));
 const STATISTICS: FourCc = FourCc(u32::from_le_bytes(*b"QCIS"));
@@ -36,7 +39,7 @@ pub(crate) fn accepts(readout: MbusFormat) -> bool {
 
 /// The parts of the readout that the processor shows and measures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Windows {
+pub(crate) struct Windows {
     /// It fills the delivered picture.
     crop: Rect,
     /// For exposure and white balance.
@@ -55,11 +58,19 @@ pub(crate) struct Titan170 {
     view: [f32; 4],
     /// The last content of each block. The driver keeps what an update leaves out.
     sent: Vec<Vec<u8>>,
-    /// Windows on the way to the driver, which takes one update at a time.
-    pending: Option<Windows>,
+    /// On the way to the driver, which takes one update at a time.
+    pending: Option<(Windows, Shot)>,
     wanted: Option<Windows>,
-    /// Windows with the first frame that has them, oldest first.
-    applied: VecDeque<(u32, Windows)>,
+    /// Updates with the first frame that has them, oldest first.
+    applied: VecDeque<(u32, (Windows, Shot))>,
+    stock: Option<Stock>,
+}
+
+/// The manufacturer's tuning, and who applies the colours in it.
+pub(crate) struct Stock {
+    pub tree: Arc<Tree>,
+    /// There is no second processor behind this one.
+    pub alone: bool,
 }
 
 impl Titan170 {
@@ -68,6 +79,7 @@ impl Titan170 {
         readout: (u32, u32),
         output: (u32, u32),
         view: [f32; 4],
+        stock: Option<Stock>,
     ) -> Result<Self> {
         Ok(Self {
             settings: MetaQueue::settings(settings, SETTINGS, 2)?,
@@ -79,6 +91,7 @@ impl Titan170 {
             pending: None,
             wanted: None,
             applied: VecDeque::new(),
+            stock,
         })
     }
 
@@ -103,10 +116,15 @@ impl Titan170 {
         if self.pending.is_some() {
             return Ok(());
         }
-        let blocks = encode(settings, &windows, self.readout, self.view);
+        let shot = shot(settings);
+        let mut blocks = common(settings, &windows, self.readout, self.view);
+        blocks.extend(match &self.stock {
+            Some(stock) => ife(&stock.tree, &shot, stock.alone, self.readout)?,
+            None => encode(settings),
+        });
         let changed: Vec<&Vec<u8>> = blocks.iter().filter(|b| !self.sent.contains(b)).collect();
         if !changed.is_empty() && self.settings.send(&container(&changed))? {
-            self.pending = Some(windows);
+            self.pending = Some((windows, shot));
             self.sent = blocks;
         }
         Ok(())
@@ -115,8 +133,8 @@ impl Titan170 {
     /// Find out which updates took effect.
     fn reap(&mut self) -> Result<()> {
         while let Some(first) = self.settings.receive(|sequence, _| sequence)? {
-            if let Some(windows) = self.pending.take() {
-                self.applied.push_back((first, windows));
+            if let Some(update) = self.pending.take() {
+                self.applied.push_back((first, update));
             }
             // More than frames can wait for their turn.
             if self.applied.len() > 8 {
@@ -126,26 +144,26 @@ impl Titan170 {
         Ok(())
     }
 
-    fn windows_of(&self, sequence: u32) -> Option<Windows> {
+    /// The windows and the light that a frame was processed for.
+    pub fn update_of(&mut self, sequence: u32) -> Result<Option<(Windows, Shot)>> {
+        self.reap()?;
         let known = self.applied.iter().rev().find(|(first, _)| *first <= sequence).or(self.applied.front());
-        known.map(|(_, windows)| *windows)
+        Ok(known.map(|(_, update)| *update))
     }
 
     /// Where the delivered picture of a frame shows `part` of the readout.
     pub fn locate(&mut self, sequence: u32, part: Rect) -> Result<Rect> {
-        self.reap()?;
         let whole = Rect { left: 0, top: 0, width: self.output.0, height: self.output.1 };
-        Ok(self.windows_of(sequence).map_or(whole, |w| project(part, w.crop, self.output)))
+        Ok(self.update_of(sequence)?.map_or(whole, |(w, _)| project(part, w.crop, self.output)))
     }
 
     /// Measurements of a frame, or `None` when there are none yet. Frames that were
     /// measured in another place than the last settings ask for are left out.
     pub fn take_statistics(&mut self) -> Result<Option<FrameStats>> {
-        self.reap()?;
         while let Some((sequence, data)) = self.statistics.receive(|sequence, data| (sequence, data.to_vec()))? {
             self.statistics.offer()?;
             // The driver marks a frame without measurements as damaged.
-            let Some(windows) = self.windows_of(sequence).filter(|_| !data.is_empty()) else { continue };
+            let Some((windows, _)) = self.update_of(sequence)?.filter(|_| !data.is_empty()) else { continue };
             let current = self.wanted.is_some_and(|w| (w.meter, w.focus) == (windows.meter, windows.focus));
             let stats = decode(&data, sequence, windows.meter)
                 .ok_or_else(|| Error::Unsupported("the driver sends unknown statistics".into()))?;
@@ -157,8 +175,19 @@ impl Titan170 {
     }
 }
 
-/// `part` of the readout in pixels of a picture that shows `crop`, cut to that picture.
+/// `part` of the readout in pixels of a picture that shows `crop`. If it does not fit there,
+/// its middle in the same shape.
 fn project(part: Rect, crop: Rect, output: (u32, u32)) -> Rect {
+    let room = |all: u32, own: u32| f64::from(all) / f64::from(own);
+    let share = room(crop.width, part.width).min(room(crop.height, part.height));
+    let part = if share < 1.0 {
+        let less = |own: u32| (f64::from(own) * share).round() as u32;
+        let (width, height) = (less(part.width), less(part.height));
+        let left = part.left + (part.width - width) as i32 / 2;
+        Rect { left, top: part.top + (part.height - height) as i32 / 2, width, height }
+    } else {
+        part
+    };
     let side = |start: i32, length: u32, from: i32, all: u32, out: u32| {
         let scale = f64::from(out) / f64::from(all);
         let length = ((f64::from(length) * scale).round() as u32).clamp(2, out);
@@ -172,7 +201,7 @@ fn project(part: Rect, crop: Rect, output: (u32, u32)) -> Rect {
 
 fn windows(settings: &IspSettings, readout: (u32, u32), output: (u32, u32)) -> Windows {
     let shown = settings.crop;
-    let crop = magnified(shown, readout, output);
+    let crop = magnified(shaped(shown, readout, output), readout, output);
     let even = |v: u32| v & !1;
     // Without a request, the middle of the picture decides the focus.
     let middle = Rect {
@@ -191,6 +220,27 @@ fn windows(settings: &IspSettings, readout: (u32, u32), output: (u32, u32)) -> W
     Windows { crop, meter: settings.meter.unwrap_or(shown), focus }
 }
 
+/// `shown` with enough around it for the shape of the output.
+fn shaped(shown: Rect, readout: (u32, u32), output: (u32, u32)) -> Rect {
+    let side = |own: u32, other: u32, shape: (u32, u32), all: u32| own.max((other * shape.0 / shape.1) & !1).min(all);
+    let mut width = side(shown.width, shown.height, output, readout.0);
+    let mut height = side(shown.height, shown.width, (output.1, output.0), readout.1);
+    // The readout may end before that. The driver wants the exact shape, so lose an edge.
+    width = width.min((height * output.0).div_ceil(output.1).next_multiple_of(2));
+    height = height.min((width * output.1).div_ceil(output.0).next_multiple_of(2));
+    around(shown, (width, height), readout)
+}
+
+/// A part of the readout with this size and the middle of `shown`, if there is room for it.
+fn around(shown: Rect, (width, height): (u32, u32), readout: (u32, u32)) -> Rect {
+    let start = |at: i32, length: u32, own: u32, all: u32| {
+        (at + (length / 2) as i32 - (own / 2) as i32).clamp(0, all.saturating_sub(own) as i32) & !1
+    };
+    let (left, top) =
+        (start(shown.left, shown.width, width, readout.0), start(shown.top, shown.height, height, readout.1));
+    Rect { left, top, width, height }
+}
+
 /// The part of the readout that the processor can deliver for `shown`. It only makes
 /// pictures smaller, so a deep zoom gets more than was asked for.
 fn magnified(shown: Rect, readout: (u32, u32), output: (u32, u32)) -> Rect {
@@ -199,43 +249,7 @@ fn magnified(shown: Rect, readout: (u32, u32), output: (u32, u32)) -> Rect {
         return shown;
     }
     let height = (least * output.1).div_ceil(output.0).next_multiple_of(2);
-    let start = |at: i32, length: u32, own: u32, all: u32| {
-        (at + (length / 2) as i32 - (own / 2) as i32).clamp(0, all.saturating_sub(own) as i32)
-    };
-    Rect {
-        left: start(shown.left, shown.width, least, readout.0),
-        top: start(shown.top, shown.height, height, readout.1),
-        width: least,
-        height,
-    }
-}
-
-/// One block of settings, with its header.
-struct Block(Vec<u8>);
-
-impl Block {
-    fn new(kind: u16) -> Self {
-        const ENABLE: u16 = 2;
-        Self(vec![]).words([kind, ENABLE, 0, 0])
-    }
-
-    fn words(mut self, values: impl IntoIterator<Item = u16>) -> Self {
-        self.0.extend(values.into_iter().flat_map(u16::to_le_bytes));
-        self
-    }
-
-    fn longs(mut self, values: impl IntoIterator<Item = u32>) -> Self {
-        self.0.extend(values.into_iter().flat_map(u32::to_le_bytes));
-        self
-    }
-
-    /// Fill up to the size that the driver expects.
-    fn finish(mut self, size: usize) -> Vec<u8> {
-        debug_assert!(self.0.len() <= size && size % 8 == 0);
-        self.0.resize(size, 0);
-        self.0[4..8].copy_from_slice(&(size as u32).to_le_bytes());
-        self.0
-    }
+    around(shown, (least, height), readout)
 }
 
 fn container(blocks: &[&Vec<u8>]) -> Vec<u8> {
@@ -245,30 +259,49 @@ fn container(blocks: &[&Vec<u8>]) -> Vec<u8> {
     data
 }
 
-/// Every block that these settings need. The hardware counts green, blue, red.
-fn encode(s: &IspSettings, windows: &Windows, readout: (u32, u32), view: [f32; 4]) -> Vec<Vec<u8>> {
-    const GBR: [usize; 3] = [1, 2, 0];
+/// The light that these settings are for.
+fn shot(s: &IspSettings) -> Shot {
+    let white_balance = s.white_balance.map(f64::from);
+    Shot {
+        gain: f64::from(s.gain).max(1.0),
+        // Measured on the Galaxy A52's main camera.
+        lux: ((s.exposure_ns * f64::from(s.gain)).ln() / 1.03f64.ln() - 285.0).clamp(1.0, 999.0),
+        temperature_k: temperature(white_balance),
+        contrast: 1.0,
+        // Together with the white balance, because the statistics are taken before that.
+        digital_gain: 1.0,
+        white_balance: white_balance.map(|g| g * f64::from(s.digital_gain)),
+    }
+}
+
+/// What to show and to measure, and the lens's shading.
+fn common(s: &IspSettings, windows: &Windows, readout: (u32, u32), view: [f32; 4]) -> Vec<Vec<u8>> {
     let rect = |r: Rect| [r.left as u16, r.top as u16, r.width as u16, r.height as u16];
-
-    // One black level for all colours, and white stays white after it.
-    let black = (s.black_level.iter().sum::<f32>() / 4.0).clamp(0.0, 0.5);
-    let scale = (2048.0 / (1.0 - black)).round() as u32;
-    let mut blocks = vec![
-        Block::new(0x800b).words(rect(windows.crop)).finish(16),
-        Block::new(0x8002).words([(black * WHITE).round() as u16, 0]).longs([scale]).finish(32),
-    ];
-
     let cell = (windows.focus.width / FOCUS_GRID, windows.focus.height / FOCUS_GRID);
     let cells = (0..FOCUS_GRID * FOCUS_GRID).flat_map(|i| {
         let (column, row) = ((i % FOCUS_GRID) as i32, (i / FOCUS_GRID) as i32);
         let (left, top) = (windows.focus.left + column * cell.0 as i32, windows.focus.top + row * cell.1 as i32);
         rect(Rect { left, top, width: cell.0, height: cell.1 })
     });
-    blocks.push(Block::new(0x800a).words(cells).longs(FOCUS_FILTER).finish(256));
+    let mut blocks = vec![
+        Block::new(0x800b).words(rect(windows.crop)).finish(16),
+        Block::new(0x800a).words(cells).longs(FOCUS_FILTER).finish(256),
+    ];
 
     if let Some(shading) = s.lens_shading {
         blocks.push(mesh(shading, readout, view));
     }
+    blocks
+}
+
+/// The blocks that make the picture without the manufacturer's tuning. The hardware counts
+/// green, blue, red.
+fn encode(s: &IspSettings) -> Vec<Vec<u8>> {
+    const GBR: [usize; 3] = [1, 2, 0];
+    // One black level for all colours, and white stays white after it.
+    let black = (s.black_level.iter().sum::<f32>() / 4.0).clamp(0.0, 0.5);
+    let scale = (2048.0 / (1.0 - black)).round() as u32;
+    let mut blocks = vec![Block::new(0x8002).words([(black * WHITE).round() as u16, 0]).longs([scale]).finish(32)];
 
     // A gain below 1 would turn clipped highlights pink.
     let least = s.white_balance.into_iter().fold(1.0, f32::min).max(0.01);
@@ -443,6 +476,8 @@ mod tests {
     fn settings(crop: Rect) -> IspSettings<'static> {
         IspSettings {
             black_level: [64.0 / 1023.0; 4],
+            exposure_ns: 1e7,
+            gain: 2.0,
             digital_gain: 1.0,
             white_balance: [2.0, 1.0, 1.5],
             colour_matrix: [[1.5, -0.25, -0.25], [-0.5, 2.0, -0.5], [0.0, -1.0, 2.0]],
@@ -458,6 +493,10 @@ mod tests {
         found.clone()
     }
 
+    fn blocks(s: &IspSettings) -> Vec<Vec<u8>> {
+        [common(s, &windows(s, WIDE, HD), WIDE, [0.0, 0.0, 1.0, 1.0]), encode(s)].concat()
+    }
+
     fn words(block: &[u8], from: usize, count: usize) -> Vec<u16> {
         (0..count).map(|i| word(block, from + 2 * i).unwrap()).collect()
     }
@@ -465,7 +504,7 @@ mod tests {
     #[test]
     fn settings_have_the_units_of_the_driver() {
         let s = settings(rect(0, 0, 4624, 2600));
-        let all = encode(&s, &windows(&s, WIDE, HD), WIDE, [0.0, 0.0, 1.0, 1.0]);
+        let all = blocks(&s);
         assert_eq!(words(&block(&all, 0x800b), 8, 4), [0, 0, 4624, 2600]);
         // 64 of 1023 is 1025 of 16383, and the rest is stretched to the full range.
         let bls = block(&all, 0x8002);
@@ -492,7 +531,7 @@ mod tests {
     #[test]
     fn low_gains_keep_highlights_white() {
         let s = IspSettings { white_balance: [0.5, 1.0, 2.0], ..settings(rect(0, 0, 4624, 2600)) };
-        let all = encode(&s, &windows(&s, WIDE, HD), WIDE, [0.0, 0.0, 1.0, 1.0]);
+        let all = blocks(&s);
         assert_eq!(words(&block(&all, 1), 8, 3), [2048, 4096, 1024]);
     }
 
@@ -531,6 +570,24 @@ mod tests {
     }
 
     #[test]
+    fn a_picture_with_more_around_it() {
+        // 16:9 from a program that only makes 4:3.
+        let shown = rect(0, 433, 4624, 2601);
+        let crop = windows(&settings(shown), (4624, 3468), (1440, 1080)).crop;
+        assert_eq!(crop, rect(0, 0, 4624, 3468));
+        assert_eq!(project(shown, crop, (1440, 1080)), rect(0, 135, 1440, 810));
+        // 1080 lines from a program with 1088, for which the readouts have too few lines.
+        for (w, h) in [WIDE, (3328, 1872), (3264, 1836)] {
+            let shown = rect(0, 0, w, w * 9 / 16);
+            let c = windows(&settings(shown), (w, h), (1920, 1088)).crop;
+            assert!((c.width * 1088).abs_diff(c.height * 1920) <= 2 * 1920, "{c:?}");
+            assert!(c.width * 1000 >= w * 992, "{c:?}");
+            let part = project(shown, c, (1920, 1088));
+            assert!((part.width * 9).abs_diff(part.height * 16) <= 16 && part.width >= 1916, "{part:?}");
+        }
+    }
+
+    #[test]
     fn a_deep_zoom_is_finished_later() {
         // The processor delivers 2170 columns at least, twice as many as were asked for.
         let shown = rect(1770, 996, 1084, 610);
@@ -540,7 +597,7 @@ mod tests {
         assert!(part.width.abs_diff(960) <= 1 && part.height.abs_diff(540) <= 1, "{part:?}");
         assert!((part.left + 480 - 960).abs() <= 2 && (part.top + 270 - 540).abs() <= 2, "{part:?}");
         // While the processor still shows less than asked for, that is all there is.
-        assert_eq!(project(rect(0, 0, 4624, 2600), crop, HD), rect(0, 0, 1920, 1080));
+        assert_eq!(project(rect(0, 0, 4624, 2602), crop, HD), rect(0, 0, 1920, 1080));
     }
 
     #[test]

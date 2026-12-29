@@ -3,7 +3,9 @@
 //! can also process them on its pixel path (PIX).
 
 use crate::{
-    titan170::{self, Titan170},
+    ipe::{Ipe, Program},
+    stock::Tree,
+    titan170::{self, Stock, Titan170, Windows},
     ControlTiming, Error, FrameControls, HardwareIspBackend, IspSettings, PipelineBackend, Result, SensorMode,
     SensorState, StreamConfig, StreamUse,
 };
@@ -195,24 +197,43 @@ struct Active {
     node: Option<VideoNode>,
     pool: Option<BufferPool>,
     isp: Option<Titan170>,
+    ipe: Option<Ipe>,
+    /// Newest frame from the sensor that nobody asked for yet.
+    captured: Option<u32>,
+    /// What the last frame showed.
+    windows: Option<Windows>,
 }
 
 pub struct CamssBackend {
     device: Arc<CamssDevice>,
     active: Option<Active>,
+    /// The manufacturer's.
+    tuning: Option<Arc<Tree>>,
+    /// The second processor failed, so go on without it.
+    ipe_failed: bool,
 }
+
+/// Frames for the image processor to fill, while a second one works on others.
+const INPUTS: u32 = 5;
 
 impl CamssBackend {
     pub fn new(device: Arc<CamssDevice>) -> Self {
-        Self { device, active: None }
+        Self { device, active: None, tuning: None, ipe_failed: false }
     }
 
     /// The caller cleans up through `teardown`, also after an error.
     fn configure(&mut self, graph: &MediaGraph, camera: &Camera, stream: StreamUse) -> Result<StreamConfig> {
         let mut graph = graph.clone();
-        let output = match stream {
-            StreamUse::Processed { .. } => Output::Processed,
-            _ => Output::Raw,
+        let (mut stream, mut program) = (stream, None);
+        let output = if let StreamUse::Processed { size } = &mut stream {
+            if self.tuning.is_some() && !self.ipe_failed && Ipe::exists() {
+                program = Program::covering(*size);
+            }
+            // The picture is cut and shrunk to the wanted size later.
+            *size = program.map_or(*size, |p| p.size);
+            Output::Processed
+        } else {
+            Output::Raw
         };
         let route = {
             // Held until the links are set, so that no other stream puts them back meanwhile.
@@ -229,7 +250,17 @@ impl CamssBackend {
             };
             let entities: Vec<u32> = [camera.sensor].into_iter().chain(route.iter().map(|l| l.sink.entity)).collect();
             in_use.extend(&entities);
-            self.active = Some(Active { entities, sensor: None, lens: None, node: None, pool: None, isp: None });
+            self.active = Some(Active {
+                entities,
+                sensor: None,
+                lens: None,
+                node: None,
+                pool: None,
+                isp: None,
+                ipe: None,
+                captured: None,
+                windows: None,
+            });
             let steps = conflicts(graph, &route).map(|l| (l, false));
             for (link, enable) in steps.chain(route.iter().filter(|l| !l.enabled()).map(|l| (l, true))) {
                 self.device.media.setup_link(link, enable)?;
@@ -283,9 +314,16 @@ impl CamssBackend {
             };
             let view = whole.map_or([0.0, 0.0, 1.0, 1.0], |whole| share(crop, whole));
             let nodes = (open("params")?, open("stats")?);
-            active.isp = Some(Titan170::open(nodes, (format.width, format.height), (width, height), view)?);
-            let pixels = node.set_format(width, height, NV12)?;
+            let stock = self.tuning.clone().map(|tree| Stock { tree, alone: program.is_none() });
+            active.isp = Some(Titan170::open(nodes, (format.width, format.height), (width, height), view, stock)?);
+            let mut pixels = node.set_format(width, height, NV12)?;
             check_layout(&pixels, (width, height), NV12, width, 3)?;
+            if let (Some(program), Some(tree)) = (program, &self.tuning) {
+                node.set_layout(PixelFormat { size: program.room(), ..pixels })?;
+                let (ipe, processed) = Ipe::open(program, Tree::clone(tree)).inspect_err(|_| self.ipe_failed = true)?;
+                active.ipe = Some(ipe);
+                pixels = processed;
+            }
             (pixels, None)
         } else {
             let Some(bayer) = BayerOrder::from_mbus(format.code) else { unreachable!("sensor_modes filters") };
@@ -384,7 +422,10 @@ impl PipelineBackend for CamssBackend {
     fn allocate_dmabufs(&mut self, count: u32) -> Result<&[DmaBuf]> {
         let active = self.active.as_mut().ok_or_else(not_ready)?;
         let node = active.node.take().ok_or_else(not_ready)?;
-        Ok(active.pool.insert(node.into_pool(count)?).buffers())
+        let Some(ipe) = &mut active.ipe else { return Ok(active.pool.insert(node.into_pool(count)?).buffers()) };
+        let pool = active.pool.insert(node.into_pool(INPUTS)?);
+        ipe.allocate(pool.buffers(), count).inspect_err(|_| self.ipe_failed = true)?;
+        Ok(ipe.outputs())
     }
 
     fn set_controls(&mut self, controls: &FrameControls) -> Result<FrameControls> {
@@ -438,7 +479,10 @@ impl PipelineBackend for CamssBackend {
 
     fn queue_request(&mut self, buffer: u32, controls: &FrameControls) -> Result<ControlTiming> {
         self.set_controls(controls)?;
-        self.pool()?.queue(buffer, None)?;
+        match self.active.as_mut().and_then(|a| a.ipe.as_mut()) {
+            Some(ipe) => ipe.give(buffer).inspect_err(|_| self.ipe_failed = true)?,
+            None => self.pool()?.queue(buffer, None)?,
+        }
         // CAMSS has no Request API.
         Ok(ControlTiming::Delayed)
     }
@@ -460,19 +504,46 @@ impl PipelineBackend for CamssBackend {
         if let Some(isp) = self.active.as_mut().and_then(|a| a.isp.as_mut()) {
             isp.start()?;
         }
-        Ok(self.pool()?.start()?)
+        let active = self.active.as_mut().ok_or_else(not_ready)?;
+        let pool = active.pool.as_mut().ok_or_else(not_ready)?;
+        if active.ipe.is_some() {
+            (0..pool.buffers().len() as u32).try_for_each(|index| pool.queue(index, None))?;
+        }
+        Ok(pool.start()?)
     }
 
-    fn poll_fd(&self) -> Option<BorrowedFd<'_>> {
-        Some(self.active.as_ref()?.pool.as_ref()?.as_fd())
+    fn poll_fds(&self) -> Vec<BorrowedFd<'_>> {
+        let active = self.active.iter();
+        active.flat_map(|a| a.pool.iter().map(|p| p.as_fd()).chain(a.ipe.iter().flat_map(Ipe::poll_fds))).collect()
     }
 
     fn handle_frame_done(&mut self) -> Result<Option<Frame>> {
-        Ok(self.pool()?.dequeue()?)
+        let active = self.active.as_mut().ok_or_else(not_ready)?;
+        let pool = active.pool.as_ref().ok_or_else(not_ready)?;
+        let (Some(ipe), Some(isp)) = (&mut active.ipe, &mut active.isp) else {
+            let frame = pool.dequeue()?;
+            active.captured = frame.map(|f| f.sequence).or(active.captured);
+            return Ok(frame);
+        };
+        while let Some(frame) = pool.dequeue()? {
+            active.captured = Some(frame.sequence);
+            // Every frame has settings, unless something is wrong with it.
+            let Some((windows, shot)) = isp.update_of(frame.sequence)?.filter(|_| !frame.corrupt) else {
+                pool.queue(frame.index, None)?;
+                continue;
+            };
+            let cut = active.windows.replace(windows) != Some(windows);
+            ipe.take(frame, shot, cut);
+        }
+        let Some(done) = ipe.advance().inspect_err(|_| self.ipe_failed = true)? else { return Ok(None) };
+        pool.queue(done.input, None)?;
+        Ok(Some(done.frame))
     }
 
     fn teardown(&mut self) -> Result<()> {
         let Some(mut active) = self.active.take() else { return Ok(()) };
+        // It still reads the pool's buffers.
+        active.ipe = None;
         let stopped = active.pool.as_mut().map_or(Ok(()), |p| p.stop().map_err(Error::from));
         let stopped = stopped.and(active.isp.as_mut().map_or(Ok(()), Titan170::stop));
         // Links cannot change while a node or subdevice still streams.
@@ -490,6 +561,15 @@ impl CamssBackend {
 }
 
 impl HardwareIspBackend for CamssBackend {
+    fn set_tuning(&mut self, data: &[u8]) -> Result<()> {
+        self.tuning = Some(Arc::new(Tree::parse(data)?));
+        Ok(())
+    }
+
+    fn captured(&mut self) -> Option<u32> {
+        self.active.as_mut()?.captured.take()
+    }
+
     fn set_isp(&mut self, settings: &IspSettings) -> Result<()> {
         self.isp()?.apply(settings)
     }

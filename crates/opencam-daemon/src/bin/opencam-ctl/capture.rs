@@ -181,7 +181,7 @@ pub fn wait(backend: &mut CamssBackend) -> Result<Frame> {
         if let Some(frame) = backend.handle_frame_done()? {
             return Ok(frame);
         }
-        let fd = backend.poll_fd().ok_or("no stream")?.as_raw_fd();
+        let fd = backend.poll_fds().first().ok_or("no stream")?.as_raw_fd();
         let mut poll = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
         // SAFETY: one initialised pollfd that outlives the call.
         match unsafe { libc::poll(&mut poll, 1, 5000) } {

@@ -1,6 +1,8 @@
 //! The interface between the daemon and the code for one kind of capture hardware.
 
 pub mod camss;
+mod ipe;
+mod stock;
 mod titan170;
 
 use opencam_3a::{FrameStats, LensShading};
@@ -36,6 +38,12 @@ impl std::error::Error for Error {}
 impl From<opencam_v4l2::Error> for Error {
     fn from(e: opencam_v4l2::Error) -> Self {
         Self::Kernel(e)
+    }
+}
+
+impl From<stock::Refused> for Error {
+    fn from(e: stock::Refused) -> Self {
+        Self::Unsupported(format!("the manufacturer's tuning: {}", e.0))
     }
 }
 
@@ -113,7 +121,7 @@ pub enum ControlTiming {
 ///
 /// Call order: `match_topology`, `configure_streams`, `allocate_dmabufs`,
 /// `queue_request` for each buffer, `start`. After that, call `handle_frame_done`
-/// whenever `poll_fd` is readable.
+/// whenever one of `poll_fds` is readable.
 pub trait PipelineBackend: Send {
     /// Whether this backend can drive `camera`. It only looks at the graph.
     fn match_topology(&self, graph: &MediaGraph, camera: &Camera) -> bool;
@@ -136,10 +144,11 @@ pub trait PipelineBackend: Send {
 
     fn start(&mut self) -> Result<()>;
 
-    /// Readable when a frame is done. `None` before buffers are allocated.
-    fn poll_fd(&self) -> Option<BorrowedFd<'_>>;
+    /// One of these is readable when there is something to do for `handle_frame_done`. Ask
+    /// again after each call of it. Empty before buffers are allocated.
+    fn poll_fds(&self) -> Vec<BorrowedFd<'_>>;
 
-    /// Take one finished frame, or `None` if there is none yet.
+    /// Move frames along and take a finished one, or `None` if there is none yet.
     fn handle_frame_done(&mut self) -> Result<Option<Frame>>;
 
     /// Stop, free the buffers and close every device, so that the sensor powers down.
@@ -152,6 +161,9 @@ pub trait PipelineBackend: Send {
 pub struct IspSettings<'a> {
     /// R, Gr, Gb and B as fractions of full scale.
     pub black_level: [f32; 4],
+    /// Exposure time and gain of the sensor.
+    pub exposure_ns: f64,
+    pub gain: f32,
     pub digital_gain: f32,
     pub white_balance: [f32; 3],
     /// White-balanced sensor RGB to linear sRGB.
@@ -166,6 +178,15 @@ pub struct IspSettings<'a> {
 /// A backend that can also process pictures, after `configure_streams` with
 /// [`StreamUse::Processed`]. Call `set_isp` once before `start`.
 pub trait HardwareIspBackend: PipelineBackend {
+    /// Give the hardware the manufacturer's own tuning, in a format that only this backend
+    /// knows. It then decides about noise, sharpness, colours and tones. Without it, the
+    /// hardware does what [`IspSettings`] says. Call it before `configure_streams`.
+    fn set_tuning(&mut self, data: &[u8]) -> Result<()>;
+
+    /// The number of the newest frame from the sensor, once for each. The hardware can still
+    /// be busy with its picture, and the time to change settings has already come.
+    fn captured(&mut self) -> Option<u32>;
+
     /// Change the settings. They take effect with the second frame from now, or later when
     /// the driver is busy. So call this for every frame, also without a change.
     fn set_isp(&mut self, settings: &IspSettings) -> Result<()>;

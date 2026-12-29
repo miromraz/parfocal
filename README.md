@@ -16,13 +16,13 @@ was tested in daylight yet. No package exists. AI assistants wrote most of the c
 | Image processing with Vulkan (demosaic, white balance, gamma, NV12, YUYV, BGRA) | Works on Adreno 618 |
 | Exposure, white balance and focus control | Work, not judged in daylight yet |
 | Zoom, tap to focus, exposure and focus lock, manual exposure from apps | Work in Snapshot on the Galaxy A52 |
-| Noise reduction | Missing. On the A52 with GPU processing, photos have 1 to 3 times the fine noise of libcamera's in room light and 4 to 7 times in a nearly dark room |
+| Noise reduction | Only with the image processors of the Snapdragon 720G, see below. GPU processing has none: on the A52, its photos have 1 to 3 times the fine noise of libcamera's in room light and 4 to 7 times in a nearly dark room |
 | PipeWire cameras, several apps per camera, power-down when unused | Work on both phones |
 | D-Bus control of manual settings | Works on both phones |
 | Torch over D-Bus | Not tried on a phone |
 | Colour matrices and lens shading | Supported in the tuning files, no sensor measured |
 | Image processor of the Snapdragon 720G (Titan 170) | Works on all five cameras of the Galaxy A52, with a kernel driver that is not in mainline yet. Uses crop, scaling, black level, lens shading, white balance, colour matrix, gamma and the brightness and focus statistics |
-| Noise filter of that processor, and the separate noise and sharpening processor (IPE) | Not used yet |
+| Its noise and sharpening processor (IPE), with the motion estimator (LRME) | Works for preview and video up to 1920x1088 on all five cameras of the Galaxy A52, at 30 frames per second. Needs drivers that are not in mainline yet and the phone's own tuning, see [stock tuning](#stock-tuning). Photos do not use it yet |
 
 ## Try it
 
@@ -119,6 +119,23 @@ Identical sensors need an `at` selector with an `of_node` ending, an `i2c_addres
 
 Facing and rotation come from the device tree. A profile should set them only to correct
 a wrong value.
+
+## Stock tuning
+
+Android's camera software computes the settings of the Titan 170 image processors from tables
+that the manufacturer made for each camera. `opencam-pipeline/src/stock` does the same
+calculation. It gives the same values as libcamera's port of it in a private fork, bit for bit,
+in all 13,000 recorded cases. That port was checked against recordings of the original.
+
+The tables belong to the manufacturer and are not in this repository. Owners can export them
+from their own phone into a `.tree` file. opencam looks for it next to the sensor's tuning file:
+`samsung,s5kgw1p.tree`, and `samsung,s5kgw1p-video.tree` for recordings. The tool for the export
+is not published yet. Without the file, opencam sets up the first processor (IFE) itself and
+leaves out the second (IPE).
+
+In a dark room at 720p, fine noise in the flattest parts of the picture was 0.2 to 1.0 with
+stock tuning and 0.7 to 1.8 with GPU processing. There was also more detail, except on the
+front camera. No picture was compared with Android's own camera yet.
 
 ## What the kernel has to provide
 

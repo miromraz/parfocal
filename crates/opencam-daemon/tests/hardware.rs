@@ -4,7 +4,7 @@
 //! stays unused, and OPENCAM_TRACE prints the brightness of every picture.
 
 use opencam_3a::Tuning;
-use opencam_daemon::{largest, output_modes, CameraStream, SharedDevice, SoftIspCamera};
+use opencam_daemon::{largest, output_modes, CameraStream, SharedDevice, SoftIspCamera, StockTuning};
 use opencam_discovery::{MediaGraph, Profiles, Roots};
 use opencam_pipeline::camss;
 use opencam_v4l2::MediaDevice;
@@ -33,12 +33,14 @@ fn cameras() -> Vec<Found> {
         let device = SharedDevice::new(path);
         for camera in graph.cameras() {
             let resolved = profiles.resolve(&board, &graph, &camera);
+            let stock = resolved.tuning.as_ref().map(|t| StockTuning::beside(&t.path));
             let tuning = resolved.tuning.map(|t| Tuning::parse(&fs::read_to_string(t.path).unwrap()).unwrap());
             let sizes = camss::sizes(&graph, &camera).unwrap();
             let name = resolved.label.unwrap_or_else(|| camera.id.clone());
             let area = largest(&sizes).unwrap();
             let mut camera = SoftIspCamera::new(device.clone(), graph.clone(), camera, tuning, area);
             camera.processor = std::env::var_os("OPENCAM_GPU").is_none();
+            camera.stock = stock.filter(|_| std::env::var_os("OPENCAM_NO_STOCK").is_none()).unwrap_or_default();
             found.push((name, camera, sizes));
         }
     }

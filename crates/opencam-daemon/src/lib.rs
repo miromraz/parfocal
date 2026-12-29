@@ -8,7 +8,7 @@ mod stream;
 
 pub use daemon::{CameraStream, Daemon};
 pub use pw::PipeWireFrontend;
-pub use stream::{largest, output_modes, Finished, SharedDevice, SoftIspCamera, Status};
+pub use stream::{largest, output_modes, Finished, SharedDevice, SoftIspCamera, Status, StockTuning};
 
 use opencam_discovery::Facing;
 use opencam_v4l2::{DmaBuf, PixelFormat};

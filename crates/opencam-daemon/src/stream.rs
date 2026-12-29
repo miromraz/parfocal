@@ -13,9 +13,9 @@ use opencam_v4l2::{DmaBuf, Frame, Rect};
 use std::{
     cell::RefCell,
     collections::VecDeque,
-    io, mem,
+    fs, io, mem,
     os::fd::BorrowedFd,
-    path::PathBuf,
+    path::{Path, PathBuf},
     rc::Rc,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -67,6 +67,28 @@ impl SharedDevice {
     }
 }
 
+/// The manufacturer's settings for the hardware image processors, if the owner of the phone
+/// has exported them.
+#[derive(Clone, Default)]
+pub struct StockTuning {
+    pictures: Option<Arc<[u8]>>,
+    video: Option<Arc<[u8]>>,
+}
+
+impl StockTuning {
+    /// They lie beside our tuning file: `NAME.tree`, and `NAME-video.tree` for recordings.
+    pub fn beside(tuning: &Path) -> Self {
+        let name = tuning.file_stem().unwrap_or_default().to_string_lossy();
+        let read = |what: &str| fs::read(tuning.with_file_name(format!("{name}{what}.tree"))).ok().map(Arc::from);
+        Self { pictures: read(""), video: read("-video") }
+    }
+
+    fn for_size(&self, size: (u32, u32)) -> Option<Arc<[u8]>> {
+        let video = self.video.as_ref().filter(|_| size == VIDEO);
+        video.or(self.pictures.as_ref()).cloned()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Finished {
     pub buffer: u32,
@@ -105,6 +127,7 @@ pub struct SoftIspCamera {
     stopped: Option<Instant>,
     /// Use the hardware image processor where there is one.
     pub processor: bool,
+    pub stock: StockTuning,
     /// The last exposure was a choice of an app or the user.
     manual_exposure: bool,
     /// A focus request that came while no control loop was there.
@@ -187,6 +210,7 @@ impl SoftIspCamera {
             reached: None,
             stopped: None,
             processor: true,
+            stock: StockTuning::default(),
             manual_exposure: false,
             focus_wanted: false,
             running: None,
@@ -241,7 +265,7 @@ impl SoftIspCamera {
     /// Wait for any of these to become readable, then call `process`.
     pub fn poll_fds(&self) -> impl Iterator<Item = BorrowedFd<'_>> {
         let parts = self.running.iter().flat_map(|r| &r.parts);
-        parts.flat_map(|p| [p.capture.poll_fd(), p.isp.poll_fd()]).flatten()
+        parts.flat_map(|p| p.capture.poll_fds().into_iter().chain(p.isp.poll_fd()))
     }
 
     /// Move frames along. Also call it without events, every few hundredths of a second,
@@ -331,6 +355,7 @@ impl SoftIspCamera {
             reached: self.reached,
             mode,
             processed: self.processor && hardware_fits(mode),
+            stock: self.stock.for_size((mode.format.width, mode.format.height)),
             cancelled,
         }
     }
@@ -370,11 +395,15 @@ struct Job {
     mode: Mode,
     /// Try the hardware image processor first.
     processed: bool,
+    stock: Option<Arc<[u8]>>,
     cancelled: Arc<AtomicBool>,
 }
 
 impl Job {
     fn run(self, mut isp: VulkanIsp, mut backend: CamssBackend) -> io::Result<Parts<CamssBackend, VulkanIsp>> {
+        if let Some(Err(e)) = self.stock.as_ref().map(|data| backend.set_tuning(data)) {
+            eprintln!("{}: {e}, going on without it", self.camera.id);
+        }
         let deadline = Instant::now() + CLOSING;
         let mut retried = false;
         let mut processed = self.processed;
@@ -466,7 +495,9 @@ fn capture(backend: &mut CamssBackend, isp: &mut VulkanIsp, job: &Job, processed
     let taken = backend.set_controls(&FrameControls { digital_gain, ..controls(initial) }).map_err(io::Error::other)?;
     control.accepted(settings(&taken, initial));
     if processed {
-        backend.set_isp(&isp_settings(job.tuning.as_ref(), &control.processing(0), aim)).map_err(io::Error::other)?;
+        backend
+            .set_isp(&isp_settings(job.tuning.as_ref(), &control.processing(0), range.line_ns, aim))
+            .map_err(io::Error::other)?;
     }
     for index in 0..count {
         backend.queue_request(index, &FrameControls::default()).map_err(io::Error::other)?;
@@ -482,9 +513,16 @@ fn black_level(tuning: Option<&Tuning>) -> [f32; 4] {
     tuning.map_or([0.0; 4], |t| t.black_level.map(|b| f32::from(b) / ((1u32 << t.bit_depth) - 1) as f32))
 }
 
-fn isp_settings<'a>(tuning: Option<&'a Tuning>, used: &Processing, (crop, meter): Aim) -> IspSettings<'a> {
+fn isp_settings<'a>(
+    tuning: Option<&'a Tuning>,
+    used: &Processing,
+    line_ns: f64,
+    (crop, meter): Aim,
+) -> IspSettings<'a> {
     IspSettings {
         black_level: black_level(tuning),
+        exposure_ns: f64::from(used.exposure.lines) * line_ns,
+        gain: used.exposure.gain,
         digital_gain: used.digital_gain,
         white_balance: used.white_balance,
         colour_matrix: used.colour_matrix,
@@ -645,14 +683,15 @@ impl<C: HardwareIspBackend, I: SoftIsp<Error = io::Error> + Send + 'static> Runn
         }
         // Soon, because the sensor's delay counts from the newest frame. Several can wait
         // here when the caller was busy.
-        if let Some(asked) = frames.last().and_then(|f| started.control.frame_done(f.sequence)) {
+        let newest = capture.captured();
+        if let Some(asked) = newest.and_then(|sequence| started.control.frame_done(sequence)) {
             let taken = capture.set_controls(&controls(asked)).map_err(io::Error::other)?;
             started.control.accepted(settings(&taken, asked));
         }
-        if let (true, Some(newest)) = (started.processed, frames.last()) {
+        if let (true, Some(newest)) = (started.processed, newest) {
             // Both the sensor and the image processor show new settings in the second frame.
-            let used = started.control.processing(newest.sequence + 2);
-            capture.set_isp(&isp_settings(tuning, &used, started.aim)).map_err(io::Error::other)?;
+            let used = started.control.processing(newest + 2);
+            capture.set_isp(&isp_settings(tuning, &used, started.line_ns, started.aim)).map_err(io::Error::other)?;
         }
         let (good, bad): (Vec<_>, Vec<_>) =
             frames.into_iter().partition(|f| !f.corrupt && f.bytes_used >= started.size);
@@ -941,6 +980,7 @@ mod tests {
         writes: Vec<FrameControls>,
         fail_queue: bool,
         statistics: VecDeque<FrameStats>,
+        captured: Option<u32>,
         /// Digital gains that the image processor was told.
         gains: Vec<f32>,
     }
@@ -999,10 +1039,11 @@ mod tests {
         fn start(&mut self) -> opencam_pipeline::Result<()> {
             unreachable!()
         }
-        fn poll_fd(&self) -> Option<BorrowedFd<'_>> {
-            None
+        fn poll_fds(&self) -> Vec<BorrowedFd<'_>> {
+            vec![]
         }
         fn handle_frame_done(&mut self) -> opencam_pipeline::Result<Option<Frame>> {
+            self.captured = self.ready.back().copied().or(self.captured);
             Ok(self.ready.pop_front().map(|sequence| Frame {
                 index: sequence % CAPTURE_BUFFERS,
                 sequence,
@@ -1017,6 +1058,12 @@ mod tests {
     }
 
     impl HardwareIspBackend for FakeCapture {
+        fn set_tuning(&mut self, _: &[u8]) -> opencam_pipeline::Result<()> {
+            unreachable!()
+        }
+        fn captured(&mut self) -> Option<u32> {
+            self.captured.take()
+        }
         fn set_isp(&mut self, settings: &IspSettings) -> opencam_pipeline::Result<()> {
             self.gains.push(settings.digital_gain);
             Ok(())
