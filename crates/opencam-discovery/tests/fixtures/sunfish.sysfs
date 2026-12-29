@@ -1,0 +1,9 @@
+# sysfs facts for sunfish.topology, recorded on the same phone.
+# board: root compatible list. media: device number, sysfs path.
+# device: entity name or * for all others | sysfs path | of_node | compatible | rotation | orientation
+board google,sunfish qcom,sm7150
+media 234:0 devices/platform/soc@0/ace0000.camss/media0
+*|devices/platform/soc@0/ace0000.camss|soc@0/camss@ace0000|qcom,sm7150-camss||
+imx363 12-001a|devices/platform/soc@0/ac4a000.cci/i2c-12/12-001a|soc@0/cci@ac4a000/i2c-bus@0/camera@1a|sony,imx363|270|1
+imx355 13-001a|devices/platform/soc@0/ac4a000.cci/i2c-13/13-001a|soc@0/cci@ac4a000/i2c-bus@1/camera@1a|sony,imx355|270|0
+lc898219xi 12-0072|devices/platform/soc@0/ac4a000.cci/i2c-12/12-0072|soc@0/cci@ac4a000/i2c-bus@0/actuator@72|onnn,lc898219xi||

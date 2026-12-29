@@ -1,0 +1,5 @@
+# Sony IMX616. Black level measured on a Galaxy A52.
+# Not measured yet: colour_matrix, lens_shading, exposure_delay, gain_delay.
+bit_depth = 10
+black_level = [64, 64, 64, 64]
+gain = { m0 = 0, c0 = 1024, m1 = -1, c1 = 1024 }

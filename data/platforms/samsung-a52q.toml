@@ -1,0 +1,35 @@
+# Facing and rotation come from the device tree (rear 270, front 90 degrees).
+
+[platform]
+compatible = "samsung,a52q"
+name = "Samsung Galaxy A52 4G"
+flash_led = "white:torch"
+
+[[module]]
+board = "samsung,a52q"
+sensor = "samsung,s5kgw1p"
+label = "Main"
+
+[[module]]
+board = "samsung,a52q"
+sensor = "samsung,s5k3l6xx"
+label = "Ultrawide"
+
+[[module]]
+board = "samsung,a52q"
+sensor = "sony,imx616"
+label = "Front"
+
+# The depth and macro cameras use the same sensor on the same I2C bus.
+
+[[module]]
+board = "samsung,a52q"
+sensor = "galaxycore,gc5035"
+at = { of_node = "camera@37" }
+label = "Depth"
+
+[[module]]
+board = "samsung,a52q"
+sensor = "galaxycore,gc5035"
+at = { of_node = "camera@3f" }
+label = "Macro"

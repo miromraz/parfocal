@@ -1,0 +1,156 @@
+use serde::Deserialize;
+use std::fmt;
+
+/// Settings measured for one sensor or sensor module, from `tuning/*.toml`.
+///
+/// Leave out what has not been measured. An absent colour matrix or shading table
+/// skips that correction, and an absent delay has to be measured before 3A can
+/// rely on it.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Tuning {
+    /// Bits per sample that `black_level` refers to.
+    pub bit_depth: u8,
+    /// Sensor output without light, for the R, Gr, Gb and B pixels.
+    pub black_level: [u16; 4],
+    pub gain: GainModel,
+    /// Frames until a new `V4L2_CID_EXPOSURE` value shows.
+    pub exposure_delay: Option<u8>,
+    /// Frames until a new `V4L2_CID_ANALOGUE_GAIN` value shows.
+    pub gain_delay: Option<u8>,
+    /// Sorted by temperature.
+    #[serde(default)]
+    pub colour_matrix: Vec<ColourMatrix>,
+    pub lens_shading: Option<LensShading>,
+}
+
+/// Converts the driver's analogue gain code: `gain = (m0 * code + c0) / (m1 * code + c1)`.
+/// This is the formula from the MIPI CCS specification.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GainModel {
+    pub m0: i32,
+    pub c0: i32,
+    pub m1: i32,
+    pub c1: i32,
+}
+
+/// White-balanced sensor RGB to linear sRGB, for one light temperature.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ColourMatrix {
+    pub temperature_k: u32,
+    pub rows: [[f32; 3]; 3],
+}
+
+/// Gain grids in row order, stretched over the full sensor area.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LensShading {
+    pub columns: usize,
+    pub rows: usize,
+    pub r: Vec<f32>,
+    pub gr: Vec<f32>,
+    pub gb: Vec<f32>,
+    pub b: Vec<f32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TuningError(String);
+
+impl fmt::Display for TuningError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for TuningError {}
+
+impl Tuning {
+    pub fn parse(text: &str) -> Result<Self, TuningError> {
+        let t: Self = toml::from_str(text).map_err(|e| TuningError(e.to_string()))?;
+        let fail = |why: &str| Err(TuningError(why.into()));
+        if !(8..=16).contains(&t.bit_depth) {
+            return fail("bit_depth has to be between 8 and 16");
+        }
+        if t.black_level.iter().any(|&b| u32::from(b) >= 1 << t.bit_depth) {
+            return fail("black_level exceeds bit_depth");
+        }
+        if (t.gain.m0 == 0) == (t.gain.m1 == 0) {
+            return fail("exactly one of gain.m0 and gain.m1 has to be zero");
+        }
+        if !t.colour_matrix.is_sorted_by(|a, b| a.temperature_k < b.temperature_k) {
+            return fail("colour_matrix entries have to be sorted by temperature_k");
+        }
+        if t.colour_matrix.iter().flat_map(|m| m.rows.iter().flatten()).any(|v| !v.is_finite()) {
+            return fail("colour_matrix has a value that is not finite");
+        }
+        if let Some(s) = &t.lens_shading {
+            let cells = s.columns.checked_mul(s.rows).filter(|_| s.columns >= 2 && s.rows >= 2);
+            for grid in [&s.r, &s.gr, &s.gb, &s.b] {
+                if Some(grid.len()) != cells || grid.iter().any(|v| !(v.is_finite() && *v > 0.0)) {
+                    return fail("each lens_shading grid needs columns * rows positive gains");
+                }
+            }
+        }
+        Ok(t)
+    }
+}
+
+impl GainModel {
+    pub fn gain(&self, code: i32) -> f32 {
+        let at = |m: i32, c: i32| (i64::from(m) * i64::from(code) + i64::from(c)) as f32;
+        at(self.m0, self.c0) / at(self.m1, self.c1)
+    }
+
+    /// The nearest code. Clamp it to the driver's control range.
+    pub fn code(&self, gain: f32) -> i32 {
+        let [m0, c0, m1, c1] = [self.m0, self.c0, self.m1, self.c1].map(|v| v as f32);
+        ((c0 - c1 * gain) / (m1 * gain - m0)).round() as i32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MINIMAL: &str =
+        "bit_depth = 10\nblack_level = [64, 64, 64, 64]\ngain = { m0 = 0, c0 = 512, m1 = -1, c1 = 512 }\n";
+
+    #[test]
+    fn shipped_files_parse() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/tuning");
+        let mut count = 0;
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            Tuning::parse(&std::fs::read_to_string(&path).unwrap()).unwrap_or_else(|e| panic!("{path:?}: {e}"));
+            count += 1;
+        }
+        assert!(count > 0);
+    }
+
+    #[test]
+    fn gain_codes_round_trip() {
+        let sony = Tuning::parse(MINIMAL).unwrap().gain;
+        assert_eq!((sony.gain(0), sony.gain(256), sony.gain(448)), (1.0, 2.0, 8.0));
+        let samsung = GainModel { m0: 1, c0: 0, m1: 0, c1: 32 };
+        assert_eq!((samsung.gain(32), samsung.gain(512)), (1.0, 16.0));
+        for code in 32..448 {
+            assert_eq!(sony.code(sony.gain(code)), code);
+            assert_eq!(samsung.code(samsung.gain(code)), code);
+        }
+    }
+
+    #[test]
+    fn rejects_bad_files() {
+        let bad = [
+            MINIMAL.replace("64, 64]", "64, 1024]"),
+            MINIMAL.replace("m0 = 0", "m0 = 1"),
+            MINIMAL.replace("bit_depth", "bit_dept"),
+            format!("{MINIMAL}[lens_shading]\ncolumns = 2\nrows = 2\nr = [1.0]\ngr = []\ngb = []\nb = []\n"),
+        ];
+        for text in bad {
+            assert!(Tuning::parse(&text).is_err(), "accepted:\n{text}");
+        }
+    }
+}

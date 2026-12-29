@@ -1,0 +1,22 @@
+[workspace]
+members = ["crates/*"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "GPL-3.0-or-later"
+
+[workspace.dependencies]
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+toml = { version = "0.8", default-features = false, features = ["parse"] }
+opencam-v4l2 = { path = "crates/opencam-v4l2" }
+opencam-discovery = { path = "crates/opencam-discovery" }
+opencam-pipeline = { path = "crates/opencam-pipeline" }
+opencam-softisp = { path = "crates/opencam-softisp" }
+opencam-3a = { path = "crates/opencam-3a" }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"

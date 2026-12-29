@@ -1,0 +1,19 @@
+[package]
+name = "opencam-daemon"
+description = "Camera daemon and the opencam-ctl diagnostic tool"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+libc.workspace = true
+opencam-discovery.workspace = true
+opencam-v4l2.workspace = true
+
+[[bin]]
+name = "opencam-ctl"
+path = "src/bin/opencam-ctl.rs"

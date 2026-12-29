@@ -1,0 +1,14 @@
+[package]
+name = "opencam-softisp"
+description = "GPU image processing interface"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+opencam-3a.workspace = true
+opencam-v4l2.workspace = true

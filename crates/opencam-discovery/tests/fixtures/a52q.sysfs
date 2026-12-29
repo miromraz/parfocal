@@ -1,0 +1,13 @@
+# sysfs facts for a52q.topology, recorded on the same phone.
+# board: root compatible list. media: device number, sysfs path.
+# device: entity name or * for all others | sysfs path | of_node | compatible | rotation | orientation
+board samsung,a52q qcom,sm7125
+media 510:0 devices/platform/soc@0/acb3000.isp/media0
+*|devices/platform/soc@0/acb3000.isp|soc@0/isp@acb3000|qcom,sc7180-camss||
+video-mux|devices/platform/video-mux|video-mux|video-mux||
+gc5035 18-0037|devices/platform/soc@0/ac4b000.cci/i2c-18/18-0037|soc@0/cci@ac4b000/i2c-bus@0/camera@37|galaxycore,gc5035|270|1
+gc5035_macro 18-003f|devices/platform/soc@0/ac4b000.cci/i2c-18/18-003f|soc@0/cci@ac4b000/i2c-bus@0/camera@3f|galaxycore,gc5035|270|1
+imx616 18-001a|devices/platform/soc@0/ac4b000.cci/i2c-18/18-001a|soc@0/cci@ac4b000/i2c-bus@0/camera@1a|sony,imx616|90|0
+s5kgw1p 16-002d|devices/platform/soc@0/ac4a000.cci/i2c-16/16-002d|soc@0/cci@ac4a000/i2c-bus@0/camera@2d|samsung,s5kgw1p|270|1
+ak7375 9-000c|devices/platform/soc@0/ac0000.geniqup/a8c000.i2c/i2c-9/9-000c|soc@0/geniqup@ac0000/i2c@a8c000/camera-lens@c|asahi-kasei,ak7374||
+s5k3l6xx 17-002d|devices/platform/soc@0/ac4a000.cci/i2c-17/17-002d|soc@0/cci@ac4a000/i2c-bus@1/camera@2d|samsung,s5k3l6xx|270|1

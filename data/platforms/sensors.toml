@@ -1,0 +1,25 @@
+# Tuning that applies to a sensor on any board. A rule with a board, soc or family wins over these.
+
+[[module]]
+sensor = "sony,imx363"
+tuning = "sony,imx363.toml"
+
+[[module]]
+sensor = "sony,imx355"
+tuning = "sony,imx355.toml"
+
+[[module]]
+sensor = "sony,imx616"
+tuning = "sony,imx616.toml"
+
+[[module]]
+sensor = "samsung,s5kgw1p"
+tuning = "samsung,s5kgw1p.toml"
+
+[[module]]
+sensor = "samsung,s5k3l6xx"
+tuning = "samsung,s5k3l6xx.toml"
+
+[[module]]
+sensor = "galaxycore,gc5035"
+tuning = "galaxycore,gc5035.toml"

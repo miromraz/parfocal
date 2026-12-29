@@ -1,0 +1,10 @@
+# Qualcomm Snapdragon camera interfaces. Mainline has no ISP driver for these SoCs,
+# so opencam takes raw frames from the RDI outputs and processes them on the GPU.
+
+[[bridge]]
+# The Galaxy A52's SM7125 reports qcom,sc7180-camss (checked on 29 December 2026).
+# qcom,sm7125-camss is listed for a future binding. No kernel we know of uses it yet.
+compatible = ["qcom,sm7150-camss", "qcom,sm7125-camss", "qcom,sc7180-camss"]
+family = "qcom-camss"
+backend = "qcom-camss-rdi"
+softisp = "required"
