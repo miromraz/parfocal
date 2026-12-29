@@ -4,10 +4,11 @@ A camera stack for phones and embedded boards that run mainline Linux. It talks 
 kernel's Media Controller and V4L2 interfaces directly and does not use libcamera.
 
 **Status, 29 December 2026:** the daemon `opencamd` gives the cameras of a Pixel 4a and a
-Galaxy A52 4G to apps through PipeWire. GStreamer takes pictures from it on both phones, and
-GNOME Snapshot 51 streams from it on the Pixel.
-Nothing is calibrated yet, so colours are only roughly right, and all tests so far were in a
-dark room at 15 frames per second. No package exists. AI assistants wrote most of the code.
+Galaxy A52 4G to apps through PipeWire. On the A52 it has replaced libcamera for desktop apps:
+GNOME Snapshot takes photos and records 1080p video with sound from four cameras at about
+30 frames per second. On the Pixel, Snapshot 51 streamed from it in a test.
+The colours in this repository are not calibrated, so they are only roughly right, and nothing
+was tested in daylight yet. No package exists. AI assistants wrote most of the code.
 
 | Part | State |
 |-|-|
@@ -15,7 +16,7 @@ dark room at 15 frames per second. No package exists. AI assistants wrote most o
 | Image processing with Vulkan (demosaic, white balance, gamma, NV12, YUYV, BGRA) | Works on Adreno 618 |
 | Exposure, white balance and focus control | Work, not judged in daylight yet |
 | Zoom, tap to focus, exposure and focus lock, manual exposure from apps | Work in Snapshot on the Galaxy A52 |
-| Noise reduction | Missing. Pictures in dim light have several times the noise of libcamera's on the A52 |
+| Noise reduction | Missing. On the A52, photos have 1 to 3 times the fine noise of libcamera's in room light and 4 to 7 times in a nearly dark room |
 | PipeWire cameras, several apps per camera, power-down when unused | Work on both phones |
 | D-Bus control of manual settings | Works on both phones |
 | Torch over D-Bus | Not tried on a phone |
@@ -56,7 +57,7 @@ The `.dng` has no colour matrix, because none has been measured. Colours will lo
 | Phone | Kernel | Result |
 |-|-|-|
 | Google Pixel 4a | 7.4.0-sm7150-sunfish-review17 | Both cameras, also at the same time |
-| Samsung Galaxy A52 4G | 7.4.0-sm7125-a52q-review27 | All five cameras, two of them at the same time |
+| Samsung Galaxy A52 4G | 7.4.0-sm7125-a52q-review27 and review32 | All five cameras, two of them at the same time |
 
 On 29 December 2026 `opencamd` delivered every frame that the sensors sent in runs of 25 to
 130 frames, at 1280x720 and 1920x1080. It used 7 to 8% of one processor core. The GPU needed
