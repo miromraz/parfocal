@@ -243,10 +243,10 @@ impl Bus {
             return;
         }
         // Also covers nodes recreated after a server restart or a capture failure.
-        for (id, stream) in frontend.streams() {
+        for (id, stream, usual) in frontend.streams() {
             let selected = self.preferred.is_some() && self.preferred == daemon.incarnation(id);
-            let priority = if selected { "1100" } else { "0" };
-            if stream.properties().get("priority.session").unwrap_or("0") != priority {
+            let priority = if selected { "1100" } else { usual.as_str() };
+            if stream.properties().get("priority.session") != Some(priority) {
                 let props = pipewire::properties::properties! { "priority.session" => priority };
                 // SAFETY: both the stream and the dictionary live across this synchronous call.
                 unsafe { pipewire::sys::pw_stream_update_properties(stream.as_raw_ptr(), &props.as_raw().dict) };

@@ -117,7 +117,8 @@ The root has two writable properties.
 
 * `DefaultCamera` (s) holds a camera Id or the empty string for no preference.
   The selected node gets `priority.session` 1100. Clearing or moving the
-  preference restores zero. WirePlumber considers this on its next video
+  preference restores the usual value, which is highest for the camera with
+  the most pixels. WirePlumber considers this on its next video
   source rescan. A priority change alone need not cause a rescan, and stored
   selections can take precedence. Existing clients keep their links.
 * `Torch` (d) controls the board's profiled flash LED from 0 (off) to 1

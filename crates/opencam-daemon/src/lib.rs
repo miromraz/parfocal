@@ -42,6 +42,15 @@ pub struct CameraDescription {
     pub mappable: bool,
 }
 
+impl CameraDescription {
+    /// PipeWire's `priority.session`. An app that does not choose gets the camera with the most
+    /// pixels, on phones the main one and not a depth sensor.
+    pub fn priority(&self) -> String {
+        let megapixels = u64::from(self.area.0) * u64::from(self.area.1) / 1_000_000;
+        (700 + megapixels.min(300)).to_string()
+    }
+}
+
 /// Left, top, width and height of a part of the picture, where the whole is 1 by 1.
 pub type Part = [f64; 4];
 

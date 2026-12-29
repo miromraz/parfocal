@@ -134,6 +134,7 @@ impl Node {
             "media.type"=>"Video",
             "media.role"=>"Camera",
             "node.pause-on-idle"=>"true",
+            "priority.session"=>camera.priority(),
         };
         if let Some(facing) = camera.facing {
             props.insert(
@@ -285,8 +286,9 @@ impl PipeWireFrontend {
     }
 
     #[cfg(feature = "dbus")]
-    pub(crate) fn streams(&self) -> impl Iterator<Item = (&str, &Stream)> {
-        self.connection.iter().flat_map(|c| c.nodes.iter().map(|(id, node)| (id.as_str(), &*node.stream)))
+    pub(crate) fn streams(&self) -> impl Iterator<Item = (&str, &Stream, String)> {
+        let nodes = self.connection.iter().flat_map(|c| &c.nodes);
+        nodes.map(|(id, node)| (id.as_str(), &*node.stream, node.state.borrow().camera.priority()))
     }
 
     /// Tell the apps what the autofocus does, `None` while the camera is off or without one.
