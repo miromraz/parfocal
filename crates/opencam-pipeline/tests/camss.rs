@@ -106,8 +106,15 @@ fn mode_choice() {
     assert_eq!(chosen(&s5kgw1p, StreamUse::Still { max_pixels: u32::MAX }), (9248, 6936));
     // Nothing is this small, so take the fewest pixels.
     assert_eq!(chosen(&s5kgw1p, StreamUse::Still { max_pixels: 1 }), (2000, 1128));
+    // Cut to 4:3, the binned mode would only show 65% of the width.
+    assert_eq!(chosen(&s5kgw1p, StreamUse::Preview { min_size: (1440, 1080) }), (4000, 3000));
     // Larger than the binned mode, so a full readout is needed.
     assert_eq!(chosen(&s5kgw1p, StreamUse::Preview { min_size: (2560, 1440) }), (4000, 3000));
+
+    // The IMX363 driver reports the full array for its 16:9 modes too.
+    let imx363 = [[4032, 3024], [2016, 1512], [2016, 1136], [4032, 2272]].map(|[w, h]| [w, h, 4032, 3024]);
+    assert_eq!(chosen(&imx363, hd), (2016, 1136));
+    assert_eq!(chosen(&imx363, StreamUse::Preview { min_size: (1440, 1080) }), (2016, 1512));
 
     // 1280x720 and 1920x1080 only show the middle of the picture.
     let imx355 = [

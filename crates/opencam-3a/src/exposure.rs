@@ -9,7 +9,7 @@ pub struct Exposure {
 
 impl Exposure {
     /// Light collected, in units of one line at gain 1.
-    fn total(self) -> f64 {
+    pub(crate) fn total(self) -> f64 {
         f64::from(self.lines) * f64::from(self.gain)
     }
 }
@@ -18,18 +18,36 @@ impl Exposure {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ExposureLimits {
     pub min_lines: u32,
+    /// Longest exposure at the usual frame rate.
+    pub fast_lines: u32,
+    /// Longest exposure at the lowest frame rate.
     pub max_lines: u32,
     pub min_gain: f32,
+    /// Gain to use before the frame rate drops.
+    pub fast_gain: f32,
     pub max_gain: f32,
 }
 
 impl ExposureLimits {
-    /// Reach `total` with as little gain as possible, since gain adds noise.
+    /// Reach `total` with as little gain as possible, since gain adds noise. A lower
+    /// frame rate comes after `fast_gain`.
     fn split(&self, total: f64) -> Exposure {
-        let lines = (total / f64::from(self.min_gain)).clamp(self.min_lines.into(), self.max_lines.into());
+        let lines = if total <= f64::from(self.fast_lines) * f64::from(self.fast_gain) {
+            (total / f64::from(self.min_gain)).clamp(self.min_lines.into(), self.fast_lines.into())
+        } else {
+            (total / f64::from(self.fast_gain)).clamp(self.fast_lines.into(), self.max_lines.into())
+        };
         let lines = lines.floor() as u32;
         let gain = (total / f64::from(lines)) as f32;
         Exposure { lines, gain: gain.clamp(self.min_gain, self.max_gain) }
+    }
+
+    pub(crate) fn nearest(&self, e: Exposure) -> Exposure {
+        let gain = if e.gain.is_finite() { e.gain } else { self.min_gain };
+        Exposure {
+            lines: e.lines.clamp(self.min_lines, self.max_lines),
+            gain: gain.clamp(self.min_gain, self.max_gain),
+        }
     }
 }
 
@@ -47,26 +65,33 @@ pub struct MeanLumaExposure {
 impl MeanLumaExposure {
     /// Largest change per frame. Clipped and black frames say which way to go but
     /// not how far.
-    const MAX_STEP: f32 = 4.0;
+    const MAX_STEP: f32 = 8.0;
     /// Relative error that is left alone, so that noise does not cause flicker.
     const TOLERANCE: f32 = 0.05;
 
     /// `target` is the wanted linear mean, between 0 and 1. 0.18 is mid-grey.
     /// Returns `None` when the target or the limits make no sense.
     pub fn new(limits: ExposureLimits, target: f32) -> Option<Self> {
-        let ExposureLimits { min_lines, max_lines, min_gain, max_gain } = limits;
-        let valid = (1..=max_lines).contains(&min_lines)
+        let ExposureLimits { min_lines, fast_lines, max_lines, min_gain, fast_gain, max_gain } = limits;
+        let valid = min_lines >= 1
+            && (min_lines..=max_lines).contains(&fast_lines)
             && min_gain > 0.0
-            && min_gain <= max_gain
+            && (min_gain..=max_gain).contains(&fast_gain)
             && max_gain.is_finite()
             && target > 0.0
             && target < 1.0;
         valid.then_some(Self { limits, target })
     }
 
-    /// Call after a mode or frame rate change.
-    pub fn set_limits(&mut self, limits: ExposureLimits) -> bool {
-        Self::new(limits, self.target).map(|new| *self = new).is_some()
+    pub(crate) fn limits(&self) -> ExposureLimits {
+        self.limits
+    }
+
+    /// Ignores a target outside 0 to 1.
+    pub fn set_target(&mut self, target: f32) {
+        if let Some(new) = Self::new(self.limits, target) {
+            *self = new;
+        }
     }
 }
 
@@ -89,7 +114,14 @@ mod tests {
     use super::*;
     use std::collections::VecDeque;
 
-    const LIMITS: ExposureLimits = ExposureLimits { min_lines: 4, max_lines: 3000, min_gain: 1.0, max_gain: 8.0 };
+    const LIMITS: ExposureLimits = ExposureLimits {
+        min_lines: 4,
+        fast_lines: 3000,
+        max_lines: 6000,
+        min_gain: 1.0,
+        fast_gain: 4.0,
+        max_gain: 8.0,
+    };
     const TARGET: f32 = 0.18;
 
     /// Statistics of an evenly lit sensor that clips at white.
@@ -121,7 +153,7 @@ mod tests {
                     let case = format!("delay {delay}, scene {scene}, start {start:?}");
                     let error = |e: &Exposure| (scene * e.total() / f64::from(TARGET) - 1.0).abs();
                     let settled = used.iter().position(|e| error(e) < 0.1).expect(&case);
-                    // Four steps of 4x cover the range, each one seen `delay` frames late.
+                    // Three steps of 8x cover the range, each one seen `delay` frames late.
                     assert!(settled <= 8 * (delay + 1), "{case}: took {settled} frames");
                     assert!(used[settled..].iter().all(|e| error(e) < 0.1), "{case}: left the target again");
                     assert_eq!(used[58], used[59], "{case}: still moving");
@@ -142,6 +174,8 @@ mod tests {
     fn prefers_time_over_gain() {
         assert_eq!(LIMITS.split(1500.0), Exposure { lines: 1500, gain: 1.0 });
         assert_eq!(LIMITS.split(6000.0), Exposure { lines: 3000, gain: 2.0 });
+        assert_eq!(LIMITS.split(20_000.0), Exposure { lines: 5000, gain: 4.0 });
+        assert_eq!(LIMITS.split(36_000.0), Exposure { lines: 6000, gain: 6.0 });
     }
 
     #[test]

@@ -30,15 +30,16 @@ impl Default for Options {
     }
 }
 
-struct Found {
+pub struct Found {
     path: PathBuf,
     graph: MediaGraph,
     camera: Camera,
     resolved: ResolvedCamera,
 }
 
-/// Find a camera by its id or by its label in any letter case.
-fn find(args: &Args, wanted: &str) -> Result<Found> {
+/// Find the camera that `--device` names by its id or by its label in any letter case.
+pub fn find(args: &Args) -> Result<Found> {
+    let wanted = args.device.as_ref().and_then(|d| d.to_str()).ok_or("--device is not valid text")?;
     let roots = Roots::default();
     let profiles = Profiles::load(&args.data)?;
     let board = roots.board_compatible()?;
@@ -58,11 +59,20 @@ fn find(args: &Args, wanted: &str) -> Result<Found> {
     Err(format!("no camera named {wanted:?}, see `opencam-ctl list`").into())
 }
 
+/// Configure a camera and get its buffers. The caller queues them and starts it.
+pub fn open(found: &Found, stream: StreamUse, count: u32) -> Result<(CamssBackend, StreamConfig, Vec<DmaBuf>)> {
+    let mut backend = CamssBackend::new(CamssDevice::open(&found.path)?);
+    let config = backend.configure_streams(&found.graph, &found.camera, stream)?;
+    let buffers = backend.allocate_dmabufs(count)?.iter().map(DmaBuf::try_clone);
+    let buffers = buffers.collect::<std::result::Result<_, _>>()?;
+    Ok((backend, config, buffers))
+}
+
 /// Returns false when frames were lost or damaged.
 pub fn run(out: &mut impl Write, args: &Args) -> Result<bool> {
     let options = &args.capture;
-    let Found { path, graph, camera, resolved } =
-        find(args, args.device.as_ref().and_then(|d| d.to_str()).unwrap_or(""))?;
+    let found = find(args)?;
+    let Found { graph, camera, resolved, .. } = &found;
     let tuning = match &resolved.tuning {
         Some(file) => Some(Tuning::parse(&fs::read_to_string(&file.path)?)?),
         None => None,
@@ -74,17 +84,11 @@ pub fn run(out: &mut impl Write, args: &Args) -> Result<bool> {
     } else {
         StreamUse::Preview { min_size: (1280, 720) }
     };
-    let mut backend = CamssBackend::new(CamssDevice::open(&path)?);
-    let config = backend.configure_streams(&graph, &camera, stream)?;
+    let (mut backend, config, buffers) = open(&found, stream, if options.full { 3 } else { 6 })?;
     let (Some(bayer), Some(mode)) = (config.bayer, config.sensor) else { return Err("not a raw stream".into()) };
     let sensor = &graph.entities[&camera.sensor].name;
     writeln!(out, "{sensor}: {config:?}")?;
 
-    let buffers: Vec<DmaBuf> = backend
-        .allocate_dmabufs(if options.full { 3 } else { 6 })?
-        .iter()
-        .map(DmaBuf::try_clone)
-        .collect::<std::result::Result<_, _>>()?;
     for index in 0..buffers.len() {
         let controls = if index == 0 { options.controls } else { FrameControls::default() };
         backend.queue_request(index as u32, &controls)?;
@@ -122,14 +126,14 @@ pub fn run(out: &mut impl Write, args: &Args) -> Result<bool> {
                 black: tuning.as_ref().map(|t| t.black_level),
                 model: sensor,
             };
-            save(args, &raw, &frame, &camera, &config, &state)?;
+            save(args, &raw, &frame, camera, &config, &state)?;
             writeln!(
                 out,
                 "frame {} at {:.3} ms (+{interval:.3} ms), {} bytes, mean {:?}{}{}",
                 frame.sequence,
                 frame.timestamp_ns as f64 / 1e6,
                 frame.bytes_used,
-                means(&raw),
+                means(&raw).map(f64::round),
                 if gap > 0 { format!(", {gap} lost before it") } else { String::new() },
                 if bad { ", DAMAGED" } else { "" }
             )?;
@@ -156,7 +160,7 @@ pub fn run(out: &mut impl Write, args: &Args) -> Result<bool> {
     Ok(dropped == 0 && damaged == 0)
 }
 
-fn wait(backend: &mut CamssBackend) -> Result<Frame> {
+pub fn wait(backend: &mut CamssBackend) -> Result<Frame> {
     loop {
         if let Some(frame) = backend.handle_frame_done()? {
             return Ok(frame);
@@ -173,7 +177,7 @@ fn wait(backend: &mut CamssBackend) -> Result<Frame> {
 }
 
 /// Mean of each position in the 2x2 pattern, from every 16th pair of lines.
-fn means(raw: &dng::Raw) -> [u32; 4] {
+pub fn means(raw: &dng::Raw) -> [f64; 4] {
     let (mut sums, mut lines) = ([0u64; 4], 0u64);
     for pair in raw.data.chunks_exact(raw.stride as usize * 2).step_by(16) {
         for (row, line) in pair.chunks_exact(raw.stride as usize).enumerate() {
@@ -184,7 +188,7 @@ fn means(raw: &dng::Raw) -> [u32; 4] {
         }
         lines += 1;
     }
-    sums.map(|s| (s * 4 / (lines * u64::from(raw.width / 4 * 2)).max(1)) as u32)
+    sums.map(|s| s as f64 * 4.0 / (lines * u64::from(raw.width / 4 * 2)).max(1) as f64)
 }
 
 fn save(

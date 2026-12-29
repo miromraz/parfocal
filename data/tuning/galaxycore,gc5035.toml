@@ -1,5 +1,8 @@
 # GalaxyCore GC5035. Black level measured. The driver's gain code is the total gain times 256.
-# Not measured yet: colour_matrix, lens_shading, exposure_delay, gain_delay.
+# Not measured yet: colour_matrix, lens_shading.
 bit_depth = 10
 black_level = [64, 64, 64, 64]
 gain = { m0 = 1, c0 = 0, m1 = 0, c1 = 256 }
+# Measured on a Galaxy A52 with `opencam-ctl measure-delays`.
+exposure_delay = 3
+gain_delay = 3

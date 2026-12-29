@@ -107,10 +107,15 @@ pub fn rank_modes(mut modes: Vec<(MbusFormat, Rect)>, stream: StreamUse) -> Vec<
         // A preview may lose a fifth of the width. The binned mode of the S5KGW1P reads
         // 4000 of 4624 columns, and its full view has eight times as many pixels.
         StreamUse::Preview { min_size } => {
-            let widest = modes.iter().map(|m| u64::from(m.1.width)).max().unwrap_or(0);
-            modes.into_iter().partition(|(format, crop)| {
-                let covers = format.width >= min_size.0 && format.height >= min_size.1;
-                covers && u64::from(crop.width) * 5 >= widest * 4
+            // Sensor columns that remain when the image is cut to the wanted shape.
+            let visible = |(format, crop): &(MbusFormat, Rect)| {
+                let shape = u64::from(format.height) * u64::from(min_size.0) / u64::from(min_size.1.max(1));
+                shape.min(format.width.into()) * u64::from(crop.width) / u64::from(format.width.max(1))
+            };
+            let widest = modes.iter().map(visible).max().unwrap_or(0);
+            modes.into_iter().partition(|mode| {
+                let covers = mode.0.width >= min_size.0 && mode.0.height >= min_size.1;
+                covers && visible(mode) * 5 >= widest * 4
             })
         }
         StreamUse::Still { max_pixels } => {
@@ -137,6 +142,13 @@ fn sensor_modes(sensor: &Subdev) -> Result<Vec<(MbusFormat, Rect)>> {
         }
     }
     Ok(modes)
+}
+
+/// Every raw image size that a sensor offers. It does not disturb a running stream.
+pub fn sizes(graph: &MediaGraph, camera: &Camera) -> Result<Vec<(u32, u32)>> {
+    let devnode = graph.entities.get(&camera.sensor).and_then(|e| e.devnode.as_ref());
+    let sensor = Subdev::open(devnode.ok_or_else(|| Error::Unsupported("the sensor has no device node".into()))?)?;
+    Ok(sensor_modes(&sensor)?.iter().map(|(format, _)| (format.width, format.height)).collect())
 }
 
 /// The devices of a configured stream.
@@ -276,9 +288,9 @@ impl PipelineBackend for CamssBackend {
         Ok(active.pool.insert(node.into_pool(count)?).buffers())
     }
 
-    fn queue_request(&mut self, buffer: u32, controls: &FrameControls) -> Result<ControlTiming> {
+    fn set_controls(&mut self, controls: &FrameControls) -> Result<()> {
         let active = self.active.as_ref().ok_or_else(not_ready)?;
-        let (Some(sensor), Some(pool)) = (&active.sensor, &active.pool) else { return Err(not_ready()) };
+        let sensor = active.sensor.as_ref().ok_or_else(not_ready)?;
         if let Some(vblank) = controls.vblank {
             // Changes the exposure limit, so it cannot share a call with the exposure.
             sensor.set_controls(&[(control::VBLANK, vblank)], None)?;
@@ -293,7 +305,12 @@ impl PipelineBackend for CamssBackend {
         if let (Some(focus), Some(lens)) = (controls.focus, &active.lens) {
             lens.set_controls(&[(control::FOCUS_ABSOLUTE, focus)], None)?;
         }
-        pool.queue(buffer, None)?;
+        Ok(())
+    }
+
+    fn queue_request(&mut self, buffer: u32, controls: &FrameControls) -> Result<ControlTiming> {
+        self.set_controls(controls)?;
+        self.pool()?.queue(buffer, None)?;
         // CAMSS has no Request API.
         Ok(ControlTiming::Delayed)
     }

@@ -1,11 +1,17 @@
 //! Exposure, white balance and focus control. This crate only does arithmetic:
 //! it never opens a device, so every algorithm can be tested without hardware.
 
+mod control;
 mod exposure;
+mod focus;
 mod tuning;
+mod white_balance;
 
+pub use control::{ControlLoop, Manual, Processing, SensorRange, Settings};
 pub use exposure::{Exposure, ExposureLimits, MeanLumaExposure};
+pub use focus::ContrastFocus;
 pub use tuning::{ColourMatrix, GainModel, LensShading, Tuning, TuningError};
+pub use white_balance::GreyWorld;
 
 /// Measurements of one frame, after black level subtraction and before any gain.
 #[derive(Debug, Clone, PartialEq)]

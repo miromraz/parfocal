@@ -1,6 +1,7 @@
 //! Diagnostic tool: shows what opencam sees on this machine and captures raw frames.
 
 mod capture;
+mod delays;
 mod dng;
 
 use opencam_discovery::{Entity, MediaGraph, Profiles, Roots};
@@ -31,6 +32,9 @@ capture-raw  save frames as the sensor sent them: packed .bin, .toml facts and .
   --full     the largest readout instead of the preview mode
   --exposure lines, --gain code, --digital-gain code, --vblank lines, --focus position:
              sensor settings in the driver's units, see dump-graph for the limits
+measure-delays --device CAMERA
+             find out how many frames the sensor needs to apply exposure and gain,
+             for its tuning file. Point the camera at something with steady light.
 --data DIR   profile directory (default /usr/share/opencam)
 ";
 
@@ -68,7 +72,9 @@ fn parse_args(args: impl Iterator<Item = String>) -> std::result::Result<Args, S
             "--digital-gain" => capture.controls.digital_gain = Some(number(value()?)?),
             "--vblank" => capture.controls.vblank = Some(number(value()?)?),
             "--focus" => capture.controls.focus = Some(number(value()?)?),
-            "list" | "dump-graph" | "capture-raw" if parsed.command.is_empty() => parsed.command = arg,
+            "list" | "dump-graph" | "capture-raw" | "measure-delays" if parsed.command.is_empty() => {
+                parsed.command = arg
+            }
             _ => return Err(format!("unexpected argument {arg}")),
         }
     }
@@ -76,7 +82,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> std::result::Result<Args, S
     match parsed.command.as_str() {
         "" => Err("no command given".into()),
         "list" if parsed.device.is_some() => Err("list takes no --device".into()),
-        "capture-raw" if parsed.device.is_none() => Err("capture-raw needs --device".into()),
+        "capture-raw" | "measure-delays" if parsed.device.is_none() => Err("--device is missing".into()),
         "capture-raw" if parsed.capture.frames == 0 => Err("--frames has to be at least 1".into()),
         c if parsed.raw && c != "dump-graph" => Err("--raw belongs to dump-graph".into()),
         _ if !capturing && parsed.capture != Default::default() => Err("capture options need capture-raw".into()),
@@ -100,7 +106,8 @@ fn main() -> ExitCode {
     let done = match args.command.as_str() {
         "list" => list(out, &args),
         "dump-graph" => dump_graph(out, &args),
-        _ => capture::run(out, &args),
+        "capture-raw" => capture::run(out, &args),
+        _ => delays::run(out, &args),
     };
     match done {
         Ok(true) => ExitCode::SUCCESS,
