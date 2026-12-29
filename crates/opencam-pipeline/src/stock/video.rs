@@ -1,0 +1,221 @@
+//! All settings of the noise and sharpening processor (IPE) for the frames of a stream.
+
+use super::{
+    anr::anr10,
+    asf::asf30,
+    colour::{cc13, cs20, gamma15, tdl10},
+    ltm::Ltm13,
+    motion::{ica2_lut, Motion},
+    tf::{tf10, TfJob},
+    Picture, Result, Shot, Tree,
+};
+
+/// Control numbers of the driver's `qcom-icp-ipe.h`.
+const BASE: u32 = 0x0098_0900 + 0x1300;
+const STAGES: u32 = BASE;
+const CCM: u32 = BASE + 1;
+const CST: u32 = BASE + 2;
+const CV: u32 = BASE + 3;
+const GAMMA: u32 = BASE + 4;
+const ASF_PARAMS: u32 = BASE + 5;
+const ASF_REGS: u32 = BASE + 6;
+const ASF_LUT: u32 = BASE + 7;
+const ANR_PARAMS: u32 = BASE + 8;
+const ANR_REGS: u32 = BASE + 9;
+const LTM_PARAMS: u32 = BASE + 10;
+const LTM_LUTS: u32 = BASE + 11;
+const TF_PARAMS: u32 = BASE + 12;
+const TF_REGS: u32 = BASE + 13;
+const TF_REFINEMENT: u32 = BASE + 14;
+pub const TF_RESET: u32 = BASE + 15;
+const TDL: u32 = BASE + 18;
+const CS: u32 = BASE + 19;
+const GRA: u32 = BASE + 20;
+const ANR_DC_PARAMS: u32 = BASE + 21;
+const ANR_DC_REGS: u32 = BASE + 22;
+const TF_DC_PARAMS: u32 = BASE + 23;
+const TF_DC_REGS: u32 = BASE + 24;
+const ICA2_LUT: u32 = BASE + 25;
+
+/// Every stage but the one that adds grain.
+const ALL_STAGES: u32 = 0x3ff;
+/// Sizes of the picture that the program filters: 1/1, 1/4 and 1/16.
+const PASSES: usize = 3;
+/// The tone mapping starts without a past for this many frames.
+const NO_PAST: u32 = 4;
+/// Smaller changes of the light do not count.
+const SAME: f64 = 1e-9;
+
+/// Controls with their content, sorted by number.
+pub type Controls = Vec<(u32, Vec<u8>)>;
+
+/// The settings of one stream, frame by frame.
+pub struct Video {
+    tree: Tree,
+    picture: Picture,
+    gamma: Vec<f64>,
+    frames: u32,
+    /// What `held` was calculated for, and whether that had a frame to compare with.
+    held_for: Option<([f32; 4], bool)>,
+    held: Controls,
+    lux: f64,
+    motion: Motion,
+    tones: Ltm13,
+}
+
+impl Video {
+    /// `width` and `height` are the size of the processor's input.
+    pub fn new(tree: Tree, (width, height): (u32, u32)) -> Result<Self> {
+        Ok(Self {
+            gamma: tree.get("ltm_gamma")?.numbers()?,
+            tree,
+            picture: Picture { width, height, passes: PASSES },
+            frames: 0,
+            held_for: None,
+            held: vec![],
+            lux: 0.0,
+            motion: Motion::default(),
+            tones: Ltm13::default(),
+        })
+    }
+
+    /// The next frame's controls. `id` varies the noise that hides steps between colours.
+    /// `vectors` say what moved since the frame before. Without them the filter over time
+    /// has to be reset, as on the first frame.
+    pub fn controls(&mut self, id: u32, shot: &Shot, vectors: Option<&[u8]>) -> Result<Controls> {
+        self.frames += 1;
+        let vectors = vectors.filter(|_| self.frames > 1);
+        let video = (self.picture.width, self.picture.height) == (1920, 1088);
+        let moved = self.motion.step(vectors, self.frames, video)?;
+
+        // The original calculates again only when one of these changes.
+        let light = [shot.contrast, shot.gain, shot.lux, shot.temperature_k].map(|v| v as f32);
+        let previous_lux = if self.frames <= NO_PAST { shot.lux } else { self.lux };
+        self.lux = shot.lux;
+        let same = |old: [f32; 4]| light.iter().zip(old).all(|(new, old)| f64::from(new - old).abs() < SAME);
+        // After a failure, start over with the next frame.
+        let (steady, compared) = self.held_for.take().map_or((false, None), |(old, c)| (same(old), Some(c)));
+        if !steady || compared != Some(vectors.is_some()) {
+            let mut new = self.calculate(id, shot, previous_lux, moved.confidence, vectors.is_some())?;
+            // Whether there is a frame to compare with makes no difference to this filter.
+            // It keeps the noise of the frame that it was calculated for.
+            if steady {
+                for (new, old) in new.iter_mut().zip(&self.held) {
+                    if [ANR_PARAMS, ANR_REGS, ANR_DC_PARAMS, ANR_DC_REGS].contains(&new.0) {
+                        new.1.clone_from(&old.1);
+                    }
+                }
+            }
+            self.held = new;
+        }
+        self.held_for = Some((light, vectors.is_some()));
+
+        let mut controls = self.held.clone();
+        controls.push((ICA2_LUT, bytes(&ica2_lut(&moved.transform, self.picture)?)));
+        Ok(controls)
+    }
+
+    fn calculate(
+        &mut self,
+        id: u32,
+        shot: &Shot,
+        previous_lux: f64,
+        confidence: u32,
+        compared: bool,
+    ) -> Result<Controls> {
+        let (tree, picture) = (&self.tree, self.picture);
+        let Shot { gain, lux, temperature_k: cct, contrast, .. } = *shot;
+        let given = |name: &str| Ok(bytes(&tree.get(name)?.numbers()?.iter().map(|v| *v as u32).collect::<Vec<_>>()));
+
+        let suppression = cs20(tree.get("cs20")?, lux, gain, contrast)?;
+        let sharpening = asf30(tree.get("asf30")?, gain, lux, contrast, picture)?;
+        let noise = anr10(tree.get("anr10")?, gain, lux, contrast, id, picture)?;
+        let time = tf10(tree.get("tf10")?, gain, lux, contrast, confidence, compared, picture, TfJob::default())?;
+        let tones = self.tones.calculate(tree.get("ltm13")?, &self.gamma, lux, contrast, previous_lux)?;
+
+        // The tables hold several values in each number, and the driver takes them apart.
+        const ROWS: [usize; 9] = [4, 1, 1, 4, 1, 1, 2, 2, 2];
+        let mut table = vec![];
+        for (numbers, rows) in sharpening.tables.iter().zip(ROWS) {
+            for row in 0..rows {
+                let start = table.len();
+                table.extend(numbers.iter().map(|n| (n >> (8 * row)) as u8));
+                table.resize(start + 256, 0);
+            }
+        }
+
+        Ok(vec![
+            (STAGES, bytes(&[ALL_STAGES])),
+            (CCM, bytes(&cc13(tree.get("cc13")?, cct, lux, gain)?)),
+            (CST, given("cst")?),
+            (CV, given("cv")?),
+            (GAMMA, gamma15(tree.get("gamma15")?, cct, lux, gain)?.iter().flat_map(|v| v.to_le_bytes()).collect()),
+            (ASF_PARAMS, bytes(&sharpening.iq)),
+            (ASF_REGS, bytes(&sharpening.regs)),
+            (ASF_LUT, table),
+            (ANR_PARAMS, bytes(&noise.iq[..14])),
+            (ANR_REGS, bytes(&noise.regs[0])),
+            (LTM_PARAMS, bytes(&tones.iq)),
+            (LTM_LUTS, bytes(&tones.tables.concat())),
+            (TF_PARAMS, bytes(&time.iq[..86])),
+            (TF_REGS, bytes(&time.regs[0])),
+            (TF_REFINEMENT, bytes(&time.refinement)),
+            (TDL, bytes(&tdl10(tree.get("tdl10")?, cct, lux, gain)?)),
+            (CS, bytes(&suppression)),
+            (GRA, given("gra")?),
+            (ANR_DC_PARAMS, bytes(&noise.iq[14..])),
+            (ANR_DC_REGS, bytes(&noise.regs[1..].concat())),
+            (TF_DC_PARAMS, bytes(&time.iq[86..86 * 3])),
+            (TF_DC_REGS, bytes(&time.regs[1..3].concat())),
+        ])
+    }
+}
+
+fn bytes(numbers: &[u32]) -> Vec<u8> {
+    numbers.iter().flat_map(|n| n.to_le_bytes()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{super::recorded::check, *};
+
+    #[test]
+    #[ignore = "needs recordings, see the module stock"]
+    fn matches_the_recordings() {
+        check("video", || {
+            let mut stream: Option<Video> = None;
+            move |tree, input| {
+                let [width, height, id, lux, temperature_k, _, gain, _, _, _, _, _, safe, share, ref vectors @ ..] =
+                    input[..]
+                else {
+                    panic!("short input")
+                };
+                // The contrast is the ratio of two sensitivities, and the gain that of the
+                // exposure in between.
+                let shot = Shot {
+                    gain: safe,
+                    lux,
+                    temperature_k,
+                    contrast: f64::from((input[10] / input[7]) as f32),
+                    digital_gain: 1.0,
+                    white_balance: [1.0; 3],
+                };
+                assert!(gain > 0.0 && share > 0.0);
+                if id == 1.0 {
+                    stream = Some(Video::new(tree.clone(), (width as u32, height as u32))?);
+                }
+                let vectors: Vec<u8> = vectors.iter().flat_map(|v| (*v as i16).to_le_bytes()).collect();
+                let vectors = Some(&vectors[..]).filter(|v| !v.is_empty());
+                let controls = stream.as_mut().unwrap().controls(id as u32, &shot, vectors)?;
+                let words = |data: &[u8]| -> Vec<u32> {
+                    let padded: Vec<u8> = data.iter().copied().chain([0; 3]).collect();
+                    padded.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect()
+                };
+                Ok(controls
+                    .iter()
+                    .flat_map(|(id, data)| [vec![*id, data.len() as u32], words(data)].concat())
+                    .collect())
+            }
+        });
+    }
+}
