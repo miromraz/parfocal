@@ -8,7 +8,7 @@ use crate::{
     stock::{block::Block, ife::ife, temperature, Shot, Tree},
     Error, IspSettings, Result,
 };
-use opencam_3a::{FrameStats, LensShading};
+use opencam_3a::{light_index, FrameStats, LensShading};
 use opencam_v4l2::{BayerOrder, FourCc, MbusFormat, MetaQueue, Rect};
 use std::{collections::VecDeque, path::Path, sync::Arc};
 
@@ -264,8 +264,7 @@ fn shot(s: &IspSettings) -> Shot {
     let white_balance = s.white_balance.map(f64::from);
     Shot {
         gain: f64::from(s.gain).max(1.0),
-        // Measured on the Galaxy A52's main camera.
-        lux: ((s.exposure_ns * f64::from(s.gain)).ln() / 1.03f64.ln() - 285.0).clamp(1.0, 999.0),
+        lux: light_index(s.exposure_ns, s.gain.into()),
         temperature_k: temperature(white_balance),
         contrast: 1.0,
         // Together with the white balance, because the statistics are taken before that.

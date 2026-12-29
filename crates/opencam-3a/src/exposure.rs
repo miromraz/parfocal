@@ -1,4 +1,4 @@
-use crate::{AutoExposure, FrameStats};
+use crate::{light_index, AutoExposure, ExposurePlan, FrameStats};
 
 /// What the sensor is set to: exposure time in lines, and total gain as a factor.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -60,6 +60,10 @@ impl ExposureLimits {
 pub struct MeanLumaExposure {
     limits: ExposureLimits,
     target: f32,
+    /// Factor for the target.
+    compensation: f32,
+    /// With the time of a line in nanoseconds.
+    plan: Option<(ExposurePlan, f64)>,
 }
 
 impl MeanLumaExposure {
@@ -80,18 +84,48 @@ impl MeanLumaExposure {
             && max_gain.is_finite()
             && target > 0.0
             && target < 1.0;
-        valid.then_some(Self { limits, target })
+        valid.then_some(Self { limits, target, compensation: 1.0, plan: None })
     }
 
     pub(crate) fn limits(&self) -> ExposureLimits {
         self.limits
     }
 
-    /// Ignores a target outside 0 to 1.
-    pub fn set_target(&mut self, target: f32) {
-        if let Some(new) = Self::new(self.limits, target) {
-            *self = new;
+    /// Take the target and the way to it from `plan`.
+    pub(crate) fn follow(&mut self, plan: ExposurePlan, line_ns: f64) {
+        self.plan = Some((plan, line_ns));
+    }
+
+    /// Make the picture brighter by this factor.
+    pub(crate) fn compensate(&mut self, factor: f32) {
+        self.compensation = factor;
+    }
+
+    fn target(&self, used: Exposure) -> f32 {
+        let light = |line_ns| light_index(f64::from(used.lines) * line_ns, used.gain.into()) as f32;
+        let target = self.plan.as_ref().map_or(self.target, |(plan, line_ns)| plan.brightness_at(light(*line_ns)));
+        (target * self.compensation).min(0.9)
+    }
+
+    /// Time and gain that together collect `total`.
+    pub(crate) fn split(&self, total: f64) -> Exposure {
+        let l = &self.limits;
+        let Some((plan, line_ns)) = &self.plan else { return l.split(total) };
+        let steps = plan.steps.iter().map(|&(gain, us)| (f64::from(gain), f64::from(us) * 1000.0 / line_ns));
+        // After the last step, time comes before gain, as without a plan.
+        let last = [(f64::from(l.min_gain), l.max_lines.into()), (f64::from(l.max_gain), l.max_lines.into())];
+        let (mut gain, mut lines) = (f64::from(l.min_gain), f64::from(l.min_lines));
+        for (most_gain, most_lines) in steps.chain(last) {
+            let longest = most_lines.clamp(lines, l.max_lines.into());
+            lines = (total / gain).clamp(lines, longest);
+            gain = (total / lines).clamp(gain, most_gain.clamp(gain, l.max_gain.into()));
+            if gain * lines >= total {
+                break;
+            }
         }
+        // Whole lines. The gain makes up for the rest.
+        let lines = lines.floor() as u32;
+        l.nearest(Exposure { lines, gain: (total / f64::from(lines)) as f32 })
     }
 
     /// The same control, but it may not change the values given here.
@@ -109,11 +143,11 @@ impl MeanLumaExposure {
 
     pub(crate) fn update_mean(&self, mean: f32, used: Exposure) -> Exposure {
         // A black frame gives infinity here, and the clamp turns it into one full step.
-        let ratio = (self.target / mean).clamp(1.0 / Self::MAX_STEP, Self::MAX_STEP);
+        let ratio = (self.target(used) / mean).clamp(1.0 / Self::MAX_STEP, Self::MAX_STEP);
         if (ratio - 1.0).abs() <= Self::TOLERANCE {
-            return if self.limits.nearest(used) == used { used } else { self.limits.split(used.total()) };
+            return if self.limits.nearest(used) == used { used } else { self.split(used.total()) };
         }
-        self.limits.split(used.total() * f64::from(ratio))
+        self.split(used.total() * f64::from(ratio))
     }
 }
 
@@ -190,6 +224,43 @@ mod tests {
         assert_eq!(LIMITS.split(6000.0), Exposure { lines: 3000, gain: 2.0 });
         assert_eq!(LIMITS.split(20_000.0), Exposure { lines: 5000, gain: 4.0 });
         assert_eq!(LIMITS.split(36_000.0), Exposure { lines: 6000, gain: 6.0 });
+    }
+
+    #[test]
+    fn a_plan_decides_about_time_and_gain() {
+        let mut ae = MeanLumaExposure::new(LIMITS, TARGET).unwrap();
+        // With lines of 10 us.
+        let plan = ExposurePlan {
+            steps: vec![(1.0, 10_000.0), (3.0, 10_000.0), (3.0, 20_000.0), (6.0, 20_000.0)],
+            brightness: vec![(0.0, 200.0, 0.2), (300.0, 400.0, 0.1)],
+        };
+        ae.follow(plan, 10_000.0);
+        let split = |ae: &MeanLumaExposure, total| {
+            let e = ae.split(total);
+            assert!((e.total() / total - 1.0).abs() < 1e-3, "{e:?} for {total}");
+            (e.lines, (e.gain * 10.0).round() / 10.0)
+        };
+        assert_eq!(split(&ae, 4.0), (4, 1.0));
+        assert_eq!(split(&ae, 500.0), (500, 1.0));
+        assert_eq!(split(&ae, 2000.0), (1000, 2.0));
+        assert_eq!(split(&ae, 4500.0), (1500, 3.0));
+        assert_eq!(split(&ae, 10_000.0), (2000, 5.0));
+        // Beyond the plan.
+        assert_eq!(split(&ae, 30_000.0), (5000, 6.0));
+        assert_eq!(split(&ae, 48_000.0), (6000, 8.0));
+        // The app holds one of them.
+        assert_eq!(split(&ae.holding(None, Some(2.0)), 9000.0), (4500, 2.0));
+        assert_eq!(split(&ae.holding(Some(700), None), 2800.0), (700, 4.0));
+        // Frames may not take as long as the plan wants.
+        ae.limits.max_lines = 1500;
+        ae.limits.fast_lines = 1500;
+        assert_eq!(split(&ae, 6000.0), (1500, 4.0));
+        assert_eq!(split(&ae, 12_000.0), (1500, 8.0));
+
+        let plan = &ae.plan.as_ref().unwrap().0;
+        assert_eq!([0.0, 200.0, 250.0, 300.0, 999.0].map(|i| plan.brightness_at(i)), [0.2, 0.2, 0.15, 0.1, 0.1]);
+        // Twice the exposure is half the light.
+        assert!((light_index(2e7, 3.0) - light_index(1e7, 3.0) - 23.45).abs() < 0.01);
     }
 
     #[test]

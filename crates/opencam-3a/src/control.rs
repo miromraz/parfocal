@@ -167,7 +167,10 @@ impl ControlLoop {
         // Without a gain formula only the lowest gain is certain. Its real value does not matter.
         let model = tuning.map_or(GainModel { m0: 0, c0: 1, m1: 0, c1: 1 }, |t| t.gain);
         let limits = Self::limits(&range, frame_ns, model.range(range.gain_code)?)?;
-        let exposure = MeanLumaExposure::new(limits, Self::TARGET)?;
+        let mut exposure = MeanLumaExposure::new(limits, Self::TARGET)?;
+        if let Some(plan) = tuning.and_then(|t| t.exposure.clone()) {
+            exposure.follow(plan, range.line_ns);
+        }
         let delay = |d: Option<u8>| u32::from(d.unwrap_or(Self::DEFAULT_DELAY));
         let delays = (delay(tuning.and_then(|t| t.exposure_delay)), delay(tuning.and_then(|t| t.gain_delay)));
         if delays.0 == 0 || delays.1 == 0 {
@@ -177,9 +180,9 @@ impl ControlLoop {
         // Without a temperature estimate, take the one for medium light.
         let identity = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
         let matrix = matrices.get(matrices.len() / 2).map_or(identity, |m| m.rows);
-        let want = limits.nearest(
-            start.map_or(Exposure { lines: limits.fast_lines / 3, gain: limits.min_gain * 2.0 }, |s| s.exposure),
-        );
+        let first = Exposure { lines: limits.fast_lines / 3, gain: limits.min_gain * 2.0 };
+        // The earlier stream may have had another plan.
+        let want = start.map_or(limits.nearest(first), |s| exposure.split(limits.nearest(s.exposure).total()));
         let mut focus = match range.focus {
             Some((min, max, default)) => Some(ContrastFocus::new((min, max), default)?),
             None => None,
@@ -269,7 +272,7 @@ impl ControlLoop {
         self.manual = manual;
         // More than three stops only makes sense with manual exposure.
         let stops = if manual.exposure_compensation.is_finite() { manual.exposure_compensation } else { 0.0 };
-        self.exposure.set_target((Self::TARGET * stops.clamp(-3.0, 3.0).exp2()).min(0.9));
+        self.exposure.compensate(stops.clamp(-3.0, 3.0).exp2());
         self.steady = 0;
         let limits = self.exposure.limits();
         if let Some(us) = manual.exposure_us {
@@ -842,13 +845,13 @@ mod tests {
             gain_step: 4,
             ..RANGE
         };
-        let start = Exposure { lines: 5026, gain: 2.0 };
-        let control = ControlLoop::new(range, Some(&tuning(2, 2)), FRAME_NS, Some(start.into())).unwrap();
+        let mut control = ControlLoop::new(range, Some(&tuning(2, 2)), FRAME_NS, None).unwrap();
+        // 5026 lines.
+        control.set_manual(Manual { exposure_us: Some(34_056), gain: Some(2.0), ..Default::default() });
         let s = control.initial();
         assert_eq!((s.exposure_lines, s.vblank, s.gain_code), (5025, 3901, 257));
         // Code 254.75 is closer to 253 than 257.
-        let start = Exposure { lines: 5, gain: 512.0 / (512.0 - 254.75) };
-        let control = ControlLoop::new(range, Some(&tuning(2, 2)), FRAME_NS, Some(start.into())).unwrap();
+        control.set_manual(Manual { gain: Some(512.0 / (512.0 - 254.75)), ..Default::default() });
         assert_eq!(control.initial().gain_code, 253);
     }
 

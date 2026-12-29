@@ -472,8 +472,12 @@ fn capture(backend: &mut CamssBackend, isp: &mut VulkanIsp, job: &Job, processed
         let lines = (f64::from(r.exposure.lines) * line_ns / range.line_ns) as u32;
         Reached { exposure: Exposure { lines, ..r.exposure }, ..r }
     });
-    let slowest = if size == VIDEO { frame_ns } else { SLOW_FRAME_NS.max(frame_ns) };
-    let mut control = ControlLoop::new(range, job.tuning.as_ref(), (frame_ns, slowest), start)
+    // The plan counts on the noise filters of the manufacturer's tuning.
+    let filtered = processed && job.stock.is_some();
+    let tuning = job.tuning.clone().map(|t| Tuning { exposure: t.exposure.filter(|_| filtered), ..t });
+    let longest = tuning.as_ref().and_then(|t| t.exposure.as_ref()?.steps.last()).map_or(0.0, |s| f64::from(s.1) * 1e3);
+    let slowest = if size == VIDEO { frame_ns } else { SLOW_FRAME_NS.max(frame_ns).max(longest) };
+    let mut control = ControlLoop::new(range, tuning.as_ref(), (frame_ns, slowest), start)
         .ok_or_else(|| io::Error::other("the sensor's control ranges make no sense"))?;
     control.set_manual(job.manual);
 
@@ -580,7 +584,7 @@ pub fn largest(raw: &[(u32, u32)]) -> Option<(u32, u32)> {
 /// Picture sizes to offer for a sensor with these raw sizes, the usual ones first.
 pub fn output_modes(raw: &[(u32, u32)]) -> Vec<Mode> {
     // Every width is a multiple of 64, which GPUs want for lines in shared memory.
-    const COMMON: [(u32, u32); 6] = [(1920, 1080), VIDEO, (1280, 720), (1600, 1200), (1280, 960), (640, 480)];
+    const COMMON: [(u32, u32); 6] = [(1920, 1080), VIDEO, (1280, 720), (1440, 1080), (1280, 960), (640, 480)];
     let fits = |&(w, h): &(u32, u32)| raw.iter().any(|r| r.0 >= w && r.1 >= h);
     let still = largest(raw).map(|(w, h)| (w & !63, (h * (w & !63) / w) & !1)).filter(|s| !COMMON.contains(s));
     let sizes = COMMON.into_iter().filter(fits).map(|size| (size, 30)).chain(still.map(|size| (size, 15)));
@@ -884,7 +888,7 @@ mod tests {
             output_modes(raw).iter().step_by(3).map(|m| (m.format.width, m.format.height)).collect()
         };
         let s5kgw1p = sizes(&[(4624, 3468), (2000, 1128), (9248, 6936)]);
-        assert_eq!(s5kgw1p, [(1920, 1080), VIDEO, (1280, 720), (1600, 1200), (1280, 960), (640, 480), (4608, 3456)]);
+        assert_eq!(s5kgw1p, [(1920, 1080), VIDEO, (1280, 720), (1440, 1080), (1280, 960), (640, 480), (4608, 3456)]);
         assert_eq!(sizes(&[(1296, 972)]), [(1280, 720), (1280, 960), (640, 480)]);
         assert_eq!(sizes(&[]), []);
         assert_eq!(sizes(&[(0, 480), (640, 0)]), []);

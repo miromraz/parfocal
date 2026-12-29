@@ -133,9 +133,13 @@ from their own phone into a `.tree` file. opencam looks for it next to the senso
 is not published yet. Without the file, opencam sets up the first processor (IFE) itself and
 leaves out the second (IPE).
 
-In a dark room at 720p, fine noise in the flattest parts of the picture was 0.2 to 1.0 with
-stock tuning and 0.7 to 1.8 with GPU processing. There was also more detail, except on the
-front camera. No picture was compared with Android's own camera yet.
+A tuning file can also have an `[exposure]` plan: how time and gain take turns, and how bright
+the picture should be in which light. Android trades noise for sharper motion there, so opencam
+follows the plan only while the noise filters run.
+
+In a dark room at 720p, fine noise in the flattest parts of the picture was 0.1 to 1.6 with
+stock tuning and 0.7 to 1.8 with GPU processing. Only the macro camera got noisier, because its
+plan exposes for 50 instead of 66 ms. No picture was compared with Android's own camera yet.
 
 ## What the kernel has to provide
 

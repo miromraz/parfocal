@@ -30,6 +30,26 @@ pub struct Tuning {
     #[serde(default)]
     pub colour_matrix: Vec<ColourMatrix>,
     pub lens_shading: Option<LensShading>,
+    /// How to expose when something after the sensor removes noise well. Without it, time
+    /// comes before gain.
+    pub exposure: Option<ExposurePlan>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExposurePlan {
+    /// Gain and microseconds, from bright to dark. In between only the value that differs
+    /// changes.
+    pub steps: Vec<(f32, f32)>,
+    /// The mean brightness to reach, from 0 to 1, between two values of the light index. See
+    /// [`light_index`]. Between two ranges it changes evenly.
+    pub brightness: Vec<(f32, f32, f32)>,
+}
+
+/// Qualcomm's measure of the light, from an exposure that fits it. It is higher in the dark,
+/// by 23.4 for half the light. The constant was measured on the Galaxy A52's main camera.
+pub fn light_index(exposure_ns: f64, gain: f64) -> f64 {
+    ((exposure_ns * gain).ln() / 1.03f64.ln() - 285.0).clamp(1.0, 999.0)
 }
 
 /// Converts the driver's analogue gain code: `gain = (m0 * code + c0) / (m1 * code + c1)`.
@@ -117,7 +137,29 @@ impl Tuning {
                 }
             }
         }
+        if let Some(e) = &t.exposure {
+            let steps = e.steps.iter().all(|(gain, us)| gain.is_finite() && us.is_finite() && *gain > 0.0 && *us > 0.0);
+            if !steps || e.steps.is_empty() || !e.steps.is_sorted_by(|a, b| a.0 <= b.0 && a.1 <= b.1) {
+                return fail("exposure.steps have to rise");
+            }
+            let ranges = e.brightness.iter().all(|(from, to, mean)| from <= to && *mean > 0.0 && *mean < 1.0);
+            if !ranges || e.brightness.is_empty() || !e.brightness.is_sorted_by(|a, b| a.1 <= b.0) {
+                return fail("exposure.brightness needs ranges in order and values between 0 and 1");
+            }
+        }
         Ok(t)
+    }
+}
+
+impl ExposurePlan {
+    pub(crate) fn brightness_at(&self, light: f32) -> f32 {
+        let next = self.brightness.iter().position(|(_, to, _)| light <= *to);
+        let Some(next) = next else { return self.brightness[self.brightness.len() - 1].2 };
+        let (from, _, mean) = self.brightness[next];
+        match next.checked_sub(1).map(|i| self.brightness[i]) {
+            Some((_, end, before)) if light < from => before + (mean - before) * (light - end) / (from - end),
+            _ => mean,
+        }
     }
 }
 

@@ -10,7 +10,7 @@ mod white_balance;
 pub use control::{ControlLoop, Manual, Processing, Reached, SensorRange, Settings};
 pub use exposure::{Exposure, ExposureLimits, MeanLumaExposure};
 pub use focus::{ContrastFocus, FocusState};
-pub use tuning::{ColourMatrix, GainModel, LensRange, LensShading, Tuning, TuningError};
+pub use tuning::{light_index, ColourMatrix, ExposurePlan, GainModel, LensRange, LensShading, Tuning, TuningError};
 pub use white_balance::GreyWorld;
 
 /// Measurements of one frame, after black level subtraction and before any gain.
