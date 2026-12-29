@@ -1,0 +1,101 @@
+# Publishing a camera
+
+The frontend runs on the thread that calls `dispatch`. Poll `poll_fd()` for
+readability, and set a timeout of one frame period while streaming. Keep a
+timeout during outages too. The descriptor survives a server restart. PipeWire
+may create its own data loop for graph scheduling. The daemon creates no worker
+thread and installs no real-time process callback.
+
+Register the same ID with `Daemon::register` and `Frontend::add_camera`.
+Give cameras that need the same hardware a common resource name. A poll loop
+can keep the owner and frontend side by side.
+
+```rust,ignore
+let mut cameras = Daemon::default();
+cameras.register(description.id.clone(), vec!["camss0".into()], backend)?;
+let cameras = Rc::new(RefCell::new(cameras));
+let owner = cameras.clone();
+let mut frontend = PipeWireFrontend::new(move |event| owner.borrow_mut().handle(event))?;
+frontend.add_camera(description)?;
+```
+
+* On Format, the synchronous Start handler opens the sensor and allocates
+  3–64 **fresh** output DMA-BUFs. Eight is a useful starting point. The
+  frontend duplicates the descriptors before the callback returns, so it
+  can negotiate the actual count. With ALLOC_BUFFERS the add_buffer callback
+  supplies those descriptors directly. The sensor's Bayer pool is separate.
+* Advertise discrete modes the processor can deliver. NV12 has a Y block
+  followed by a UV block on the same descriptor at stride times height.
+  Both have the same pitch. YUYV, AR24 and XR24 are single blocks. YUV uses
+  limited-range BT.709. The explicit DMA-BUF modifier is linear. Enable
+  `mappable` only for coherent CPU-readable output. The plain raw variant
+  then exports the same memory as MemFd. A consumer can choose to copy.
+* Wait for the ISP fence before publishing. Drop the borrow of `cameras`
+  before calling the frontend, which can return a frame immediately during
+  negotiation. Reuse an output index only after Released. When no slot is
+  available, skip processing the incoming raw frame and keep polling.
+* Stop retires all outstanding slots. Cancel any pending work for that
+  generation and close the devices. On a capture or publish error, call
+  `end_stream` outside the owner borrow. This reports an error on the node,
+  removes its links, drops the pool and publishes a new node. A failing
+  handler takes this path automatically. Log dispatch errors and continue
+  polling. A connection reset stops all streams and starts reconnect attempts.
+
+## Shared output
+
+PipeWire 1.4.2 and 1.6.12 fan out one negotiated format and buffer set per
+port. A second link must accept that format and transport. One subscription
+in the daemon covers all links. Clearing Format after the last disconnect
+closes the camera. See `tee_process` in PipeWire's `src/pipewire/impl-port.c`
+and `impl_node_process_input`, `pw_stream_dequeue_buffer` and
+`pw_stream_queue_buffer` in `src/pipewire/stream.c`.
+
+The tee forwards buffer indices. PipeWire streams increment shared Busy
+counts. An asynchronous input can take its reference a cycle late. The
+frontend checks for exclusive ownership after two further graph triggers
+and skips busy slots. This depends on clients respecting SPA_META_Busy.
+The metadata cannot fence an arbitrary client that keeps reading after
+returning a buffer.
+
+A killed process can strand references indefinitely. When all slots remain
+pinned for half a second, the frontend asks the server to suspend this one
+node. The old pool is discarded and the surviving links renegotiate against
+fresh memory. Expect a gap and a Stop/Start pair. A client configured to
+exit on buffer removal may need to reopen. If suspension itself hangs, a
+two-second timeout ends that stream. No timeout grants write access to
+a busy slot.
+
+## Desktop clients
+
+Snapshot 51.0 uses Aperture's PipeWire GStreamer provider. Its
+`device_provider.rs` and `lib.rs` require Video/Source with plain
+video/x-raw or image/jpeg intersecting 0–30 fps. Offer a mapped mode such
+as NV12 1280×720 at 30/1. It filters GRAY8-only cameras and names with an
+IR word. In `utils.rs` the preference is the largest exact 16:9 mode
+at least 640 pixels wide and 480–1080 high, then other fitting modes up to
+16:9, then the first mode. I420, BGRx, RGBx, xBGR and xRGB are preferred.
+`camera.rs` uses api.libcamera.location and `viewfinder.rs` treats every
+location except back as front. The frontend sets that property and
+api.libcamera.rotation following PipeWire's libcamera device plugin. The
+actual orientation travels as VideoTransform and becomes a GStreamer
+image-orientation tag. The application must apply it.
+
+Kamoso 26.12 uses GstDeviceMonitor. Plasma Camera 26.08.2 uses libcamera
+directly and cannot use this node through that path. The XDG camera portal
+1.22.1 checks media.class Video/Source and media.role Camera. AccessCamera
+consults the devices/camera permission for the calling application. After
+approval, OpenPipeWireRemote gives it a filtered connection through the
+session manager. Run the publisher in the same user's session.
+
+## Private regression test
+
+Build `cargo build -p opencam-daemon --example pipewire_test_source` and run
+`crates/opencam-daemon/tests/pipewire.sh` from the workspace. An optional
+argument names a cross-built executable. The test needs PipeWire, pw-dump,
+WirePlumber 0.5, dbus-run-session, GStreamer with pipewiresrc and Python 3.
+It runs a private session with the policy profile and no camera monitors.
+By default memfds stand in for camera memory and only the mapped path is
+tested. With `UDMABUF=1` it uses /dev/udmabuf and also checks explicit
+DMA_DRM NV12 import. Test images are generated by the example.
+
+AI assistance was used to develop this frontend and the tests.

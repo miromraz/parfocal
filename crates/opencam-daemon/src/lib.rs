@@ -1,42 +1,69 @@
-//! The interface between the daemon's streams and what publishes them.
-//!
-//! Phase 1 ships only the `opencam-ctl` tool. The daemon and its PipeWire
-//! frontend follow in phase 5.
+//! Camera ownership and publication on the daemon's poll thread.
+
+mod daemon;
+mod pw;
+mod stream;
+
+pub use daemon::{CameraStream, Daemon};
+pub use pw::PipeWireFrontend;
+pub use stream::{output_modes, Finished, SharedDevice, SoftIspCamera, Status};
 
 use opencam_discovery::Facing;
 use opencam_v4l2::{DmaBuf, PixelFormat};
+use std::io;
 
-/// How a camera appears to applications.
+/// A discrete output mode. The rate is frames per second as a fraction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Mode {
+    pub format: PixelFormat,
+    pub fps: (u32, u32),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CameraDescription {
-    /// `Camera::id`, stable across reboots.
     pub id: String,
     pub name: String,
     pub facing: Option<Facing>,
+    /// Counterclockwise correction in degrees from the device tree.
     pub rotation: Option<u32>,
-    pub formats: Vec<PixelFormat>,
+    pub modes: Vec<Mode>,
+    /// The exporter permits coherent CPU reads through mmap without an explicit sync.
+    pub mappable: bool,
 }
 
-/// What clients did since the last call.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum FrontendEvent {
-    /// The first client asked for frames. The daemon may now open the camera.
-    Start { camera: String, format: PixelFormat },
-    /// The last client left. The daemon has to close the camera so it can power down.
-    Stop { camera: String },
-    /// Every client is done with this buffer.
-    Released { camera: String, buffer: u32 },
+/// Reply to a Start during negotiation. PipeWire needs the count before the callback returns.
+#[derive(Default)]
+pub struct BufferOffer(Vec<DmaBuf>);
+
+impl BufferOffer {
+    pub fn share_buffers(&mut self, buffers: &[DmaBuf]) -> io::Result<()> {
+        self.0 = buffers.iter().map(DmaBuf::try_clone).collect::<Result<_, _>>().map_err(io::Error::other)?;
+        Ok(())
+    }
 }
 
-/// Publishes cameras to applications, for example as PipeWire nodes.
+pub enum FrontendEvent<'a> {
+    Start {
+        camera: &'a str,
+        mode: Mode,
+        buffers: &'a mut BufferOffer,
+    },
+    /// Discard this pool, including any outstanding frames. Restart with fresh memory.
+    Stop {
+        camera: &'a str,
+    },
+    /// Safe to write this slot again.
+    Released {
+        camera: &'a str,
+        buffer: u32,
+    },
+}
+
 pub trait Frontend {
-    type Error: std::error::Error;
-
-    fn add_camera(&mut self, camera: CameraDescription) -> Result<(), Self::Error>;
-    fn remove_camera(&mut self, id: &str) -> Result<(), Self::Error>;
-    /// Share a stream's buffers with its clients once, before the first frame.
-    fn share_buffers(&mut self, id: &str, format: PixelFormat, buffers: &[DmaBuf]) -> Result<(), Self::Error>;
-    /// Announce a finished frame. The buffer is in use until its `Released` event.
-    fn publish(&mut self, id: &str, buffer: u32, sequence: u32, timestamp_ns: i64) -> Result<(), Self::Error>;
-    fn next_event(&mut self) -> Result<Option<FrontendEvent>, Self::Error>;
+    fn add_camera(&mut self, camera: CameraDescription) -> io::Result<()>;
+    fn remove_camera(&mut self, id: &str) -> io::Result<()>;
+    /// End the current links and offer the camera again after a capture error.
+    fn end_stream(&mut self, id: &str) -> io::Result<()>;
+    /// Hand off a complete frame. Timestamp is in CLOCK_MONOTONIC nanoseconds.
+    fn publish(&mut self, id: &str, buffer: u32, sequence: u32, timestamp_ns: i64) -> io::Result<()>;
 }

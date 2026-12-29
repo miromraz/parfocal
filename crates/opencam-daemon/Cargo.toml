@@ -11,11 +11,17 @@ workspace = true
 
 [dependencies]
 libc.workspace = true
+pipewire = { version = "0.9.2", features = ["v0_3_65"] }
 opencam-3a.workspace = true
 opencam-discovery.workspace = true
 opencam-pipeline.workspace = true
+opencam-softisp.workspace = true
 opencam-v4l2.workspace = true
 
 [[bin]]
 name = "opencam-ctl"
 path = "src/bin/opencam-ctl/main.rs"
+
+[[bin]]
+name = "opencamd"
+path = "src/bin/opencamd.rs"

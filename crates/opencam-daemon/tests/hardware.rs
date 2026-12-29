@@ -1,0 +1,98 @@
+//! Runs on a phone with free cameras: `hardware --ignored --nocapture`. Takes the
+//! directory with the profiles from OPENCAM_DATA. With OPENCAM_OUT it saves the last
+//! picture of each camera there as raw NV12.
+
+use opencam_3a::Tuning;
+use opencam_daemon::{output_modes, CameraStream, SharedDevice, SoftIspCamera};
+use opencam_discovery::{MediaGraph, Profiles, Roots};
+use opencam_pipeline::camss;
+use opencam_v4l2::MediaDevice;
+use std::{
+    fs,
+    path::Path,
+    rc::Rc,
+    thread::sleep,
+    time::{Duration, Instant},
+};
+
+/// Label, stream and raw sizes.
+type Found = (String, SoftIspCamera, Vec<(u32, u32)>);
+
+fn cameras() -> Vec<Found> {
+    let data = std::env::var("OPENCAM_DATA").expect("OPENCAM_DATA is not set");
+    let profiles = Profiles::load(Path::new(&data)).unwrap();
+    let roots = Roots::default();
+    let board = roots.board_compatible().unwrap();
+    let mut found = vec![];
+    for path in roots.nodes("media").unwrap() {
+        let graph = Rc::new(MediaGraph::read(&roots, &path, &MediaDevice::open(&path).unwrap()).unwrap());
+        if graph.bridge.info.driver != "qcom-camss" {
+            continue;
+        }
+        let device = SharedDevice::new(path);
+        for camera in graph.cameras() {
+            let resolved = profiles.resolve(&board, &graph, &camera);
+            let tuning = resolved.tuning.map(|t| Tuning::parse(&fs::read_to_string(t.path).unwrap()).unwrap());
+            let sizes = camss::sizes(&graph, &camera).unwrap();
+            let name = resolved.label.unwrap_or_else(|| camera.id.clone());
+            found.push((name, SoftIspCamera::new(device.clone(), graph.clone(), camera, tuning), sizes));
+        }
+    }
+    found
+}
+
+/// Each camera delivers finished pictures at a steady rate, twice in a row.
+#[test]
+#[ignore = "needs a phone with Qualcomm CAMSS and Vulkan"]
+fn finished_pictures() {
+    let wanted = std::env::var("OPENCAM_SIZE").unwrap_or("1280x720".into());
+    let frames: u32 = std::env::var("OPENCAM_FRAMES").map_or(75, |n| n.parse().unwrap());
+    let only = std::env::var("OPENCAM_CAMERA").ok();
+    for (name, mut camera, sizes) in cameras() {
+        if only.as_ref().is_some_and(|only| *only != name) {
+            continue;
+        }
+        let modes = output_modes(&sizes);
+        let mode = *modes.iter().find(|m| wanted == format!("{}x{}", m.format.width, m.format.height)).unwrap();
+        for round in 0..2 {
+            let begin = Instant::now();
+            camera.start(mode).unwrap();
+            let ready = begin.elapsed();
+            let (mut seen, mut first, mut last) = (0, None, None::<opencam_daemon::Finished>);
+            let mut lost = 0;
+            while seen < frames {
+                assert!(begin.elapsed() < Duration::from_secs(30), "{name}: only {seen} frames");
+                for f in camera.process().unwrap() {
+                    if let Some(p) = last {
+                        lost += f.sequence - p.sequence - 1;
+                        assert!(f.timestamp_ns > p.timestamp_ns);
+                    }
+                    first.get_or_insert((f, begin.elapsed()));
+                    last = Some(f);
+                    seen += 1;
+                    if seen % 25 == 0 {
+                        println!("  {:?}", camera.status().unwrap());
+                    }
+                    if seen < frames {
+                        camera.release(f.buffer).unwrap();
+                    }
+                }
+                sleep(Duration::from_millis(1));
+            }
+            let (Some((first, first_at)), Some(last)) = (first, last) else { panic!("no frames") };
+            let ms = (last.timestamp_ns - first.timestamp_ns) as f64 / 1e6 / f64::from(last.sequence - first.sequence);
+            println!(
+                "{name} round {round}: open {} ms, first picture {} ms, {ms:.2} ms per sensor frame, {lost} skipped",
+                ready.as_millis(),
+                first_at.as_millis()
+            );
+            if let (Ok(out), 1) = (std::env::var("OPENCAM_OUT"), round) {
+                let picture = camera.buffers()[last.buffer as usize].map().unwrap();
+                let f = mode.format;
+                fs::write(format!("{out}/{name}-{}x{}.nv12", f.width, f.height), &picture[..f.size as usize]).unwrap();
+            }
+            camera.stop();
+            assert!(camera.buffers().is_empty());
+        }
+    }
+}
