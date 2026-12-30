@@ -194,12 +194,11 @@ impl Photos {
             }
         }
         let Some(mut series) = self.series.take_if(|s| s.missing.is_empty() || s.late()) else { return Ok(()) };
-        if !series.missing.is_empty() {
-            eprintln!("a photo of one frame, because {} others did not come", series.missing.len());
-            control.series([]);
-            series.plan = Plan::single();
-        }
         self.lent = series.frames.iter().map(|(frame, _)| frame.index).collect();
+        if !series.missing.is_empty() {
+            control.series([]);
+            series.shorten();
+        }
         let Series { wanted: Wanted { reply, enlarge, .. }, plan, frames, .. } = series;
         let mut buffers: Vec<_> = buffers.into_iter().map(Some).collect();
         let photo = Raw {
@@ -279,6 +278,19 @@ impl Series {
         self.since.elapsed() > PATIENCE && !self.frames.is_empty()
     }
 
+    /// Make do with the frames that are there and have the usual exposure, which come first.
+    fn shorten(&mut self) {
+        let usual = self.frames[0].1.series;
+        let count = match self.frames.iter().take_while(|(_, used)| used.series == usual).count() {
+            5.. => 5,
+            3.. => 3,
+            _ => 1,
+        };
+        eprintln!("a photo of {count} frames, because {} others did not come", self.missing.len());
+        self.frames.truncate(count);
+        self.plan = if count > 1 { Plan::equal(Kind::Merged, count) } else { Plan::single() };
+    }
+
     /// Returns a frame that the photo does not need.
     fn take(&mut self, frame: Frame, used: Processing, control: &mut ControlLoop) -> Option<(Frame, Processing)> {
         if self.missing.front() == Some(&used.series) {
@@ -334,15 +346,15 @@ impl Raw {
             let Rect { left, top, width, height } = shown;
             shown = Rect { left: 2 * left, top: 2 * top, width: 2 * width, height: 2 * height };
         }
-        let picture = developer.make(&raws, &plan).map_err(io::Error::other)?;
+        let made = developer.make(&raws, &plan).map_err(io::Error::other)?;
         Ok(Photo {
-            picture: copy(&picture, format)?,
+            picture: copy(&made.picture, format)?,
             format: output_format(format.width, format.height, format.fourcc)?,
             shown,
             exposure_us: f64::from(used.exposure.lines) * line_ns / 1000.0,
             gain: used.exposure.gain * used.digital_gain,
-            frames: frames.len() as u32,
-            kind: plan.kind,
+            frames: made.frames as u32,
+            kind: made.kind,
             enlarged: enlarge,
             timestamp_ns: frame.timestamp_ns,
         })

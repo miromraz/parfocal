@@ -42,7 +42,7 @@ fn decisions_reach_the_sensor_as_recorded() {
     let mut control = ControlLoop::new(RANGE, Some(&tuning), (33.3e6, 100e6), None).unwrap();
     control.follow(service.first);
     // As in a stream, where the first answer comes after the first frame.
-    control.frame_done(0);
+    control.frame_done(0, 0.0);
     let mut commands = vec![];
     for (sequence, (statistics, recorded)) in (0..).zip(recording.chunks(STATISTICS).zip(decisions.lines())) {
         let used = control.applied(sequence);
@@ -65,7 +65,7 @@ fn decisions_reach_the_sensor_as_recorded() {
         assert_eq!(d.sequence, sequence);
         commands.push(d);
         control.follow(d);
-        control.frame_done(sequence + d.frame - d.sequence - DELAY);
+        control.frame_done(sequence + d.frame - d.sequence - DELAY, 0.0);
         // Later frames are checked against this decision, the first that shows it included.
         let s = control.applied(d.frame);
         let sensor = [s.exposure_lines, s.gain_code, s.digital_gain.unwrap(), s.vblank + RANGE.height as i32];

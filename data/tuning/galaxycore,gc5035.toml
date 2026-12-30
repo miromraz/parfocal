@@ -4,6 +4,7 @@ bit_depth = 10
 black_level = [64, 64, 64, 64]
 gain = { m0 = 1, c0 = 0, m1 = 0, c1 = 256 }
 # Measured on a Galaxy A52 with `parfocal-ctl measure-delays`.
-exposure_delay = 3
-gain_delay = 3
-long_frame_delay = 2
+exposure_delay = 2
+gain_delay = 2
+# With the shortest frames of 1280x720 it takes three, although they have a pause of 21 ms.
+takes_settings_early = true

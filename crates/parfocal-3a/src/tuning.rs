@@ -14,14 +14,15 @@ pub struct Tuning {
     /// Sensor output without light, for the R, Gr, Gb and B pixels.
     pub black_level: [u16; 4],
     pub gain: GainModel,
-    /// Frames until a new `V4L2_CID_EXPOSURE` value shows.
+    /// Frames from the one that the sensor sends during the change until a new
+    /// `V4L2_CID_EXPOSURE` value shows.
     pub exposure_delay: Option<u8>,
-    /// Frames until a new `V4L2_CID_ANALOGUE_GAIN` value shows.
+    /// The same for `V4L2_CID_ANALOGUE_GAIN`.
     pub gain_delay: Option<u8>,
-    /// The same for both while frames last longer than they have to. Some sensors take new
-    /// settings where a frame ends, right after its last line. A program is too late for
-    /// that, unless blank lines follow.
-    pub long_frame_delay: Option<u8>,
+    /// The sensor takes new settings as long before the next frame as the shortest pause
+    /// between two frames lasts, and not at the start of that frame.
+    #[serde(default)]
+    pub takes_settings_early: bool,
     /// Positions of the focus motor that the module is calibrated for. Drivers know only
     /// what the motor's chip accepts, and the lens can hit its stops there. Without this,
     /// nothing moves the lens.
@@ -117,8 +118,8 @@ impl Tuning {
         if (t.gain.m0 == 0) == (t.gain.m1 == 0) {
             return fail("exactly one of gain.m0 and gain.m1 has to be zero");
         }
-        if [t.exposure_delay, t.gain_delay, t.long_frame_delay].contains(&Some(0)) {
-            return fail("exposure_delay, gain_delay and long_frame_delay must be at least one frame");
+        if [t.exposure_delay, t.gain_delay].contains(&Some(0)) {
+            return fail("exposure_delay and gain_delay must be at least one frame");
         }
         if t.lens.is_some_and(|l| l.min >= l.max || !(l.min..=l.max).contains(&l.default)) {
             return fail("lens needs min below max, and default between them");

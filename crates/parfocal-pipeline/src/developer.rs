@@ -75,6 +75,14 @@ pub struct Developer {
     scale: u32,
 }
 
+/// A finished photo, and what became of the plan for it.
+pub struct Made {
+    pub picture: DmaBuf,
+    pub kind: Kind,
+    /// Raw frames in it.
+    pub frames: usize,
+}
+
 /// A raw frame and how it was taken.
 #[derive(Clone, Copy)]
 struct Raw<'a> {
@@ -119,23 +127,24 @@ impl Developer {
     }
 
     /// Make a photo from raw frames in the order of `plan`, each with the settings that it was
-    /// taken with. If anything fails, the photo is made from fewer of them, and the log says so.
+    /// taken with. If anything fails, the photo is made from fewer of them. The result and the
+    /// log say so.
     /// This blocks until the photo is finished. All other memory is free again then.
-    pub fn make(&mut self, frames: &[(&DmaBuf, IspSettings)], plan: &Plan) -> Result<DmaBuf> {
-        let photo = self.develop(frames, plan)?;
-        let Some(lens) = &self.lens else { return Ok(photo) };
+    pub fn make(&mut self, frames: &[(&DmaBuf, IspSettings)], plan: &Plan) -> Result<Made> {
+        let made = self.develop(frames, plan)?;
+        let Some(lens) = &self.lens else { return Ok(made) };
         let straight = DmaBuf::allocate(self.format.size as usize)?;
         let size = (self.format.width, self.format.height);
         let mut picture = vec![0; self.format.size as usize];
         // SAFETY: the processors are finished with one, and nobody else knows the other.
         unsafe {
-            lens.straighten(size, self.format.stride as usize, &photo.map()?, &mut picture)?;
+            lens.straighten(size, self.format.stride as usize, &made.picture.map()?, &mut picture)?;
             straight.write(&picture)?;
         }
-        Ok(straight)
+        Ok(Made { picture: straight, ..made })
     }
 
-    fn develop(&mut self, frames: &[(&DmaBuf, IspSettings)], plan: &Plan) -> Result<DmaBuf> {
+    fn develop(&self, frames: &[(&DmaBuf, IspSettings)], plan: &Plan) -> Result<Made> {
         let raw = |&(buffer, ref s): &(_, IspSettings)| Raw {
             buffer,
             shot: shot(s),
@@ -147,18 +156,20 @@ impl Developer {
             raws.reverse();
         }
         let first = *raws.first().ok_or_else(|| Error::Unsupported("a photo without a frame".into()))?;
+        let single = || Ok(Made { picture: self.single(&first)?, kind: Kind::Single, frames: 1 });
+        let merged = |raws: &[Raw]| Ok(Made { picture: self.merge(raws)?, kind: Kind::Merged, frames: raws.len() });
         let photo = match plan.kind {
-            Kind::Single => return self.single(&first),
-            Kind::Merged => self.merge(&raws),
+            Kind::Single => return single(),
+            Kind::Merged => merged(&raws),
             Kind::Hdr | Kind::LowLightHdr => self.hdr(&raws, plan),
             Kind::Night => self.night(&raws).or_else(|e| {
                 eprintln!("a merged photo instead of a night photo: {e}");
-                self.merge(&raws[..raws.len().min(5)])
+                merged(&raws[..raws.len().min(5)])
             }),
         };
         photo.or_else(|e| {
             eprintln!("a photo of one frame instead of {}: {e}", raws.len());
-            self.single(&first)
+            single()
         })
     }
 
@@ -191,7 +202,7 @@ impl Developer {
     }
 
     /// Merge the raw frames, and make a single photo of the result.
-    fn night(&self, raws: &[Raw]) -> Result<DmaBuf> {
+    fn night(&self, raws: &[Raw]) -> Result<Made> {
         let light = self.light(&raws[0])?;
         let room = available().saturating_sub(NIGHT_MEMORY.0) / NIGHT_MEMORY.1;
         let count = raws.len().min(room as usize).min(*NIGHT_FRAMES.end());
@@ -205,11 +216,12 @@ impl Developer {
         let merged = DmaBuf::allocate(raw.size as usize)?;
         let buffers: Vec<_> = raws[..count].iter().map(|raw| raw.buffer).collect();
         Helper::connect()?.night(&light, raw, &buffers, &merged)?;
-        self.single(&Raw { buffer: &merged, ..raws[0] })
+        let picture = self.single(&Raw { buffer: &merged, ..raws[0] })?;
+        Ok(Made { picture, kind: Kind::Night, frames: count })
     }
 
     /// Make a picture for each exposure, one of them from several frames, and merge those.
-    fn hdr(&self, raws: &[Raw], plan: &Plan) -> Result<DmaBuf> {
+    fn hdr(&self, raws: &[Raw], plan: &Plan) -> Result<Made> {
         let mut groups = vec![&raws[..0]; plan.pictures.len()];
         let mut rest = raws;
         for i in plan.order() {
@@ -221,10 +233,10 @@ impl Developer {
         let main = main.ok_or_else(|| Error::Unsupported("a plan without equal frames".into()))?;
         let merged = self.merge(groups[main])?;
         match self.combine(&groups, (main, &merged), plan) {
-            Ok(photo) => Ok(photo),
+            Ok(picture) => Ok(Made { picture, kind: plan.kind, frames: raws.len() }),
             Err(e) => {
                 eprintln!("a photo without high dynamic range: {e}");
-                Ok(merged)
+                Ok(Made { picture: merged, kind: Kind::Merged, frames: groups[main].len() })
             }
         }
     }

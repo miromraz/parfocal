@@ -207,8 +207,11 @@ struct Active {
     /// Raw frames beside the processed ones.
     raws: Option<Raws>,
     phase: Option<Phase>,
-    /// Newest frame from the sensor that nobody asked for yet.
-    captured: Option<u32>,
+    /// From the start of a frame to the driver's time for it. Processed frames have that of
+    /// their first line, and raw ones the one when they were complete.
+    readout_ns: i64,
+    /// Newest frame from the sensor that nobody asked for yet, and its start.
+    captured: Option<(u32, i64)>,
     /// What the last frame showed.
     windows: Option<Windows>,
 }
@@ -288,6 +291,7 @@ impl CamssBackend {
                 photo: None,
                 raws: None,
                 phase: None,
+                readout_ns: 0,
                 captured: None,
                 windows: None,
             });
@@ -391,6 +395,9 @@ impl CamssBackend {
         let lens = camera.lens.and_then(|id| open(id).ok()).filter(|l| l.control(control::FOCUS_ABSOLUTE).is_ok());
         let hblank = sensor.control(control::HBLANK)?.value;
         let line_ns = (f64::from(format.width) + f64::from(hblank)) * 1e9 / sensor.pixel_rate()?.max(1) as f64;
+        if output == Output::Raw {
+            active.readout_ns = (f64::from(format.height) * line_ns) as i64;
+        }
         // Sensors start at their fastest rate, 120 frames per second on the IMX355.
         let vblank = sensor.control(control::VBLANK)?;
         let slowed = (FRAME_NS / line_ns) as i32 - format.height as i32;
@@ -606,8 +613,9 @@ impl PipelineBackend for CamssBackend {
         let pool = active.pool.as_ref().ok_or_else(not_ready)?;
         active.phase.as_mut().map_or(Ok(()), Phase::advance)?;
         if let Some(photo) = &mut active.photo {
-            while let Some(frame) = pool.dequeue()? {
-                active.captured = Some(frame.sequence);
+            while let Some(mut frame) = pool.dequeue()? {
+                frame.timestamp_ns -= active.readout_ns;
+                active.captured = Some((frame.sequence, frame.timestamp_ns));
                 photo.take(frame).map_or(Ok(()), |unused| pool.queue(unused.index, None))?;
             }
             let (raw, done) = photo.advance().inspect_err(|_| self.ipe_failed = true)?;
@@ -615,15 +623,16 @@ impl PipelineBackend for CamssBackend {
             return Ok(done);
         }
         let (Some(ipe), Some(isp)) = (&mut active.ipe, &mut active.isp) else {
-            let frame = pool.dequeue()?;
-            if let Some(frame) = &frame {
-                active.captured = Some(frame.sequence);
+            let mut frame = pool.dequeue()?;
+            if let Some(frame) = &mut frame {
+                frame.timestamp_ns -= active.readout_ns;
+                active.captured = Some((frame.sequence, frame.timestamp_ns));
                 active.raws.iter_mut().for_each(|raws| raws.saw(frame));
             }
             return Ok(frame);
         };
         while let Some(frame) = pool.dequeue()? {
-            active.captured = Some(frame.sequence);
+            active.captured = Some((frame.sequence, frame.timestamp_ns));
             active.raws.iter_mut().for_each(|raws| raws.saw(&frame));
             // Every frame has settings, unless something is wrong with it.
             let Some((windows, shot)) = isp.update_of(frame.sequence)?.filter(|_| !frame.corrupt) else {
@@ -685,7 +694,7 @@ impl HardwareIspBackend for CamssBackend {
         Ok(())
     }
 
-    fn captured(&mut self) -> Option<u32> {
+    fn captured(&mut self) -> Option<(u32, i64)> {
         self.active.as_mut()?.captured.take()
     }
 
