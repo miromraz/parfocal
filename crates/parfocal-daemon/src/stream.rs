@@ -1123,9 +1123,6 @@ impl<C: HardwareIspBackend, I: SoftIsp<Error = io::Error> + Send + 'static> Runn
         // The viewfinder pauses while a photo needs other exposures.
         let (hidden, good): (Vec<_>, Vec<_>) =
             good.into_iter().partition(|f| started.control.processing(f.sequence).series.is_some());
-        if let (Some(session), Some(newest)) = (session, good.last()) {
-            session.look(newest, capture);
-        }
         // Skip the oldest frames while the GPU is behind or clients hold every buffer.
         let room = (PROCESSING - self.processing.len()).min(self.free.len());
         let skip = good.len().saturating_sub(room);
@@ -1149,6 +1146,11 @@ impl<C: HardwareIspBackend, I: SoftIsp<Error = io::Error> + Send + 'static> Runn
             isp.submit(frame.sequence, frame.index, output, &params)?;
             self.free.pop_front();
             self.processing.push_back(Submitted { frame, output, since: Instant::now(), used });
+        }
+        // This takes about as long as the GPU does for the same frame, so do it meanwhile. `collect`
+        // gives the buffer back.
+        if let (Some(session), Some(newest)) = (session, good[skip..].last()) {
+            session.look(newest, capture);
         }
         self.collect(finished)
     }
