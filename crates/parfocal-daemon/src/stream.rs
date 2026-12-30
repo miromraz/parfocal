@@ -2,13 +2,14 @@
 //! develops raw frames, or only converts what a hardware image processor made of them.
 
 use crate::{
-    photos::{Photos, Taken, RAWS},
+    photos::{Photos, Raw, Size, Taken, RAWS},
     CameraStream, Controls, Mode, Part, Reply, SAME_APP,
 };
 use parfocal_3a::{ControlLoop, Exposure, FocusState, Manual, Processing, Reached, SensorRange, Settings, Tuning};
 use parfocal_discovery::{Camera, MediaGraph};
 use parfocal_pipeline::{
     camss::{CamssBackend, CamssDevice},
+    developer::enough_light,
     Error, FrameControls, HardwareIspBackend, IspSettings, PipelineBackend, SensorState, StreamConfig, StreamUse,
 };
 use parfocal_softisp::{output_format, Demosaic, IspParams, SoftIsp, VulkanIsp, ARGB8888, NV12, YUYV};
@@ -77,15 +78,17 @@ pub struct StockTuning {
     pictures: Option<Arc<[u8]>>,
     video: Option<Arc<[u8]>>,
     photos: Option<Arc<[u8]>>,
+    all_pixels: Option<Arc<[u8]>>,
 }
 
 impl StockTuning {
-    /// They lie beside our tuning file: `NAME.tree`, `NAME-video.tree` for recordings and
-    /// `NAME-photo.tree`.
+    /// They lie beside our tuning file: `NAME.tree`, `NAME-video.tree` for recordings,
+    /// `NAME-photo.tree`, and `NAME-photo-full.tree` for photos with all pixels of a sensor
+    /// that has four of them for each colour filter.
     pub fn beside(tuning: &Path) -> Self {
         let name = tuning.file_stem().unwrap_or_default().to_string_lossy();
         let read = |what: &str| fs::read(tuning.with_file_name(format!("{name}{what}.tree"))).ok().map(Arc::from);
-        Self { pictures: read(""), video: read("-video"), photos: read("-photo") }
+        Self { pictures: read(""), video: read("-video"), photos: read("-photo"), all_pixels: read("-photo-full") }
     }
 
     /// How the hardware makes pictures of this size, if it can, and the settings for that.
@@ -169,6 +172,8 @@ struct Running<C = CamssBackend, I = VulkanIsp> {
     /// Frames in the ISP, oldest first.
     processing: VecDeque<Submitted>,
     photos: Photos,
+    /// Somebody waits for a photo with all pixels.
+    all_pixels: Option<Reply>,
     /// Buffers for raw frames that were asked for.
     raws: u32,
     /// How the last finished frame was taken.
@@ -328,15 +333,26 @@ impl SoftIspCamera {
         }
     }
 
-    /// Take a photo of this moment while the stream goes on.
-    pub fn take_photo(&mut self, reply: Reply) {
+    /// Take a photo of this moment. The stream goes on, or for all pixels pauses for two seconds.
+    pub fn take_photo(&mut self, size: Size, reply: Reply) {
         let no = |why: &str| Err(io::Error::new(io::ErrorKind::Unsupported, why));
         let Some(r) = &mut self.running else { return reply(no("no stream runs")) };
         let hardware = self.stock.plan(r.mode).0.filter(|_| self.processor);
         if self.stock.photos.is_none() || !matches!(hardware, Some(StreamUse::Processed { .. })) {
             return reply(no("this stream has no photos beside it"));
         }
-        r.photos.ask(reply);
+        if r.photos.busy() || r.all_pixels.is_some() {
+            return reply(Err(io::Error::new(io::ErrorKind::ResourceBusy, "another photo is not finished")));
+        }
+        if size == Size::Full {
+            if self.stock.all_pixels.is_none() {
+                return reply(no("no tuning for photos with all pixels"));
+            }
+            // `process` goes on when it knows the light.
+            r.all_pixels = Some(reply);
+            return;
+        }
+        r.photos.ask(reply, false);
         // Without the frames, this photo comes after a restart.
         if let Err(e) = self.prepare_photos() {
             eprintln!("{}: {e}", self.camera.id);
@@ -371,7 +387,10 @@ impl SoftIspCamera {
         let Some(r) = &mut self.running else { return Ok(vec![]) };
         let mut finished = vec![];
         let failure = match r.advance(self.tuning.as_ref(), &mut finished) {
-            Ok(()) if r.worker.is_some() || r.last_frame.elapsed() < STALLED => return Ok(finished),
+            Ok(()) if r.worker.is_some() || r.last_frame.elapsed() < STALLED => {
+                self.take_all_pixels()?;
+                return Ok(finished);
+            }
             Ok(()) => io::Error::new(io::ErrorKind::TimedOut, "the sensor sends no frames"),
             Err(e) => e,
         };
@@ -385,9 +404,40 @@ impl SoftIspCamera {
         Ok(finished)
     }
 
+    /// Take the photo with all pixels that somebody waits for, or in little light a normal one
+    /// that gets enlarged, like the original.
+    fn take_all_pixels(&mut self) -> io::Result<()> {
+        let Some(r) = &mut self.running else { return Ok(()) };
+        let (Some(Parts { started, .. }), Some(used), Some(stock)) = (&r.parts, &r.used, &self.stock.all_pixels) else {
+            return Ok(());
+        };
+        let Some(reply) = r.all_pixels.take() else { return Ok(()) };
+        let settings = isp_settings(self.tuning.as_ref(), used, started.line_ns, started.aim);
+        match enough_light(stock, &settings) {
+            Ok(true) => {
+                let photo = AllPixels { stock: stock.clone(), alone: r.photos.reserve(), reply };
+                // The next photo may be a normal one, and this restart gives it raw frames for free.
+                self.photos_wanted = true;
+                self.restart_after(Some(photo))
+            }
+            Ok(false) => {
+                r.photos.ask(reply, true);
+                self.prepare_photos()
+            }
+            Err(e) => {
+                reply(Err(io::Error::other(e)));
+                Ok(())
+            }
+        }
+    }
+
     /// Start capture over with powered-down hardware. Clients keep their buffers and see
     /// a short pause.
     pub fn restart(&mut self) -> io::Result<()> {
+        self.restart_after(None)
+    }
+
+    fn restart_after(&mut self, photo: Option<AllPixels>) -> io::Result<()> {
         let Some(mut r) = self.running.take() else { return Ok(()) };
         // The GPU must not touch raw buffers that are about to go away.
         if let Err(e) = r.drain() {
@@ -405,6 +455,9 @@ impl SoftIspCamera {
             r.raws = job.raws;
             r.worker = Some(thread::Builder::new().name("parfocal-start".into()).spawn(move || {
                 capture.teardown().map_err(io::Error::other)?;
+                if let Some(photo) = photo {
+                    photo.take(&job, &mut capture);
+                }
                 job.run(isp, capture)
             })?);
         }
@@ -537,11 +590,119 @@ impl Job {
     }
 }
 
+/// A photo with all pixels of the sensor, which needs the hardware of the stream.
+struct AllPixels {
+    stock: Arc<[u8]>,
+    alone: Arc<()>,
+    reply: Reply,
+}
+
+impl AllPixels {
+    /// This returns with the hardware free for the next stream. A thread develops the photo.
+    fn take(self, job: &Job, backend: &mut CamssBackend) {
+        let Self { stock, alone, reply } = self;
+        let raw = all_pixels(job, backend);
+        // The next start tries again and reports it.
+        let _ = backend.teardown();
+        let develop = move || {
+            let photo = raw.and_then(|raw| raw.develop(&stock, false));
+            drop(alone);
+            reply(photo);
+        };
+        if let Err(e) = thread::Builder::new().name("parfocal-photo".into()).spawn(develop) {
+            eprintln!("{}: {e}", job.camera.id);
+        }
+    }
+}
+
+/// One raw frame with all pixels, in the light that the stream had.
+fn all_pixels(job: &Job, backend: &mut CamssBackend) -> io::Result<Raw> {
+    let size = (2 * job.area.0, 2 * job.area.1);
+    let Ready { config, range, control, .. } = ready(backend, job, StreamUse::Preview { min_size: size }, true)?;
+    let format = config.format;
+    if config.bayer.is_none() || (format.width, format.height) != size {
+        return Err(io::Error::new(io::ErrorKind::Unsupported, "the sensor has no mode with all pixels"));
+    }
+    let buffers = backend.allocate_dmabufs(1).map_err(io::Error::other)?;
+    let buffers = buffers.iter().map(DmaBuf::try_clone).collect::<Result<Vec<_>, _>>().map_err(io::Error::other)?;
+    for index in 0..buffers.len() as u32 {
+        backend.queue_request(index, &FrameControls::default()).map_err(io::Error::other)?;
+    }
+    job.check()?;
+    backend.start().map_err(io::Error::other)?;
+    let deadline = Instant::now() + STALLED;
+    let frame = loop {
+        job.check()?;
+        match backend.handle_frame_done().map_err(io::Error::other)? {
+            Some(f) if !f.corrupt && f.bytes_used >= format.stride * format.height => break f,
+            Some(bad) => requeue(backend, &bad)?,
+            None if Instant::now() > deadline => {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "the sensor sends no frame with all pixels"));
+            }
+            None => thread::sleep(Duration::from_millis(2)),
+        }
+    };
+    Ok(Raw {
+        frame,
+        buffer: buffers.into_iter().nth(frame.index as usize).ok_or(io::ErrorKind::NotFound)?,
+        format,
+        used: control.processing(frame.sequence),
+        tuning: job.tuning.clone(),
+        line_ns: range.line_ns,
+        shown: aim(job.controls, job.area, size, job.mode).0,
+    })
+}
+
 /// Whether an image processor can deliver pictures of this size. Titan 170's lines have
 /// at most 4096 pixels.
 fn hardware_fits(mode: Mode) -> bool {
     let (width, height) = (mode.format.width, mode.format.height);
     width <= 4096 && width % 16 == 0 && height % 8 == 0
+}
+
+/// A configured stream before it starts. The sensor has its first settings.
+struct Ready {
+    config: StreamConfig,
+    /// Width and height of the readout.
+    raw: (u32, u32),
+    range: SensorRange,
+    control: ControlLoop,
+}
+
+/// `filtered`: the noise filters of the manufacturer's tuning run, on which its plan for the
+/// exposure counts.
+fn ready(backend: &mut CamssBackend, job: &Job, stream: StreamUse, filtered: bool) -> io::Result<Ready> {
+    let mode = job.mode;
+    let config = backend.configure_streams(&job.graph, &job.camera, stream).map_err(|e| match e {
+        Error::Busy(_) => io::Error::new(io::ErrorKind::ResourceBusy, e),
+        Error::Unsupported(_) => io::Error::new(io::ErrorKind::Unsupported, e),
+        _ => io::Error::other(e),
+    })?;
+    let raw = config.sensor.ok_or_else(|| io::Error::other("the sensor mode is unknown"))?.size;
+    let state = backend.sensor_state().map_err(io::Error::other)?;
+    let range = sensor_range(&config, &state).ok_or_else(|| io::Error::other("the sensor timing is unknown"))?;
+    let frame_ns = 1e9 * f64::from(mode.fps.1) / f64::from(mode.fps.0);
+    // Another mode can have another line time.
+    let start = job.reached.map(|(r, line_ns)| {
+        let lines = (f64::from(r.exposure.lines) * line_ns / range.line_ns) as u32;
+        Reached { exposure: Exposure { lines, ..r.exposure }, ..r }
+    });
+    let tuning = job.tuning.clone().map(|t| Tuning { exposure: t.exposure.filter(|_| filtered), ..t });
+    let longest = tuning.as_ref().and_then(|t| t.exposure.as_ref()?.steps.last()).map_or(0.0, |s| f64::from(s.1) * 1e3);
+    let slowest = if (mode.format.width, mode.format.height) == VIDEO {
+        frame_ns
+    } else {
+        SLOW_FRAME_NS.max(frame_ns).max(longest)
+    };
+    let mut control = ControlLoop::new(range, tuning.as_ref(), (frame_ns, slowest), start)
+        .ok_or_else(|| io::Error::other("the sensor's control ranges make no sense"))?;
+    control.set_manual(job.manual);
+    // The last program may have left some digital gain. The driver's default is none.
+    let digital_gain = state.digital_gain.map(|g| g.default);
+    let initial = control.initial();
+    let taken = backend.set_controls(&FrameControls { digital_gain, ..controls(initial) }).map_err(io::Error::other)?;
+    control.accepted(settings(&taken, initial));
+    Ok(Ready { config, raw, range, control })
 }
 
 /// Configure and start capture, and point the GPU at the new buffers.
@@ -556,30 +717,8 @@ fn capture(
     let size = (mode.format.width, mode.format.height);
     let processed = hardware.is_some();
     let stream = hardware.unwrap_or(StreamUse::Preview { min_size: size });
-    let config = backend.configure_streams(&job.graph, &job.camera, stream).map_err(|e| match e {
-        Error::Busy(_) => io::Error::new(io::ErrorKind::ResourceBusy, e),
-        Error::Unsupported(_) => io::Error::new(io::ErrorKind::Unsupported, e),
-        _ => io::Error::other(e),
-    })?;
-    let raw = config.sensor.ok_or_else(|| io::Error::other("the sensor mode is unknown"))?.size;
+    let Ready { config, raw, range, control } = ready(backend, job, stream, processed && job.stock.is_some())?;
     let aim = aim(job.controls, job.area, raw, mode);
-    let state = backend.sensor_state().map_err(io::Error::other)?;
-    let range = sensor_range(&config, &state).ok_or_else(|| io::Error::other("the sensor timing is unknown"))?;
-    let frame_ns = 1e9 * f64::from(mode.fps.1) / f64::from(mode.fps.0);
-    // Another mode can have another line time.
-    let start = job.reached.map(|(r, line_ns)| {
-        let lines = (f64::from(r.exposure.lines) * line_ns / range.line_ns) as u32;
-        Reached { exposure: Exposure { lines, ..r.exposure }, ..r }
-    });
-    // The plan counts on the noise filters of the manufacturer's tuning.
-    let filtered = processed && job.stock.is_some();
-    let tuning = job.tuning.clone().map(|t| Tuning { exposure: t.exposure.filter(|_| filtered), ..t });
-    let longest = tuning.as_ref().and_then(|t| t.exposure.as_ref()?.steps.last()).map_or(0.0, |s| f64::from(s.1) * 1e3);
-    let slowest = if size == VIDEO { frame_ns } else { SLOW_FRAME_NS.max(frame_ns).max(longest) };
-    let mut control = ControlLoop::new(range, tuning.as_ref(), (frame_ns, slowest), start)
-        .ok_or_else(|| io::Error::other("the sensor's control ranges make no sense"))?;
-    control.set_manual(job.manual);
-
     let buffers = backend.allocate_dmabufs(CAPTURE_BUFFERS).map_err(io::Error::other)?;
     let count = buffers.len() as u32;
     let frame = config.format.stride * config.format.height;
@@ -592,11 +731,6 @@ fn capture(
         isp.import_processed(buffers, config.format)?;
         frame * 3 / 2
     };
-    // The last program may have left some digital gain. The driver's default is none.
-    let digital_gain = state.digital_gain.map(|g| g.default);
-    let initial = control.initial();
-    let taken = backend.set_controls(&FrameControls { digital_gain, ..controls(initial) }).map_err(io::Error::other)?;
-    control.accepted(settings(&taken, initial));
     if processed {
         backend
             .set_isp(&isp_settings(job.tuning.as_ref(), &control.processing(0), range.line_ns, aim))
@@ -914,6 +1048,7 @@ impl CameraStream for SoftIspCamera {
             outputs,
             processing: VecDeque::new(),
             photos: Photos::new(self.stock.photos.clone()),
+            all_pixels: None,
             raws,
             used: None,
             last_frame: Instant::now(),
@@ -1005,7 +1140,8 @@ mod tests {
     #[test]
     fn each_size_gets_its_processors() {
         let tree = |name: &str| Some(Arc::from(name.as_bytes()));
-        let all = StockTuning { pictures: tree("pictures"), video: tree("video"), photos: tree("photos") };
+        let all =
+            StockTuning { pictures: tree("pictures"), video: tree("video"), photos: tree("photos"), all_pixels: None };
         let plan =
             |stock: &StockTuning, w, h| stock.plan(Mode { format: output_format(w, h, NV12).unwrap(), fps: (30, 1) });
         let size = (1440, 1080);
@@ -1270,6 +1406,7 @@ mod tests {
             free: (0..OUTPUT_BUFFERS).collect(),
             processing: VecDeque::new(),
             photos: Photos::default(),
+            all_pixels: None,
             raws: 0,
             used: None,
             last_frame: Instant::now(),

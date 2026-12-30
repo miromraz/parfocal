@@ -56,6 +56,20 @@ pub struct Developer {
     merged: Option<Tree>,
     raw: PixelFormat,
     picture: Picture,
+    /// How many times wider the photos are than the raw frames.
+    scale: u32,
+}
+
+/// Whether the light is enough for a raw frame with all pixels of a sensor that has four of
+/// them for each colour filter. The original takes a normal photo in less light and enlarges
+/// it. `tuning` is the content of `NAME-photo-full.tree`.
+pub fn enough_light(tuning: &[u8], settings: &IspSettings) -> Result<bool> {
+    let tree = Tree::parse(tuning)?;
+    let limit = |name: &str| tree.member(name).map(Tree::number).transpose();
+    let shot = shot(settings);
+    // The gains that `shot` moved into the white balance count, too.
+    let gain = shot.gain * f64::from(settings.digital_gain);
+    Ok(limit("below_lux")?.is_none_or(|v| shot.lux < v) && limit("below_gain")?.is_none_or(|v| gain < v))
 }
 
 impl Developer {
@@ -65,10 +79,17 @@ impl Developer {
     pub fn open(tuning: &[u8], merged: Option<&[u8]>, raw: PixelFormat) -> Result<(Self, PixelFormat)> {
         let tree = Tree::parse(tuning)?;
         let merged = merged.map(Tree::parse).transpose()?;
-        let (_, _, developed, format) = processors(raw)?;
+        let (_, _, developed, format) = processors(raw, 1)?;
         let picture = Picture { width: raw.width, height: raw.height, passes: developed.len() };
         rehearse(&tree, picture)?;
-        Ok((Self { tree, merged, raw, picture }, format))
+        Ok((Self { tree, merged, raw, picture, scale: 1 }, format))
+    }
+
+    /// Make photos of twice the width and height from now on. Returns their format.
+    pub fn enlarge(&mut self) -> Result<PixelFormat> {
+        let (.., format) = processors(self.raw, 2)?;
+        self.scale = 2;
+        Ok(format)
     }
 
     /// Make a photo from raw frames, oldest first, each with the settings that it was taken
@@ -90,7 +111,7 @@ impl Developer {
     }
 
     fn single(&self, raw: &DmaBuf, shot: &Shot) -> Result<DmaBuf> {
-        let (developer, finisher, developed, format) = processors(self.raw)?;
+        let (developer, finisher, developed, format) = processors(self.raw, self.scale)?;
         let developed = allocate(&developed)?;
         let photo = allocate(&[format.size])?;
         Step::new(developer, DEVELOPER)?.run(&bps(&self.tree, shot)?, &[self.whole(raw)], &parts(&developed))?;
@@ -138,7 +159,8 @@ impl Developer {
         mut align: impl FnMut(&DmaBuf, &DmaBuf) -> Result<[f32; 9]>,
     ) -> Result<DmaBuf> {
         let size = (self.raw.width, self.raw.height);
-        let step = |node, name, input, output| Step::open(node, name, size, input, output);
+        let large = (self.scale * size.0, self.scale * size.1);
+        let step = |node, name, input, output| Step::open(node, name, (size, input), (size, output));
         // The node that only newer drivers have goes first.
         let (mut prefilter, pyramid, average) = step(MERGER, "prefilter", PYRAMID, AVERAGE)?;
         let (mut shrink, quarter, smaller) = step(MERGER, "shrink", QUARTER, SMALLER)?;
@@ -146,7 +168,7 @@ impl Developer {
         let (mut mix_last, last_pair, merged) = step(MERGER, "last mix", PAIR, MERGED)?;
         let (mut develop, raw, compared) = step(DEVELOPER, "develop", self.raw.fourcc, COMPARED)?;
         let (mut clean, to_clean, cleaned) = step(DEVELOPER, "clean", MERGED, PYRAMID)?;
-        let (mut finish, to_finish, photo) = step(FINISHER, "finish", PYRAMID, NV12)?;
+        let (mut finish, to_finish, photo) = Step::open(FINISHER, "finish", (size, PYRAMID), (large, NV12))?;
 
         // What one job writes, the next has to read the same way.
         let small = merged::registration(self.picture);
@@ -242,11 +264,10 @@ impl Step {
     fn open(
         node: &str,
         name: &'static str,
-        (width, height): (u32, u32),
-        input: FourCc,
-        output: FourCc,
+        input: ((u32, u32), FourCc),
+        output: ((u32, u32), FourCc),
     ) -> Result<(Self, Vec<u32>, Vec<u32>)> {
-        let wanted = [input, output].map(|format| Some((width, height, format)));
+        let wanted = [input, output].map(|((width, height), format)| Some((width, height, format)));
         let (converter, formats) = Converter::open(&existing(node)?, wanted[0], wanted[1])?;
         if formats.iter().zip(wanted).any(|(f, wanted)| Some((f.width, f.height, f.fourcc)) != wanted) {
             return Err(Error::Unsupported(format!("{node} does not {name}: {formats:?}")));

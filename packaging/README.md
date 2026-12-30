@@ -125,10 +125,16 @@ Cameras also implement `local.parfocal.Parfocal1.Photos`.
 `Take(a{sv} options) → (h, a{sv})` returns a photo of this moment with all that
 the sensor sees, while the stream goes on. The descriptor is a file with NV12
 data without padding. The facts are `Width`, `Height`, `Shown` (the part that
-the stream shows, in pixels), `ExposureTime`, `Gain`, `Frames` and `Timestamp`.
-There are no options yet, and an unknown one is an error. `Prepare()` keeps raw
-frames ready for it, which takes about 100 MB. Without that, the first photo
-restarts the stream.
+the stream shows, in pixels), `ExposureTime`, `Gain`, `Frames`, `Enlarged` and
+`Timestamp`. An unknown option is an error. `Prepare()` keeps raw frames ready
+for it, which takes about 100 MB. Without that, the first photo restarts the
+stream.
+
+With the option `Full` = `true`, the photo has all pixels of a sensor that has
+four of them for each colour filter, 64 or 32 megapixels on the Galaxy A52. The
+stream pauses for about two seconds. In little light such a photo is worse than
+a normal one. So, like Android, the daemon then enlarges a normal one, sets
+`Enlarged`, and the stream goes on.
 
 This needs hardware that processes the stream and photos, and the
 manufacturer's tuning. Other streams answer `NotSupported`.

@@ -5,7 +5,7 @@
 //! `WIDTHxHEIGHT` or `photo` for the largest.
 
 use parfocal_3a::Tuning;
-use parfocal_daemon::{largest, output_modes, CameraStream, Mode, SharedDevice, SoftIspCamera, StockTuning};
+use parfocal_daemon::{largest, output_modes, CameraStream, Mode, SharedDevice, Size, SoftIspCamera, StockTuning};
 use parfocal_discovery::{MediaGraph, Profiles, Roots};
 use parfocal_pipeline::camss;
 use parfocal_v4l2::MediaDevice;
@@ -188,7 +188,7 @@ fn closing_during_the_start() {
 }
 
 /// Photos beside a stream, the first one without any preparation. The stream has no gap at the
-/// others.
+/// others. With PARFOCAL_FULL, they have all pixels, and it has.
 #[test]
 #[ignore = "needs a phone with Qualcomm's converters and the manufacturer's tuning"]
 fn photos_beside_a_stream() {
@@ -200,6 +200,7 @@ fn photos_beside_a_stream() {
         let modes = output_modes(&sizes);
         camera.start(*modes.iter().find(|m| m.format.width == 1440).unwrap_or(&modes[0])).unwrap();
         let mut last = None;
+        let size = if std::env::var_os("PARFOCAL_FULL").is_some() { Size::Full } else { Size::Normal };
         for round in 0..3 {
             let (tx, rx) = std::sync::mpsc::channel();
             let (mut asked, mut seen, mut longest) = (None, 0, 0);
@@ -215,7 +216,7 @@ fn photos_beside_a_stream() {
                     seen += 1;
                     if seen == 30 {
                         let tx = tx.clone();
-                        camera.take_photo(Box::new(move |photo| tx.send(photo).unwrap()));
+                        camera.take_photo(size, Box::new(move |photo| tx.send(photo).unwrap()));
                         asked = Some((Instant::now(), f.timestamp_ns));
                     }
                 }
@@ -231,9 +232,10 @@ fn photos_beside_a_stream() {
             };
             let (at, shown) = asked.unwrap();
             println!(
-                "{name} photo {round}: {}x{} after {} ms, {} ms from the last picture, longest gap {} ms, {:.0} us x{:.2}",
+                "{name} photo {round}: {}x{} (enlarged: {}) after {} ms, {} ms from the last picture, longest gap {} ms, {:.0} us x{:.2}",
                 photo.format.width,
                 photo.format.height,
+                photo.enlarged,
                 at.elapsed().as_millis(),
                 (photo.timestamp_ns - shown) / 1_000_000,
                 longest / 1_000_000,

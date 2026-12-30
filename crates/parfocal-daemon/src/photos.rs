@@ -34,6 +34,8 @@ pub struct Photo {
     pub exposure_us: f64,
     pub gain: f32,
     pub frames: u32,
+    /// Made twice as wide and high after the noise was gone.
+    pub enlarged: bool,
     /// Start of the frame, in CLOCK_MONOTONIC.
     pub timestamp_ns: i64,
 }
@@ -41,10 +43,23 @@ pub struct Photo {
 /// Gets the photo, or why there is none. It runs in some thread and must not wait.
 pub type Reply = Box<dyn FnOnce(io::Result<Photo>) + Send>;
 
+/// The number of pixels that somebody wants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Size {
+    #[default]
+    Normal,
+    /// All pixels of a sensor that has four of them for each colour filter. The stream stops for
+    /// it. In little light a normal photo is better, and gets enlarged.
+    Full,
+}
+
 #[derive(Default)]
 pub(crate) struct Photos {
     tuning: Option<Arc<[u8]>>,
-    wanted: Option<Reply>,
+    wanted: Option<(Reply, bool)>,
+    /// Somebody else has it while a photo with all pixels is in the works, which needs a lot of
+    /// memory.
+    alone: Arc<()>,
     /// Oldest first.
     held: VecDeque<(Frame, Processing)>,
     /// The raw frame that the thread reads.
@@ -64,11 +79,18 @@ impl Photos {
         Self { tuning, ..Default::default() }
     }
 
-    pub fn ask(&mut self, reply: Reply) {
-        if self.wanted.is_some() || self.worker.is_some() {
-            return reply(Err(io::Error::new(io::ErrorKind::ResourceBusy, "another photo is not finished")));
-        }
-        self.wanted = Some(reply);
+    pub fn busy(&self) -> bool {
+        self.wanted.is_some() || self.worker.is_some() || Arc::strong_count(&self.alone) > 1
+    }
+
+    /// `enlarge`: with twice the width and height. The caller checks `busy`.
+    pub fn ask(&mut self, reply: Reply, enlarge: bool) {
+        self.wanted = Some((reply, enlarge));
+    }
+
+    /// This is busy until the result is gone.
+    pub fn reserve(&self) -> Arc<()> {
+        self.alone.clone()
     }
 
     /// The stream starts over with other buffers. A photo in the thread still gets finished.
@@ -99,32 +121,65 @@ impl Photos {
             return Ok(());
         }
         let Some((raw, _, buffers)) = capture.raw_frames() else {
-            let reply = self.wanted.take().unwrap();
+            let (reply, _) = self.wanted.take().unwrap();
             reply(Err(io::Error::new(io::ErrorKind::Unsupported, "no raw frames beside this stream")));
             return Ok(());
         };
         let Some((frame, used)) = self.held.pop_back() else { return Ok(()) };
         let buffer = buffers[frame.index as usize].try_clone().map_err(io::Error::other)?;
-        let (data, tuning) = (self.tuning.clone().unwrap_or_default(), taken.tuning.cloned());
-        let (reply, Taken { line_ns, shown, .. }) = (self.wanted.take().unwrap(), taken);
-        let whole = Rect { left: 0, top: 0, width: raw.width, height: raw.height };
-        let make = move || -> io::Result<Photo> {
-            let settings = isp_settings(tuning.as_ref(), &used, line_ns, (whole, None));
-            let (mut developer, format) = Developer::open(&data, None, raw).map_err(io::Error::other)?;
-            let picture = developer.make(&[(&buffer, settings)], Kind::Single).map_err(io::Error::other)?;
-            Ok(Photo {
-                picture: copy(&picture, format)?,
-                format: output_format(format.width, format.height, format.fourcc)?,
-                shown,
-                exposure_us: f64::from(used.exposure.lines) * line_ns / 1000.0,
-                gain: used.exposure.gain * used.digital_gain,
-                frames: 1,
-                timestamp_ns: frame.timestamp_ns,
-            })
+        let (reply, enlarge) = self.wanted.take().unwrap();
+        let photo = Raw {
+            frame,
+            buffer,
+            format: raw,
+            used,
+            tuning: taken.tuning.cloned(),
+            line_ns: taken.line_ns,
+            shown: taken.shown,
         };
+        let data = self.tuning.clone().unwrap_or_default();
         self.lent = Some(frame.index);
-        self.worker = Some(thread::Builder::new().name("parfocal-photo".into()).spawn(move || reply(make()))?);
+        self.worker = Some(
+            thread::Builder::new().name("parfocal-photo".into()).spawn(move || reply(photo.develop(&data, enlarge)))?,
+        );
         Ok(())
+    }
+}
+
+/// A raw frame and all that a photo of it needs.
+pub(crate) struct Raw {
+    pub frame: Frame,
+    pub buffer: DmaBuf,
+    pub format: PixelFormat,
+    pub used: Processing,
+    pub tuning: Option<Tuning>,
+    pub line_ns: f64,
+    pub shown: Rect,
+}
+
+impl Raw {
+    /// `stock` is the manufacturer's tuning for this size.
+    pub fn develop(self, stock: &[u8], enlarge: bool) -> io::Result<Photo> {
+        let Self { frame, buffer, format: raw, used, tuning, line_ns, mut shown } = self;
+        let whole = Rect { left: 0, top: 0, width: raw.width, height: raw.height };
+        let settings = isp_settings(tuning.as_ref(), &used, line_ns, (whole, None));
+        let (mut developer, mut format) = Developer::open(stock, None, raw).map_err(io::Error::other)?;
+        if enlarge {
+            format = developer.enlarge().map_err(io::Error::other)?;
+            let Rect { left, top, width, height } = shown;
+            shown = Rect { left: 2 * left, top: 2 * top, width: 2 * width, height: 2 * height };
+        }
+        let picture = developer.make(&[(&buffer, settings)], Kind::Single).map_err(io::Error::other)?;
+        Ok(Photo {
+            picture: copy(&picture, format)?,
+            format: output_format(format.width, format.height, format.fourcc)?,
+            shown,
+            exposure_us: f64::from(used.exposure.lines) * line_ns / 1000.0,
+            gain: used.exposure.gain * used.digital_gain,
+            frames: 1,
+            enlarged: enlarge,
+            timestamp_ns: frame.timestamp_ns,
+        })
     }
 }
 
