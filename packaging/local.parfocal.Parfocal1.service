@@ -1,0 +1,4 @@
+[D-BUS Service]
+Name=local.parfocal.Parfocal1
+Exec=/usr/bin/parfocald
+SystemdService=parfocald.service

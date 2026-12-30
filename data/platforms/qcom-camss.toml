@@ -1,4 +1,4 @@
-# Qualcomm Snapdragon camera interfaces. opencam uses the image processor if the kernel
+# Qualcomm Snapdragon camera interfaces. parfocal uses the image processor if the kernel
 # driver offers it (the "pix" outputs with settings and statistics, not in mainline yet).
 # Otherwise it takes raw frames from the RDI outputs and processes them on the GPU.
 

@@ -3,5 +3,5 @@
 bit_depth = 10
 black_level = [64, 64, 64, 64]
 gain = { m0 = 0, c0 = 1024, m1 = -1, c1 = 1024 }
-# Measured on a Pixel 4a with `opencam-ctl measure-delays`.
+# Measured on a Pixel 4a with `parfocal-ctl measure-delays`.
 exposure_delay = 2

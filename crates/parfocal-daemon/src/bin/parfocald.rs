@@ -1,0 +1,353 @@
+//! The camera daemon. It publishes every camera that has a backend as a PipeWire node and
+//! opens the hardware only while an app uses it.
+
+use parfocal_3a::Tuning;
+use parfocal_daemon::{
+    largest, output_modes, CameraDescription, Daemon, Finished, Frontend, PipeWireFrontend, SharedDevice,
+    SoftIspCamera, StockTuning,
+};
+use parfocal_discovery::{BackendKind, Camera, MediaGraph, Monitor, Profiles, Roots};
+use parfocal_pipeline::camss;
+use parfocal_v4l2::MediaDevice;
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, HashMap, HashSet},
+    error::Error,
+    fs, io,
+    os::fd::{AsFd, AsRawFd, RawFd},
+    path::PathBuf,
+    process::ExitCode,
+    rc::Rc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant},
+};
+
+type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+const USAGE: &str = "usage: parfocald [--data DIR]\n\n--data DIR   profile directory (default /usr/share/parfocal)\n";
+
+fn main() -> ExitCode {
+    let mut data = PathBuf::from("/usr/share/parfocal");
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match (arg.as_str(), args.next()) {
+            ("--data", Some(dir)) => data = dir.into(),
+            _ => {
+                eprint!("{USAGE}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    match run(&data) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("parfocald: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[derive(PartialEq)]
+struct Published {
+    description: CameraDescription,
+    /// Media device, sensor, and the device nodes that this camera can use. They change
+    /// when a driver is loaded again.
+    hardware: (PathBuf, Camera, BTreeMap<u32, Option<PathBuf>>),
+}
+
+/// How many times to look again after one second when something is missing, because its
+/// driver can still be starting.
+const QUICK_LOOKS: u32 = 5;
+/// After that, look this often. Nothing reports that a login made the devices accessible.
+const SLOW: Duration = Duration::from_secs(10);
+
+/// One owner per media device, also across scans.
+type Devices = HashMap<PathBuf, Rc<SharedDevice>>;
+
+#[derive(Default)]
+struct Scan {
+    found: Vec<(Published, SoftIspCamera)>,
+    /// Media devices, or single cameras on them, that could not be read this time.
+    unknown: Vec<(PathBuf, Option<String>)>,
+    messages: Vec<String>,
+}
+
+fn find_cameras(profiles: &Profiles, devices: &mut Devices) -> Result<Scan> {
+    let roots = Roots::default();
+    let board = roots.board_compatible()?;
+    let mut scan = Scan::default();
+    for path in roots.nodes("media")? {
+        let graph = match MediaDevice::open(&path).map_err(Into::into).and_then(|m| MediaGraph::read(&roots, &path, &m))
+        {
+            Ok(graph) => Arc::new(graph),
+            // A device can disappear between listing and opening.
+            Err(e) => {
+                scan.messages.push(format!("{}: {e}", path.display()));
+                scan.unknown.push((path, None));
+                continue;
+            }
+        };
+        if profiles.bridge(&graph.bridge).map(|rule| rule.backend) != Some(BackendKind::QcomCamssRdi) {
+            continue;
+        }
+        let device = devices.entry(path.clone()).or_insert_with(|| SharedDevice::new(path.clone()));
+        for camera in graph.cameras() {
+            let resolved = profiles.resolve(&board, &graph, &camera);
+            // One bad file or sensor must not take the other cameras down.
+            let tuning = resolved.tuning.as_ref().and_then(|file| {
+                let text = fs::read_to_string(&file.path).map_err(|e| e.to_string());
+                text.and_then(|t| Tuning::parse(&t).map_err(|e| e.to_string()))
+                    .map_err(|e| scan.messages.push(format!("{}: {}: {e}", camera.id, file.path.display())))
+                    .ok()
+            });
+            let limits = camss::sizes(&graph, &camera).and_then(|s| Ok((s, camss::gain_codes(&graph, &camera)?)));
+            let (sizes, codes) = match limits {
+                Ok(limits) => limits,
+                // The device node can appear after the media device.
+                Err(e) => {
+                    scan.messages.push(format!("{}: {e}", camera.id));
+                    scan.unknown.push((path.clone(), Some(camera.id)));
+                    continue;
+                }
+            };
+            let modes = output_modes(&sizes);
+            let Some(area) = largest(&sizes).filter(|_| !modes.is_empty()) else {
+                scan.messages.push(format!("{}: no usable raw mode", camera.id));
+                continue;
+            };
+            let description = CameraDescription {
+                id: camera.id.clone(),
+                name: resolved.label.unwrap_or_else(|| graph.entities[&camera.sensor].name.clone()),
+                facing: resolved.facing,
+                rotation: resolved.rotation,
+                modes,
+                area,
+                autofocus: camera.lens.and(tuning.as_ref().and_then(|t| t.lens)).is_some(),
+                max_gain: tuning.as_ref().and_then(|t| t.gain.range(codes)).map_or(1, |r| r.1 as u32),
+                // The ISP exports coherent memory.
+                mappable: true,
+            };
+            let parts = graph.downstream(camera.sensor).into_iter().chain(camera.lens);
+            let nodes = parts.map(|id| (id, graph.entities.get(&id).and_then(|e| e.devnode.clone()))).collect();
+            let new = Published { description, hardware: (path.clone(), camera.clone(), nodes) };
+            let mut camera = SoftIspCamera::new(device.clone(), graph.clone(), camera, tuning, area);
+            camera.stock = resolved.tuning.map_or_else(StockTuning::default, |t| StockTuning::beside(&t.path));
+            scan.found.push((new, camera));
+        }
+    }
+    Ok(scan)
+}
+
+static STOP: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn stop(_: libc::c_int) {
+    STOP.store(true, Ordering::Relaxed);
+}
+
+fn run(data: &std::path::Path) -> Result<()> {
+    // Let the camera and torch owners clean up on shutdown.
+    for signal in [libc::SIGINT, libc::SIGTERM] {
+        // SAFETY: the handler only stores to a static atomic.
+        if unsafe { libc::signal(signal, stop as *const () as libc::sighandler_t) } == libc::SIG_ERR {
+            return Err(io::Error::last_os_error().into());
+        }
+    }
+    let profiles = Profiles::load(data)?;
+    // Listen before looking, so that no change is missed.
+    let monitor = Monitor::new()?;
+    let daemon = Rc::new(RefCell::new(Daemon::default()));
+    let handler = daemon.clone();
+    let mut frontend = PipeWireFrontend::new(move |event| handler.borrow_mut().handle(event))?;
+    #[cfg(feature = "dbus")]
+    let mut bus = parfocal_daemon::dbus::Bus::start(&profiles);
+    let mut cameras = Cameras::default();
+    let (mut look, mut looks) = (Some(Instant::now()), 0);
+    while !STOP.load(Ordering::Relaxed) {
+        if look.is_some_and(|at| at <= Instant::now()) {
+            let complete = cameras.update(&profiles, &daemon, &mut frontend)?;
+            looks += 1;
+            // The last parts of a new camera can come a moment after it.
+            look = match complete {
+                true if looks > 1 => None,
+                false if looks > QUICK_LOOKS => Some(Instant::now() + SLOW),
+                _ => Some(Instant::now() + Duration::from_secs(1)),
+            };
+        }
+        let published = &cameras.published;
+
+        let mut fds: Vec<RawFd> = vec![frontend.poll_fd().as_raw_fd(), monitor.as_fd().as_raw_fd()];
+        #[cfg(feature = "dbus")]
+        if let Some(bus) = &mut bus {
+            bus.publish(&mut daemon.borrow_mut(), published.iter().map(|p| &p.description));
+            fds.push(bus.poll_fd().as_raw_fd());
+        }
+        let mut streaming = false;
+        for Published { description: camera, .. } in published {
+            if let Some(stream) = daemon.borrow_mut().active(&camera.id) {
+                fds.extend(stream.poll_fds().map(|fd| fd.as_raw_fd()));
+                streaming = true;
+            }
+        }
+        // While streaming, wake up to notice stalled sensors and returned buffers.
+        wait(&fds, if streaming { 30 } else { 1000 })?;
+
+        #[cfg(feature = "dbus")]
+        if let Some(bus) = &mut bus {
+            bus.dispatch(&mut daemon.borrow_mut(), &frontend);
+        }
+        if let Err(e) = frontend.dispatch() {
+            eprintln!("parfocald: {e}");
+            #[cfg(feature = "dbus")]
+            if let (Some(bus), Some(id)) = (&mut bus, frontend.failed_camera()) {
+                bus.failed(id, &e.to_string());
+            }
+        }
+        if monitor.drain()? {
+            (look, looks) = (Some(Instant::now()), 0);
+        }
+        for Published { description: camera, .. } in published {
+            let done = daemon.borrow_mut().active(&camera.id).map(SoftIspCamera::process);
+            let result = match done {
+                Some(Ok(frames)) => frames.iter().try_for_each(|f| publish(&mut frontend, &camera.id, f)),
+                Some(Err(e)) => Err(e),
+                None => Ok(()),
+            };
+            let focus = daemon.borrow_mut().active(&camera.id).and_then(|c| c.status()).and_then(|s| s.focus_state);
+            frontend.set_focus_state(&camera.id, focus);
+            if let Err(e) = result {
+                eprintln!("parfocald: {}: {e}", camera.name);
+                #[cfg(feature = "dbus")]
+                if let Some(bus) = &mut bus {
+                    bus.failed(&camera.id, &e.to_string());
+                }
+                if let Err(e) = frontend.end_stream(&camera.id) {
+                    eprintln!("parfocald: {}: {e}", camera.name);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn publish(frontend: &mut PipeWireFrontend, id: &str, f: &Finished) -> io::Result<()> {
+    frontend.publish(id, f.buffer, f.sequence, f.timestamp_ns)
+}
+
+#[derive(Default)]
+struct Cameras {
+    published: Vec<Published>,
+    devices: Devices,
+    /// What the last scan complained about. A repeated scan prints only what is new.
+    complaints: HashSet<String>,
+}
+
+impl Cameras {
+    /// Compare the hardware with the published cameras, and add or remove the difference.
+    /// Returns false when something is missing that can work later.
+    fn update(
+        &mut self,
+        profiles: &Profiles,
+        daemon: &Rc<RefCell<Daemon<SoftIspCamera>>>,
+        frontend: &mut PipeWireFrontend,
+    ) -> Result<bool> {
+        let Scan { mut found, unknown, mut messages } = find_cameras(profiles, &mut self.devices)?;
+        let mut complete = unknown.is_empty();
+        let (keep, gone): (_, Vec<_>) =
+            self.published.drain(..).partition(|old| stays(old, found.iter().map(|(new, _)| new), &unknown));
+        self.published = keep;
+        for Published { description, .. } in gone {
+            println!("removed: {}", description.name);
+            frontend.remove_camera(&description.id)?;
+            // A driver rebind can change the device nodes under the same D-Bus object.
+            #[cfg(feature = "dbus")]
+            if let Some((_, replacement)) = found.iter_mut().find(|(new, _)| new.description == description) {
+                if let Some(old) = daemon.borrow_mut().camera(&description.id) {
+                    replacement.set_manual(old.manual());
+                }
+            }
+            daemon.borrow_mut().unregister(&description.id);
+        }
+        found.retain(|(new, _)| !self.published.contains(new));
+        for (new, stream) in found {
+            let Published { description: camera, .. } = &new;
+            let registered = daemon.borrow_mut().register(camera.id.clone(), vec![], stream);
+            if let Err(e) = registered {
+                messages.push(format!("{}: {e}", camera.id));
+                continue;
+            }
+            if let Err(e) = frontend.add_camera(camera.clone()) {
+                messages.push(format!("{}: {e}", camera.id));
+                daemon.borrow_mut().unregister(&camera.id);
+                complete = false;
+                continue;
+            }
+            println!("found: {} ({})", camera.name, camera.id);
+            self.published.push(new);
+        }
+        for message in messages.iter().filter(|m| !self.complaints.contains(*m)) {
+            eprintln!("parfocald: {message}");
+        }
+        self.complaints = messages.into_iter().collect();
+        Ok(complete)
+    }
+}
+
+/// Whether a published camera is still there. One that could not be read may only be busy or
+/// half-way through a change next to it, so apps keep it until a scan shows that it is gone.
+fn stays<'a>(
+    old: &Published,
+    mut found: impl Iterator<Item = &'a Published>,
+    unknown: &[(PathBuf, Option<String>)],
+) -> bool {
+    let (path, id) = (&old.hardware.0, &old.description.id);
+    found.any(|new| new == old) || unknown.iter().any(|(p, i)| p == path && i.as_ref().is_none_or(|i| i == id))
+}
+
+/// Wait until one of the descriptors is readable or the time is up.
+fn wait(fds: &[RawFd], timeout_ms: i32) -> io::Result<()> {
+    let mut list: Vec<_> = fds.iter().map(|&fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 }).collect();
+    // SAFETY: the array lives across the call and has the given length.
+    if unsafe { libc::poll(list.as_mut_ptr(), list.len() as _, timeout_ms) } < 0 {
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn published(id: &str, sensor: u32, node: &str) -> Published {
+        let camera = Camera { id: id.into(), sensor, csiphy: None, lens: None, flash: None };
+        let description = CameraDescription {
+            id: id.into(),
+            name: id.into(),
+            facing: None,
+            rotation: None,
+            modes: vec![],
+            area: (0, 0),
+            autofocus: false,
+            max_gain: 1,
+            mappable: true,
+        };
+        Published { description, hardware: ("/dev/media0".into(), camera, [(sensor, Some(node.into()))].into()) }
+    }
+
+    #[test]
+    fn a_failed_scan_removes_no_camera() {
+        let old = published("rear", 1, "/dev/v4l-subdev1");
+        let path = PathBuf::from("/dev/media0");
+        assert!(stays(&old, [&published("rear", 1, "/dev/v4l-subdev1")].into_iter(), &[]));
+        assert!(!stays(&old, [&published("rear", 1, "/dev/v4l-subdev7")].into_iter(), &[]));
+        assert!(!stays(&old, std::iter::empty(), &[]));
+        assert!(stays(&old, std::iter::empty(), &[(path.clone(), None)]));
+        assert!(stays(&old, std::iter::empty(), &[(path.clone(), Some("rear".into()))]));
+        assert!(!stays(&old, std::iter::empty(), &[(path, Some("front".into()))]));
+    }
+}

@@ -3,7 +3,7 @@
 bit_depth = 10
 black_level = [64, 64, 64, 64]
 gain = { m0 = 1, c0 = 0, m1 = 0, c1 = 256 }
-# Measured on a Galaxy A52 with `opencam-ctl measure-delays`.
+# Measured on a Galaxy A52 with `parfocal-ctl measure-delays`.
 exposure_delay = 3
 gain_delay = 3
 long_frame_delay = 2

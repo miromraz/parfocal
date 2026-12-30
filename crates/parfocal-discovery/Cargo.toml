@@ -1,0 +1,16 @@
+[package]
+name = "parfocal-discovery"
+description = "Media graph, device tree matching and platform profiles"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+libc.workspace = true
+parfocal-v4l2.workspace = true
+serde.workspace = true
+toml.workspace = true

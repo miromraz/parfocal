@@ -29,7 +29,7 @@ and a person answers for it.
   no `todo!()`. If a value is unknown, make it a field of the tuning or profile file and
   write in the README that nobody has measured it.
 - Give the source of register values and algorithms: a kernel file, a document, a measurement.
-  Name the licence if you ported code. opencam does not link to libcamera.
+  Name the licence if you ported code. parfocal does not link to libcamera.
 - Nothing that belongs to a manufacturer: no firmware, tuning files, `.tree` files or tables
   taken from them, also not in tests.
 - No pictures of people or homes. Numbers about a picture are enough in most cases.

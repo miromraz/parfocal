@@ -1,0 +1,279 @@
+use super::{Command, Requests};
+use crate::{pw, CameraDescription, Status};
+use parfocal_3a::Manual;
+use parfocal_discovery::Facing;
+use std::{borrow::Cow, collections::HashMap};
+use zbus::{
+    fdo::{self, Error::InvalidArgs},
+    object_server::{Interface, SignalEmitter},
+    zvariant::Value,
+};
+
+type Gains = (f64, f64, f64);
+type Mode = (String, u32, u32, u32, u32);
+
+pub(super) struct Camera {
+    pub incarnation: u64,
+    pub description: CameraDescription,
+    pub status: Option<Status>,
+    pub requests: Requests,
+    pub manual: Manual,
+}
+
+fn gains(rgb: Option<[f32; 3]>) -> Gains {
+    let [r, g, b] = rgb.unwrap_or_default().map(f64::from);
+    (r, g, b)
+}
+
+impl Camera {
+    fn apply(&mut self, manual: Manual) -> fdo::Result<()> {
+        if manual != self.manual {
+            self.requests.send(Command::Set(self.id().into(), self.incarnation, manual))?;
+            self.manual = manual;
+        }
+        Ok(())
+    }
+
+    /// Publish the new readings together, so clients see a consistent sample.
+    pub async fn update(&mut self, status: Option<Status>, emitter: &SignalEmitter<'_>) -> zbus::Result<()> {
+        let (active, exposure, gain, balance, focus) =
+            (self.active(), self.exposure_time(), self.gain(), self.white_balance(), self.focus_position());
+        self.status = status;
+        let mut changed = HashMap::new();
+        if self.active() != active {
+            changed.insert("Active", Value::from(self.active()));
+        }
+        if self.exposure_time() != exposure {
+            changed.insert("ExposureTime", Value::from(self.exposure_time()));
+        }
+        if self.gain() != gain {
+            changed.insert("Gain", Value::from(self.gain()));
+        }
+        if self.white_balance() != balance {
+            changed.insert("WhiteBalance", Value::from(self.white_balance()));
+        }
+        if self.focus_position() != focus {
+            changed.insert("FocusPosition", Value::from(self.focus_position()));
+        }
+        if !changed.is_empty() {
+            fdo::Properties::properties_changed(emitter, Self::name(), changed, Cow::Borrowed(&[])).await?;
+        }
+        Ok(())
+    }
+}
+
+#[zbus::interface(name = "local.parfocal.Parfocal1.Camera")]
+impl Camera {
+    #[zbus(property(emits_changed_signal = "const"))]
+    fn id(&self) -> &str {
+        &self.description.id
+    }
+
+    #[zbus(property(emits_changed_signal = "const"), name = "Name")]
+    fn label(&self) -> &str {
+        &self.description.name
+    }
+
+    #[zbus(property(emits_changed_signal = "const"))]
+    fn node_name(&self) -> String {
+        pw::node_name(self.id())
+    }
+
+    #[zbus(property(emits_changed_signal = "const"))]
+    fn facing(&self) -> &str {
+        match self.description.facing {
+            Some(Facing::Front) => "front",
+            Some(Facing::Back) => "back",
+            Some(Facing::External) => "external",
+            None => "unknown",
+        }
+    }
+
+    #[zbus(property(emits_changed_signal = "const"))]
+    fn rotation(&self) -> i32 {
+        self.description.rotation.map_or(-1, |r| r as i32)
+    }
+
+    #[zbus(property(emits_changed_signal = "const"))]
+    fn modes(&self) -> Vec<Mode> {
+        self.description
+            .modes
+            .iter()
+            .map(|m| (m.format.fourcc.to_string(), m.format.width, m.format.height, m.fps.0, m.fps.1))
+            .collect()
+    }
+
+    #[zbus(property)]
+    fn active(&self) -> bool {
+        self.status.is_some()
+    }
+
+    #[zbus(property)]
+    fn exposure_time(&self) -> f64 {
+        self.status.map_or(0.0, |s| s.exposure_us)
+    }
+
+    #[zbus(property)]
+    fn gain(&self) -> f64 {
+        self.status.map_or(0.0, |s| f64::from(s.gain))
+    }
+
+    #[zbus(property)]
+    fn white_balance(&self) -> Gains {
+        gains(self.status.map(|s| s.white_balance))
+    }
+
+    #[zbus(property)]
+    fn focus_position(&self) -> i32 {
+        self.status.and_then(|s| s.focus).unwrap_or(-1)
+    }
+
+    #[zbus(property)]
+    fn manual_exposure_time(&self) -> u32 {
+        self.manual.exposure_us.unwrap_or_default()
+    }
+
+    #[zbus(property)]
+    fn set_manual_exposure_time(&mut self, us: u32) -> fdo::Result<()> {
+        if us > 66_667 {
+            return Err(InvalidArgs("expected 0 (auto) or 1 to 66667 microseconds".into()));
+        }
+        self.apply(Manual { exposure_us: (us != 0).then_some(us), ..self.manual })
+    }
+
+    #[zbus(property)]
+    fn manual_gain(&self) -> f64 {
+        f64::from(self.manual.gain.unwrap_or_default())
+    }
+
+    #[zbus(property)]
+    fn set_manual_gain(&mut self, gain: f64) -> fdo::Result<()> {
+        if gain != 0.0 && !(1.0..=256.0).contains(&gain) {
+            return Err(InvalidArgs("expected 0 (auto) or gain from 1 to 256".into()));
+        }
+        self.apply(Manual { gain: (gain != 0.0).then_some(gain as f32), ..self.manual })
+    }
+
+    #[zbus(property)]
+    fn exposure_compensation(&self) -> f64 {
+        self.manual.exposure_compensation.into()
+    }
+
+    #[zbus(property)]
+    fn set_exposure_compensation(&mut self, stops: f64) -> fdo::Result<()> {
+        if !(-3.0..=3.0).contains(&stops) {
+            return Err(InvalidArgs("expected -3 to 3 stops".into()));
+        }
+        self.apply(Manual { exposure_compensation: stops as f32, ..self.manual })
+    }
+
+    #[zbus(property)]
+    fn manual_white_balance(&self) -> Gains {
+        gains(self.manual.white_balance)
+    }
+
+    #[zbus(property)]
+    fn set_manual_white_balance(&mut self, rgb: &Value<'_>) -> fdo::Result<()> {
+        // Check the whole signature before converting the structure to a tuple.
+        if rgb.value_signature() != <Gains as zbus::zvariant::Type>::SIGNATURE {
+            return Err(InvalidArgs("expected an RGB triple of doubles".into()));
+        }
+        let (r, g, b) = Gains::try_from(rgb).map_err(|e| InvalidArgs(e.to_string()))?;
+        let gains = [r, g, b];
+        let white_balance = if gains == [0.0; 3] {
+            None
+        } else if gains.iter().all(|v| (0.1..=8.0).contains(v)) {
+            Some(gains.map(|v| v as f32))
+        } else {
+            return Err(InvalidArgs("expected three zeros (auto) or RGB gains from 0.1 to 8".into()));
+        };
+        self.apply(Manual { white_balance, ..self.manual })
+    }
+
+    #[zbus(property)]
+    fn manual_focus_position(&self) -> i32 {
+        self.manual.focus.unwrap_or(-1)
+    }
+
+    #[zbus(property)]
+    fn set_manual_focus_position(&mut self, position: i32) -> fdo::Result<()> {
+        if !(-1..=65535).contains(&position) {
+            return Err(InvalidArgs("expected -1 (auto) or focus position from 0 to 65535".into()));
+        }
+        if position >= 0 && self.active() && self.focus_position() < 0 {
+            return Err(fdo::Error::NotSupported("fixed focus".into()));
+        }
+        self.apply(Manual { focus: (position >= 0).then_some(position), ..self.manual })
+    }
+
+    #[zbus(signal)]
+    pub async fn failed(emitter: &SignalEmitter<'_>, reason: &str) -> zbus::Result<()>;
+
+    fn trigger_autofocus(&self) -> fdo::Result<()> {
+        if !self.active() {
+            return Err(fdo::Error::Failed("camera is idle".into()));
+        }
+        if self.focus_position() < 0 {
+            return Err(fdo::Error::NotSupported("fixed focus".into()));
+        }
+        if self.manual.focus.is_some() {
+            return Err(fdo::Error::Failed("return focus to automatic first".into()));
+        }
+        self.requests.send(Command::Focus(self.id().into(), self.incarnation))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{os::unix::net::UnixDatagram, sync::mpsc};
+
+    #[test]
+    fn manual_controls_validate_before_queueing() {
+        let (commands, rx) = mpsc::sync_channel(16);
+        let (wake, _reader) = UnixDatagram::pair().unwrap();
+        let mut camera = Camera {
+            incarnation: 1,
+            description: super::super::tests::description(),
+            status: None,
+            requests: Requests { commands, wake: wake.into() },
+            manual: Manual::default(),
+        };
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -4.0, 257.0] {
+            assert!(camera.set_manual_gain(bad).is_err());
+            assert!(camera.set_exposure_compensation(bad).is_err());
+            assert!(camera.set_manual_white_balance(&(1.0, bad, 1.0).into()).is_err());
+        }
+        assert!(camera.set_manual_gain(0.5).is_err());
+        assert!(camera.set_exposure_compensation(3.1).is_err());
+        assert!(camera.set_manual_white_balance(&(0.0, 0.0, 1.0).into()).is_err());
+        assert!(camera.set_manual_exposure_time(66_668).is_err());
+        assert!(camera.set_manual_focus_position(-2).is_err());
+        assert!(camera.set_manual_focus_position(65536).is_err());
+        assert_eq!(camera.manual, Manual::default());
+        assert!(rx.try_recv().is_err());
+
+        camera.set_manual_exposure_time(66_667).unwrap();
+        camera.set_manual_gain(256.0).unwrap();
+        camera.set_exposure_compensation(-3.0).unwrap();
+        camera.set_manual_white_balance(&(0.1, 1.0, 8.0).into()).unwrap();
+        camera.set_manual_focus_position(0).unwrap();
+        assert_eq!(
+            camera.manual,
+            Manual {
+                exposure_us: Some(66_667),
+                gain: Some(256.0),
+                exposure_compensation: -3.0,
+                white_balance: Some([0.1, 1.0, 8.0]),
+                focus: Some(0),
+                ..Default::default()
+            }
+        );
+        camera.set_manual_exposure_time(0).unwrap();
+        camera.set_manual_gain(0.0).unwrap();
+        camera.set_manual_white_balance(&(0.0, 0.0, 0.0).into()).unwrap();
+        camera.set_manual_focus_position(-1).unwrap();
+        camera.set_exposure_compensation(0.0).unwrap();
+        assert_eq!(camera.manual, Manual::default());
+    }
+}

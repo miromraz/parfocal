@@ -1,4 +1,4 @@
-# Running opencamd
+# Running parfocald
 
 Use the user service on a desktop or phone. It publishes the cameras in the
 same PipeWire session as the apps and camera portal. Choose only one service
@@ -10,7 +10,7 @@ Build and stage the package from the workspace root with Rust 1.85 or newer.
 Cargo installs executables alone, so the make target also installs the profiles,
 units, activation file and device rules.
 
-    cargo build --locked --release -p opencam-daemon
+    cargo build --locked --release -p parfocal-daemon
     make -C packaging install SESSION_DBUS=1 DESTDIR="$PWD/stage"
 
 Use an empty staging directory. Set `SESSION_DBUS=1` only for a session
@@ -25,9 +25,9 @@ replug the devices to apply the rules. Logind gives the active seat access
 to video, subdevice, media and DRM render nodes.
 
 The torch needs separate permission because sysfs attributes have no seat
-ACL. `91-opencam-torch.rules` runs after both `72-feedbackd.rules` and
+ACL. `91-parfocal-torch.rules` runs after both `72-feedbackd.rules` and
 Debian's `90-feedbackd.rules`. LEDs marked for feedbackd stay with its
-group. For other LEDs the rule grants the `opencam-torch` group write
+group. For other LEDs the rule grants the `parfocal-torch` group write
 access only to `brightness` on `white:flash` and `white:torch`.
 After udev has settled, check the final group and mode with
 `ls -l /sys/class/leds/*/brightness` and membership with `id -nG`. Add only
@@ -36,10 +36,10 @@ This group permission continues while the seat is inactive.
 
 ## WirePlumber 0.5
 
-The libcamera monitor and opencamd can publish the same sensors twice.
+The libcamera monitor and parfocald can publish the same sensors twice.
 Both stacks also lock the media device, so opening one can prevent the
 other from starting. Close other camera users first. Save the following in
-`~/.config/wireplumber/wireplumber.conf.d/90-opencam.conf` for the default
+`~/.config/wireplumber/wireplumber.conf.d/90-parfocal.conf` for the default
 profile, or under `/etc/wireplumber/wireplumber.conf.d/` for the whole system.
 
 ```ini
@@ -58,20 +58,20 @@ of `main`. The feature names and profile inheritance are in WirePlumber
 
     systemctl --user daemon-reload
     systemctl --user restart wireplumber.service
-    systemctl --user enable --now opencamd.service
+    systemctl --user enable --now parfocald.service
 
 For a system-wide PipeWire appliance, use the system unit instead. The
 dynamic service user needs the `video` and `render` groups and access to
 `/run/pipewire/pipewire-0`. Set `PIPEWIRE_RUNTIME_DIR` and adjust supplementary
 groups in a unit override if the server uses another directory or socket
-group. Run `systemctl enable --now opencamd.service` after installing the
+group. Run `systemctl enable --now parfocald.service` after installing the
 system-wide WirePlumber fragment and restarting that instance. The appliance
 publishes video without a desktop bus. It exposes no system-bus controls.
 
 ## Session D-Bus API
 
-The service and root interface are `local.opencam.OpenCam1` at
-`/local/opencam/OpenCam1`. The local prefix avoids claiming a public domain.
+The service and root interface are `local.parfocal.Parfocal1` at
+`/local/parfocal/Parfocal1`. The local prefix avoids claiming a public domain.
 Session clients can control all published cameras and the torch. The
 activation file starts the same user unit. Neither a missing session bus nor
 a busy name prevents capture. The daemon retries and republishes cameras
@@ -81,11 +81,11 @@ Subscribe to ObjectManager's `InterfacesAdded` and `InterfacesRemoved`
 before calling `GetManagedObjects`. The first list can be empty during
 activation. Track objects by path and enumerate again on a new name owner.
 
-    service=local.opencam.OpenCam1
-    root=/local/opencam/OpenCam1
+    service=local.parfocal.Parfocal1
+    root=/local/parfocal/Parfocal1
     busctl --user call "$service" "$root" org.freedesktop.DBus.ObjectManager GetManagedObjects
 
-Each child implements `local.opencam.OpenCam1.Camera`. Use the returned
+Each child implements `local.parfocal.Parfocal1.Camera`. Use the returned
 object path for controls, `Id` for preferences, and `NodeName` to select the
 PipeWire source. `Name` is the display label. `Facing` is front, back, external
 or unknown. `Rotation` is the mounting angle in degrees or −1 if unknown.
@@ -124,9 +124,9 @@ The root has two writable properties.
 * `Torch` (d) controls the board's profiled flash LED from 0 (off) to 1
   (maximum). Reads and writes report an error if it is missing or inaccessible.
   Bus loss and normal shutdown, including SIGTERM and SIGINT, turn off
-  a torch lit by opencamd. There is no cleanup after SIGKILL or a power failure.
+  a torch lit by parfocald. There is no cleanup after SIGKILL or a power failure.
 
-`cargo test -p opencam-daemon --lib dbus` needs `dbus-daemon`. It starts a
+`cargo test -p parfocal-daemon --lib dbus` needs `dbus-daemon`. It starts a
 private bus and uses a fake camera. It never switches on a torch.
 
 AI assistance was used for this implementation, packaging and testing.

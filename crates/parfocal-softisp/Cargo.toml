@@ -1,0 +1,20 @@
+[package]
+name = "parfocal-softisp"
+description = "Vulkan image processing for packed Bayer frames"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ash.workspace = true
+libc.workspace = true
+parfocal-3a.workspace = true
+parfocal-v4l2.workspace = true
+
+[dev-dependencies]
+serde.workspace = true
+toml.workspace = true

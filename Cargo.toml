@@ -13,11 +13,11 @@ ash = "0.38"
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 toml = { version = "0.8", default-features = false, features = ["parse"] }
-opencam-v4l2 = { path = "crates/opencam-v4l2" }
-opencam-discovery = { path = "crates/opencam-discovery" }
-opencam-pipeline = { path = "crates/opencam-pipeline" }
-opencam-softisp = { path = "crates/opencam-softisp" }
-opencam-3a = { path = "crates/opencam-3a" }
+parfocal-v4l2 = { path = "crates/parfocal-v4l2" }
+parfocal-discovery = { path = "crates/parfocal-discovery" }
+parfocal-pipeline = { path = "crates/parfocal-pipeline" }
+parfocal-softisp = { path = "crates/parfocal-softisp" }
+parfocal-3a = { path = "crates/parfocal-3a" }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

@@ -1,9 +1,9 @@
-# opencam
+# parfocal
 
 A camera stack for phones and embedded boards that run mainline Linux. It talks to the
 kernel's Media Controller and V4L2 interfaces directly and does not use libcamera.
 
-**Status, 29 December 2026:** the daemon `opencamd` gives the cameras of a Pixel 4a and a
+**Status, 29 December 2026:** the daemon `parfocald` gives the cameras of a Pixel 4a and a
 Galaxy A52 4G to apps through PipeWire. On the A52 it has replaced libcamera for desktop apps:
 GNOME Snapshot takes photos and records 1080p video with sound from four cameras at about
 30 frames per second. On the Pixel, Snapshot 51 streamed from it in a test.
@@ -28,27 +28,27 @@ was tested in daylight yet. No package exists. AI assistants wrote most of the c
 ## Try it
 
     cargo build --release
-    sudo target/release/opencam-ctl --data data list
-    sudo target/release/opencam-ctl dump-graph
+    sudo target/release/parfocal-ctl --data data list
+    sudo target/release/parfocal-ctl dump-graph
 
 `list` shows each camera with the backend, profile and tuning file it matched. `dump-graph`
 shows every entity and link, the active formats of the subdevices and the sensor modes. Both
 only read. The user at the screen usually does not need `sudo`, see
 [packaging](packaging/README.md).
 
-    target/release/opencamd --data data
+    target/release/parfocald --data data
 
 This publishes the cameras in your PipeWire session until you stop it. Then open Snapshot,
 or run `gst-launch-1.0 pipewiresrc ! videoconvert ! autovideosink`.
 [packaging](packaging/README.md) has the systemd service, the device rules, the D-Bus
 interface and how to stop WirePlumber from publishing the same cameras through libcamera.
 
-    sudo target/release/opencam-ctl --data data capture-raw --device "Main Camera" --frames 5 --out raw
+    sudo target/release/parfocal-ctl --data data capture-raw --device "Main Camera" --frames 5 --out raw
 
 This saves each frame as the sensor sent it (`.bin`), its settings (`.toml`) and a `.dng`
 for raw converters. It reports the time, sequence number and lost frames. `--device` takes
 a label or id from `list`. `--full` uses the largest sensor mode. Exposure and gain stay
-where the driver has them unless you set them, see `opencam-ctl --help`. The driver shortens
+where the driver has them unless you set them, see `parfocal-ctl --help`. The driver shortens
 an exposure that does not fit into the frame time, and choosing the sensor mode can already
 do that.
 
@@ -61,7 +61,7 @@ The `.dng` has no colour matrix, because none has been measured. Colours will lo
 | Google Pixel 4a | 7.4.0-sm7150-sunfish-review17 | Both cameras, also at the same time |
 | Samsung Galaxy A52 4G | 7.4.0-sm7125-a52q-review27, review32 and review33 | All five cameras, two of them at the same time |
 
-On 29 December 2026 `opencamd` delivered every frame that the sensors sent in runs of 25 to
+On 29 December 2026 `parfocald` delivered every frame that the sensors sent in runs of 25 to
 130 frames, at 1280x720 and 1920x1080. It used 7 to 8% of one processor core. The GPU needed
 6 to 29 ms per 1280x720 picture. All camera devices were closed 0.1 seconds after the last
 app stopped.
@@ -84,7 +84,7 @@ Known limits:
   stands still until it opens the camera again. GStreamer's `pipewiresrc` has
   `on-disconnect=error` for this, and D-Bus clients get a `Failed` signal.
 - In the dark the frame rate drops to 15 per second, also for apps that asked for 30.
-- opencam and libcamera cannot use the same phone's cameras at the same time. Whichever comes
+- parfocal and libcamera cannot use the same phone's cameras at the same time. Whichever comes
   second gets an error.
 - Plasma Camera 26.08 uses libcamera directly and does not see PipeWire cameras.
 
@@ -92,12 +92,12 @@ Known limits:
 
 | Crate | Purpose |
 |-|-|
-| `opencam-v4l2` | Safe wrappers for the media, subdevice, video, DMA-BUF and request ioctls |
-| `opencam-discovery` | Media graph, device tree matching, profiles, hotplug events |
-| `opencam-pipeline` | `PipelineBackend` and `HardwareIspBackend` traits, the Qualcomm CAMSS backend and its Titan 170 image processor |
-| `opencam-softisp` | `SoftIsp` trait and its Vulkan compute implementation |
-| `opencam-3a` | Exposure, white balance and focus control, tuning file format |
-| `opencam-daemon` | `opencamd` with its PipeWire and D-Bus sides, and `opencam-ctl` |
+| `parfocal-v4l2` | Safe wrappers for the media, subdevice, video, DMA-BUF and request ioctls |
+| `parfocal-discovery` | Media graph, device tree matching, profiles, hotplug events |
+| `parfocal-pipeline` | `PipelineBackend` and `HardwareIspBackend` traits, the Qualcomm CAMSS backend and its Titan 170 image processor |
+| `parfocal-softisp` | `SoftIsp` trait and its Vulkan compute implementation |
+| `parfocal-3a` | Exposure, white balance and focus control, tuning file format |
+| `parfocal-daemon` | `parfocald` with its PipeWire and D-Bus sides, and `parfocal-ctl` |
 
 ## Profiles
 
@@ -124,19 +124,19 @@ a wrong value.
 ## Stock tuning
 
 Android's camera software computes the settings of the Titan 170 image processors from tables
-that the manufacturer made for each camera. `opencam-pipeline/src/stock` does the same
+that the manufacturer made for each camera. `parfocal-pipeline/src/stock` does the same
 calculation. It gives the same values as libcamera's port of it in a private fork, bit for bit,
 in all 29,600 recorded cases. That port was checked against recordings of the original.
 
 The tables belong to the manufacturer and are not in this repository. Owners can export them
-from their own phone into a `.tree` file. opencam looks for it next to the sensor's tuning file:
+from their own phone into a `.tree` file. parfocal looks for it next to the sensor's tuning file:
 `samsung,s5kgw1p.tree`, `samsung,s5kgw1p-video.tree` for recordings and
 `samsung,s5kgw1p-photo.tree` for photos. The tool for the export
-is not published yet. Without the file, opencam sets up the first processor (IFE) itself and
+is not published yet. Without the file, parfocal sets up the first processor (IFE) itself and
 leaves out the second (IPE).
 
 A tuning file can also have an `[exposure]` plan: how time and gain take turns, and how bright
-the picture should be in which light. Android trades noise for sharper motion there, so opencam
+the picture should be in which light. Android trades noise for sharper motion there, so parfocal
 follows the plan only while the noise filters run.
 
 In a dark room at 720p, fine noise in the flattest parts of the picture was 0.1 to 1.6 with
@@ -151,32 +151,32 @@ frames, HDR, and straightening the ultra-wide camera's lines. No picture was com
   SM7125 uses `qcom,sc7180-camss`. The `qcom,sc7180-camss` and `qcom,sm7150-camss` drivers
   are in the phone kernels, and our October 2026 mainline checkout has neither.
 - `lens-focus` on the sensor node. Without it or without a `lens` range in the tuning file,
-  opencam treats the camera as fixed focus.
+  parfocal treats the camera as fixed focus.
 - `orientation` and `rotation` on the sensor node.
 - For settings that apply to an exact frame: Request API support in the capture driver.
   CAMSS reports none on either phone, so settings are written directly to the sensor.
 
 Not measured yet: colour matrices and lens shading for every sensor, the control delays of the
 IMX363 and the gain delay of the IMX355. The files in `data/tuning/` leave them out. A missing
-delay counts as two frames. `opencam-ctl measure-delays --device Rear` measures it and needs a
+delay counts as two frames. `parfocal-ctl measure-delays --device Rear` measures it and needs a
 bright, steady scene.
 
 ## Tests
 
 `cargo test` needs no camera. It runs discovery on media graphs recorded from both phones. The
 image tests need a Vulkan driver, for which Mesa's lavapipe is enough, and the D-Bus tests need
-`dbus-daemon`. To add a device, record its graph with `opencam-ctl dump-graph --raw`.
+`dbus-daemon`. To add a device, record its graph with `parfocal-ctl dump-graph --raw`.
 
-`crates/opencam-daemon/tests/pipewire.sh` checks the PipeWire side with a test source instead
+`crates/parfocal-daemon/tests/pipewire.sh` checks the PipeWire side with a test source instead
 of a camera.
 
-`crates/opencam-v4l2/tests/vm/run.sh` runs the remaining tests in a VM on the kernel's
+`crates/parfocal-v4l2/tests/vm/run.sh` runs the remaining tests in a VM on the kernel's
 `vivid` and `vimc` drivers. They cover streaming, DMA-BUF export, requests, links and hotplug.
 
-The `tests/hardware.rs` programs of `opencam-pipeline` and `opencam-daemon` run on a phone. They
+The `tests/hardware.rs` programs of `parfocal-pipeline` and `parfocal-daemon` run on a phone. They
 start the cameras, alone and together, and check for lost frames and for a clean restart.
 
-`crates/opencam-v4l2/src/abi.rs` is generated. Run `regen-abi.sh` after changing `abi.h`.
+`crates/parfocal-v4l2/src/abi.rs` is generated. Run `regen-abi.sh` after changing `abi.h`.
 
 ## Contributing
 

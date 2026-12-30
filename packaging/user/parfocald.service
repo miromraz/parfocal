@@ -1,0 +1,17 @@
+[Unit]
+Description=Parfocal camera sources
+Wants=pipewire.service
+After=pipewire.service
+
+[Service]
+ExecStart=/usr/bin/parfocald
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+LockPersonality=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+
+[Install]
+WantedBy=default.target
