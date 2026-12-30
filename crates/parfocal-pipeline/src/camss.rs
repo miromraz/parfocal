@@ -232,8 +232,9 @@ pub struct CamssBackend {
     phase: bool,
 }
 
-/// Frames for the image processor to fill, while a second one works on others.
-const INPUTS: u32 = 5;
+/// Frames for the image processor to fill, while a second one works on others. That one also makes
+/// the photos beside a recording in 4K, and with 5 the first one ran out of frames meanwhile.
+const INPUTS: u32 = 7;
 /// Photos are large. One is in the works, and the GPU has the others.
 const PHOTOS: u32 = 3;
 
