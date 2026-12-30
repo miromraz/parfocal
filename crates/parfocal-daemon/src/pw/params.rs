@@ -159,6 +159,12 @@ pub(super) fn pods(bytes: &[Vec<u8>]) -> io::Result<Vec<&Pod>> {
     bytes.iter().map(|b| Pod::from_bytes(b).ok_or_else(invalid)).collect()
 }
 
+/// Whether clients can map pictures of this mode. Only video encoders get enlarged ones: apps
+/// would take the largest size for photos, although a smaller one shows more.
+fn maps(camera: &CameraDescription, mode: Mode) -> bool {
+    camera.mappable && mode.format.width <= camera.area.0 && mode.format.height <= camera.area.1
+}
+
 pub(super) fn formats(camera: &CameraDescription) -> io::Result<Vec<Vec<u8>>> {
     if camera.modes.is_empty() || !matches!(camera.rotation, None | Some(0 | 90 | 180 | 270)) {
         return Err(invalid());
@@ -168,7 +174,7 @@ pub(super) fn formats(camera: &CameraDescription) -> io::Result<Vec<Vec<u8>>> {
     let mut result = Vec::new();
     for mode in modes {
         result.push(Choice { mode, dma: true }.format()?);
-        if camera.mappable {
+        if maps(camera, mode) {
             result.push(Choice { mode, dma: false }.format()?);
         }
     }
@@ -182,7 +188,7 @@ pub(super) fn parse(camera: &CameraDescription, pod: &Pod) -> io::Result<Choice>
     let mut info = VideoInfoRaw::new();
     info.parse(pod).map_err(|_| invalid())?;
     let dma = info.flags().contains(VideoFlags::MODIFIER);
-    if info.modifier() != 0 || (!dma && !camera.mappable) {
+    if info.modifier() != 0 {
         return Err(invalid());
     }
     let rate = info.framerate();
@@ -193,6 +199,7 @@ pub(super) fn parse(camera: &CameraDescription, pod: &Pod) -> io::Result<Choice>
             && mode.format.height == info.size().height
             && rate.denom != 0
             && mode.fps.0 as u64 * rate.denom as u64 == mode.fps.1 as u64 * rate.num as u64
+            && (dma || maps(camera, mode))
         {
             return Ok(choice);
         }
@@ -251,6 +258,15 @@ pub(super) mod tests {
                 }
             }
         }
+    }
+    #[test]
+    fn enlarged_pictures_are_for_encoders() {
+        let mut camera = camera();
+        let bytes = formats(&camera).unwrap();
+        camera.area = (120, 64);
+        assert_eq!(formats(&camera).unwrap().len(), 4);
+        let accepted = pods(&bytes).unwrap().into_iter().filter_map(|pod| parse(&camera, pod).ok());
+        assert_eq!(accepted.map(|choice| choice.dma).collect::<Vec<_>>(), [true; 4]);
     }
     #[test]
     fn reject_unadvertised_rate_or_transport() {
