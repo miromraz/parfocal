@@ -3,6 +3,7 @@
 
 use super::{
     block::Block,
+    bps::Grid,
     colour::{cc13, gamma15},
     maths::{blend, blend_rows, pair_of, require},
     Refused, Result, Shot, Tree,
@@ -15,8 +16,10 @@ const COLOURS: usize = 4;
 /// Points of a linearization curve: eight inputs, then nine outputs.
 pub(super) const CURVE: usize = 17;
 
-/// All blocks but crop, focus windows and lens shading. `readout` is the size of the
-/// sensor's image. Without the second processor, `alone`, its colours and tones go in here.
+pub const LENS_SHADING: u16 = 0x8004;
+
+/// All blocks but crop and focus windows. Without lens shading, if the tuning has none.
+/// `readout` is the size of the sensor's image. Without the second processor, `alone`, its colours and tones go in here.
 pub fn ife(tree: &Tree, shot: &Shot, alone: bool, readout: (u32, u32)) -> Result<Vec<Vec<u8>>> {
     let ife = tree.get("ife")?;
     let gain = f64::from(shot.gain as f32);
@@ -33,6 +36,18 @@ pub fn ife(tree: &Tree, shot: &Shot, alone: bool, readout: (u32, u32)) -> Result
     let by_lux = levels.item(0)?.member("lux").is_some();
     let level = if by_lux { blend_rows(levels, "lux", shot.lux) } else { blend_rows(levels, "gain", gain) }?;
     let (black, black_block) = black_level(&level)?;
+
+    if ife.member("lsc").is_some() {
+        let [width, height] = [readout.0, readout.1].map(i64::from);
+        let whole = ife.get("size")?;
+        let whole = [whole.item(0)?.number()? as i64, whole.item(1)?.number()? as i64];
+        let grid = Grid::of([width, height])?;
+        // The sensor can also join pixels in place of reading fewer.
+        let gains = grid.shading(ife, shot.lux, cct, whole, if whole[0] >= 2 * width { 2 } else { 1 })?;
+        let place = [grid.part, grid.start].concat().into_iter().map(|v| v as u16);
+        let block = Block::new(LENS_SHADING).words(place).words([grid.level as u16, 0, 0, 0]);
+        blocks.push(block.words(gains.into_iter().map(|v| v as u16)).finish(1792));
+    }
 
     let radii = ife.member("anchors").map_or(Ok(vec![0.0, 0.4, 0.6, 0.8, 1.0]), Tree::numbers)?;
     blocks.push(noise(&by_contrast(ife.get("abf")?, shot.contrast, "gain", gain)?, black, readout, &radii)?);
@@ -314,26 +329,40 @@ fn noise(region: &[f64], black: u16, readout: (u32, u32), radii: &[f64]) -> Resu
 
 #[cfg(test)]
 mod tests {
-    use super::super::{recorded::check, Shot};
+    use super::super::{
+        recorded::{check, stock},
+        Result, Shot, Tree,
+    };
 
     #[test]
     #[ignore = "needs recordings, see the module stock"]
     fn matches_the_recordings() {
         check("ife", || {
             |tree, input| {
-                let shot = Shot {
-                    gain: input[0],
-                    lux: input[1],
-                    temperature_k: input[2],
-                    contrast: input[3],
-                    digital_gain: input[4],
-                    white_balance: [input[6], input[7], input[8]],
-                };
-                let blocks = super::ife(tree, &shot, input[9] == 1.0, (input[10] as u32, input[11] as u32))?;
+                let blocks = run(tree, input)?;
                 let size = blocks.iter().map(Vec::len).sum::<usize>() as u32;
                 let words = blocks.concat().chunks(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
                 Ok([vec![1, size], words].concat())
             }
         });
+    }
+
+    #[test]
+    #[ignore = "needs recordings, see the module stock"]
+    fn matches_the_original() {
+        let kind = |block: &[u8]| u16::from_le_bytes([block[0], block[1]]).into();
+        stock("ife", || move |tree, input| Ok(run(tree, input)?.into_iter().map(|b| (kind(&b), b)).collect()));
+    }
+
+    fn run(tree: &Tree, input: &[f64]) -> Result<Vec<Vec<u8>>> {
+        let shot = Shot {
+            gain: input[0],
+            lux: input[1],
+            temperature_k: input[2],
+            contrast: input[3],
+            digital_gain: input[4],
+            white_balance: [input[6], input[7], input[8]],
+        };
+        super::ife(tree, &shot, input[9] == 1.0, (input[10] as u32, input[11] as u32))
     }
 }

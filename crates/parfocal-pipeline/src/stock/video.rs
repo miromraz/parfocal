@@ -5,7 +5,8 @@ use super::{
     asf::asf30,
     colour::{cc13, cs20, exactly, gamma15, tdl10},
     ltm::{Ltm13, Tables},
-    motion::{ica2_lut, Motion},
+    motion::{ica2_lut, Motion, Moved},
+    still::grain,
     tf::{tf10, Tf10, TfJob},
     Picture, Result, Shot, Tree,
 };
@@ -38,12 +39,12 @@ const TF_DC_PARAMS: u32 = BASE + 23;
 const TF_DC_REGS: u32 = BASE + 24;
 const ICA2_LUT: u32 = BASE + 25;
 
-/// Every stage but the one that adds grain.
+/// Every stage but the one that adds grain, for a tuning that does not say.
 const ALL_STAGES: u32 = 0x3ff;
 /// Sizes of the picture that the program filters: 1/1, 1/4 and 1/16.
 const PASSES: usize = 3;
-/// The tone mapping starts without a past for this many frames.
-const NO_PAST: u32 = 4;
+/// The stage that adds grain. Some tunings hide what the noise filters leave behind it.
+const GRAIN: u32 = 1 << 10;
 /// Smaller changes of the light do not count.
 const SAME: f64 = 1e-9;
 
@@ -56,6 +57,9 @@ pub struct Video {
     picture: Picture,
     gamma: Vec<f64>,
     frames: u32,
+    /// The tone mapping starts without a past for this many frames, until the first measured
+    /// light. It is one more at 60 frames per second, which we do not offer.
+    no_past: u32,
     /// What `held` was calculated for, and whether that had a frame to compare with.
     held_for: Option<([f32; 4], bool)>,
     held: Controls,
@@ -72,6 +76,7 @@ impl Video {
             tree,
             picture: Picture { width, height, passes: PASSES },
             frames: 0,
+            no_past: 4,
             held_for: None,
             held: vec![],
             lux: 0.0,
@@ -88,28 +93,38 @@ impl Video {
         let vectors = vectors.filter(|_| self.frames > 1);
         let video = (self.picture.width, self.picture.height) == (1920, 1088);
         let moved = self.motion.step(vectors, self.frames, video)?;
+        self.moved(id, shot, &moved, vectors.is_some())
+    }
 
+    /// `compared`: there is a frame before, from which `moved` starts.
+    fn moved(&mut self, id: u32, shot: &Shot, moved: &Moved, compared: bool) -> Result<Controls> {
         // The original calculates again only when one of these changes.
-        let light = [shot.contrast, shot.gain, shot.lux, shot.temperature_k].map(|v| v as f32);
-        let previous_lux = if self.frames <= NO_PAST { shot.lux } else { self.lux };
+        let light = [shot.gain, shot.lux, shot.temperature_k, shot.contrast].map(|v| v as f32);
+        let previous_lux = if self.frames <= self.no_past { shot.lux } else { self.lux };
         self.lux = shot.lux;
-        let same = |old: [f32; 4]| light.iter().zip(old).all(|(new, old)| f64::from(new - old).abs() < SAME);
+        let same = |old: &[f32]| light.iter().zip(old).all(|(new, old)| f64::from(new - old).abs() < SAME);
         // After a failure, start over with the next frame.
-        let (steady, compared) = self.held_for.take().map_or((false, None), |(old, c)| (same(old), Some(c)));
-        if !steady || compared != Some(vectors.is_some()) {
-            let mut new = self.calculate(id, shot, previous_lux, moved.confidence, vectors.is_some())?;
-            // Whether there is a frame to compare with makes no difference to this filter.
-            // It keeps the noise of the frame that it was calculated for.
-            if steady {
-                for (new, old) in new.iter_mut().zip(&self.held) {
-                    if [ANR_PARAMS, ANR_REGS, ANR_DC_PARAMS, ANR_DC_REGS].contains(&new.0) {
-                        new.1.clone_from(&old.1);
-                    }
+        let (steady, steady_grain, before) = match self.held_for.take() {
+            // The contrast makes no difference to the grain.
+            Some((old, compared)) => (same(&old), same(&old[..3]), Some(compared)),
+            None => (false, false, None),
+        };
+        if !steady || before != Some(compared) {
+            let mut new = self.calculate(id, shot, previous_lux, moved.confidence, compared)?;
+            // Whether there is a frame to compare with makes no difference to these two. They
+            // keep the noise of the frame that they were calculated for.
+            for (new, old) in new.iter_mut().zip(&self.held) {
+                if match new.0 {
+                    ANR_PARAMS | ANR_REGS | ANR_DC_PARAMS | ANR_DC_REGS => steady,
+                    GRA => steady_grain,
+                    _ => false,
+                } {
+                    new.1.clone_from(&old.1);
                 }
             }
             self.held = new;
         }
-        self.held_for = Some((light, vectors.is_some()));
+        self.held_for = Some((light, compared));
 
         let mut controls = self.held.clone();
         controls.push((ICA2_LUT, bytes(&ica2_lut(&moved.transform, self.picture)?)));
@@ -129,9 +144,11 @@ impl Video {
         let time = tf10(tree.get("tf10")?, gain, lux, contrast, confidence, compared, picture, TfJob::default())?;
         let tones = self.tones.calculate(tree.get("ltm13")?, &self.gamma, lux, contrast, previous_lux)?;
 
-        let mut controls = common(tree, shot, picture, id, given::<102>(tree, "gra")?, &time, &tones)?;
+        let stages = tree.member("stages").map_or(Ok(ALL_STAGES.into()), Tree::number)? as u32;
+        let grain = if stages & GRAIN == 0 { given::<102>(tree, "gra")? } else { grain(tree.get("grain")?, gain, id)? };
+        let mut controls = common(tree, shot, picture, id, grain, &time, &tones)?;
         controls.extend([
-            (STAGES, bytes(&[ALL_STAGES])),
+            (STAGES, bytes(&[stages])),
             (TF_DC_PARAMS, bytes(&time.iq[86..86 * 3])),
             (TF_DC_REGS, bytes(&time.regs[1..3].concat())),
         ]);
@@ -201,7 +218,36 @@ pub(super) fn bytes(numbers: &[u32]) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::{super::recorded::check, *};
+    use super::{
+        super::{
+            motion::IDENTITY,
+            recorded::{check, stock},
+        },
+        *,
+    };
+
+    #[test]
+    #[ignore = "needs recordings, see the module stock"]
+    fn matches_the_original() {
+        stock("video", || {
+            let mut stream: Option<Video> = None;
+            move |tree, input| {
+                let [width, height, id, lux, temperature_k, gain, contrast, compared, confidence, no_past] =
+                    input.try_into().unwrap();
+                let white_balance = [1.0; 3];
+                let shot = Shot { gain, lux, temperature_k, contrast, digital_gain: 1.0, white_balance };
+                let stream = match &mut stream {
+                    Some(stream) => stream,
+                    none => none.insert(Video::new(tree.clone(), (width as u32, height as u32))?),
+                };
+                stream.frames += 1;
+                stream.no_past = no_past as u32;
+                // The recordings lack the motion. See the tool that made this test's data.
+                let moved = Moved { confidence: confidence as u32, transform: IDENTITY };
+                stream.moved(id as u32, &shot, &moved, compared == 1.0)
+            }
+        });
+    }
 
     #[test]
     #[ignore = "needs recordings, see the module stock"]
