@@ -5,7 +5,11 @@
 //! are those of the driver's `qcom-camss-config.h`, version 1.
 
 use crate::{
-    stock::{block::Block, ife::ife, temperature, Shot, Tree},
+    stock::{
+        block::Block,
+        ife::{ife, LENS_SHADING},
+        temperature, Shot, Tree,
+    },
     Error, IspSettings, Result,
 };
 use parfocal_3a::{light_index, FrameStats, LensShading};
@@ -117,11 +121,16 @@ impl Titan170 {
             return Ok(());
         }
         let shot = shot(settings);
-        let mut blocks = common(settings, &windows, self.readout, self.view);
+        let mut blocks = common(&windows);
         blocks.extend(match &self.stock {
             Some(stock) => ife(&stock.tree, &shot, stock.alone, self.readout)?,
             None => encode(settings),
         });
+        // The manufacturer's tuning can have its own, which changes with the light.
+        let shaded = blocks.iter().any(|block| block.starts_with(&LENS_SHADING.to_le_bytes()));
+        if let Some(shading) = settings.lens_shading.filter(|_| !shaded) {
+            blocks.push(mesh(shading, self.readout, self.view));
+        }
         let changed: Vec<&Vec<u8>> = blocks.iter().filter(|b| !self.sent.contains(b)).collect();
         if !changed.is_empty() && self.settings.send(&container(&changed))? {
             self.pending = Some((windows, shot));
@@ -273,8 +282,8 @@ pub(crate) fn shot(s: &IspSettings) -> Shot {
     }
 }
 
-/// What to show and to measure, and the lens's shading.
-fn common(s: &IspSettings, windows: &Windows, readout: (u32, u32), view: [f32; 4]) -> Vec<Vec<u8>> {
+/// What to show and to measure.
+fn common(windows: &Windows) -> Vec<Vec<u8>> {
     let rect = |r: Rect| [r.left as u16, r.top as u16, r.width as u16, r.height as u16];
     let cell = (windows.focus.width / FOCUS_GRID, windows.focus.height / FOCUS_GRID);
     let cells = (0..FOCUS_GRID * FOCUS_GRID).flat_map(|i| {
@@ -282,15 +291,10 @@ fn common(s: &IspSettings, windows: &Windows, readout: (u32, u32), view: [f32; 4
         let (left, top) = (windows.focus.left + column * cell.0 as i32, windows.focus.top + row * cell.1 as i32);
         rect(Rect { left, top, width: cell.0, height: cell.1 })
     });
-    let mut blocks = vec![
+    vec![
         Block::new(0x800b).words(rect(windows.crop)).finish(16),
         Block::new(0x800a).words(cells).longs(FOCUS_FILTER).finish(256),
-    ];
-
-    if let Some(shading) = s.lens_shading {
-        blocks.push(mesh(shading, readout, view));
-    }
-    blocks
+    ]
 }
 
 /// The blocks that make the picture without the manufacturer's tuning. The hardware counts
@@ -354,7 +358,7 @@ fn mesh(shading: &LensShading, readout: (u32, u32), view: [f32; 4]) -> Vec<u8> {
         })
     });
     let geometry = [part_x, part_y, offset_x, offset_y].map(|v| v as u16);
-    Block::new(0x8004).words(geometry).words([FACTOR as u16, 0, 0, 0]).words(gains).finish(1792)
+    Block::new(LENS_SHADING).words(geometry).words([FACTOR as u16, 0, 0, 0]).words(gains).finish(1792)
 }
 
 /// A value between the points of a grid, for a position from 0 to 1 in both directions.
@@ -493,7 +497,7 @@ mod tests {
     }
 
     fn blocks(s: &IspSettings) -> Vec<Vec<u8>> {
-        [common(s, &windows(s, WIDE, HD), WIDE, [0.0, 0.0, 1.0, 1.0]), encode(s)].concat()
+        [common(&windows(s, WIDE, HD)), encode(s)].concat()
     }
 
     fn words(block: &[u8], from: usize, count: usize) -> Vec<u16> {
