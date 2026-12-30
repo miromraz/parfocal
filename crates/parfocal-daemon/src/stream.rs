@@ -36,11 +36,17 @@ use std::{
 const CAPTURE_BUFFERS: u32 = 4;
 /// Two in the ISP, one on screen, and the rest for apps that hold on to frames.
 const OUTPUT_BUFFERS: u32 = 8;
+/// The encoder of the Galaxy A52 holds more pictures in 4K.
+const UHD_BUFFERS: u32 = 16;
 /// In the dark, frames may take this long.
 const SLOW_FRAME_NS: f64 = 1e9 / 15.0;
 /// 1080p in the steps of 16 lines that video encoders work in. Recorders ask for it, and
 /// they need a steady frame rate.
 const VIDEO: (u32, u32) = (1920, 1088);
+/// The same for 2160p.
+const UHD: (u32, u32) = (3840, 2176);
+/// The image processors can enlarge a picture with fewer columns to that, but not from less.
+const UHD_COLUMNS: u32 = 3264;
 /// The ISP cannot measure less than this.
 const METER: (u32, u32) = (32, 32);
 /// Without a good frame for this long, the stream is restarted.
@@ -86,6 +92,7 @@ impl SharedDevice {
 pub struct StockTuning {
     pictures: Option<Arc<[u8]>>,
     video: Option<Arc<[u8]>>,
+    uhd: Option<Arc<[u8]>>,
     photos: Option<Arc<[u8]>>,
     merged: Option<Arc<[u8]>>,
     all_pixels: Option<Arc<[u8]>>,
@@ -93,7 +100,7 @@ pub struct StockTuning {
 
 impl StockTuning {
     /// They lie beside our tuning file: `NAME.tree`, `NAME-video.tree` for recordings,
-    /// `NAME-photo.tree`, `NAME-photo-merged.tree` for photos of several frames, and
+    /// `NAME-video4k.tree` if those are others in 4K, `NAME-photo.tree`, `NAME-photo-merged.tree` for photos of several frames, and
     /// `NAME-photo-full.tree` for those with all pixels of a sensor that has four of them for
     /// each colour filter.
     pub fn beside(tuning: &Path) -> Self {
@@ -102,6 +109,7 @@ impl StockTuning {
         Self {
             pictures: read(""),
             video: read("-video"),
+            uhd: read("-video4k"),
             photos: read("-photo"),
             merged: read("-photo-merged"),
             all_pixels: read("-photo-full"),
@@ -111,6 +119,9 @@ impl StockTuning {
     /// How the hardware makes pictures of this size, if it can, and the settings for that.
     fn plan(&self, mode: Mode) -> (Option<StreamUse>, Option<Arc<[u8]>>) {
         let size = (mode.format.width, mode.format.height);
+        if let Some(video) = self.video.as_ref().filter(|_| size == UHD) {
+            return (Some(StreamUse::Processed { size }), Some(self.uhd.as_ref().unwrap_or(video).clone()));
+        }
         if let Some(photos) = self.photos.as_ref().filter(|_| size.0 > VIDEO.0) {
             return (Some(StreamUse::Photo { size }), Some(photos.clone()));
         }
@@ -720,6 +731,11 @@ fn all_pixels(job: &Job, backend: &mut CamssBackend) -> io::Result<Raw> {
     })
 }
 
+/// Recorders ask for these sizes.
+fn records(mode: Mode) -> bool {
+    [VIDEO, UHD].contains(&(mode.format.width, mode.format.height))
+}
+
 /// Whether an image processor can deliver pictures of this size. Titan 170's lines have
 /// at most 4096 pixels.
 fn hardware_fits(mode: Mode) -> bool {
@@ -781,11 +797,7 @@ fn ready(backend: &mut CamssBackend, job: &Job, stream: StreamUse, filtered: boo
     });
     let tuning = job.tuning.clone().map(|t| Tuning { exposure: t.exposure.filter(|_| filtered), ..t });
     let longest = tuning.as_ref().and_then(|t| t.exposure.as_ref()?.steps.last()).map_or(0.0, |s| f64::from(s.1) * 1e3);
-    let slowest = if (mode.format.width, mode.format.height) == VIDEO {
-        frame_ns
-    } else {
-        SLOW_FRAME_NS.max(frame_ns).max(longest)
-    };
+    let slowest = if records(mode) { frame_ns } else { SLOW_FRAME_NS.max(frame_ns).max(longest) };
     let mut control = ControlLoop::new(range, tuning.as_ref(), (frame_ns, slowest), start)
         .ok_or_else(|| io::Error::other("the sensor's control ranges make no sense"))?;
     if let Some(hz) = job.mains_hz {
@@ -813,7 +825,7 @@ fn capture(
         drop(session::take(&job.kept));
         let Ready { raw, range, control, .. } = &mut ready;
         let light = job.tuning.as_ref().and_then(|t| t.shading_light);
-        Session::open(&job.camera.id, &job.services, *raw, range.line_ns, size == VIDEO, control, light)
+        Session::open(&job.camera.id, &job.services, *raw, range.line_ns, records(mode).then_some(size), control, light)
     } else {
         ready.expose_like_viewfinder(job);
         None
@@ -927,6 +939,16 @@ pub fn largest(raw: &[(u32, u32)]) -> Option<(u32, u32)> {
     // Larger readouts only add noise and take a third of a second in the ISP.
     const MAX_PIXELS: u32 = 20_000_000;
     raw.iter().copied().filter(|r| (1..=MAX_PIXELS).contains(&r.0.saturating_mul(r.1))).max_by_key(|r| r.0 * r.1)
+}
+
+impl StockTuning {
+    /// Sizes that only the image processors can deliver at their rate, for a sensor with these
+    /// raw sizes.
+    pub fn output_modes(&self, raw: &[(u32, u32)]) -> Vec<Mode> {
+        let fits = self.video.is_some() && raw.iter().any(|r| r.0 >= UHD_COLUMNS);
+        let format = output_format(UHD.0, UHD.1, NV12).ok().filter(|_| fits);
+        format.into_iter().map(|format| Mode { format, fps: (30, 1) }).collect()
+    }
 }
 
 /// Picture sizes to offer for a sensor with these raw sizes, the usual ones first.
@@ -1177,7 +1199,8 @@ impl CameraStream for SoftIspCamera {
             self.lending = 0;
         }
         let mut isp = VulkanIsp::new()?;
-        let outputs = isp.allocate_output(OUTPUT_BUFFERS, mode.format)?;
+        let count = if mode.format.width == UHD.0 { UHD_BUFFERS } else { OUTPUT_BUFFERS };
+        let outputs = isp.allocate_output(count, mode.format)?;
         let cancelled = Arc::<AtomicBool>::default();
         let (backend, job) = (CamssBackend::new(self.device.get()?), self.job(mode, cancelled.clone()));
         let raws = job.raws;
@@ -1295,6 +1318,7 @@ mod tests {
         let all = StockTuning {
             pictures: tree("pictures"),
             video: tree("video"),
+            uhd: tree("uhd"),
             photos: tree("photos"),
             merged: None,
             all_pixels: None,
@@ -1304,6 +1328,8 @@ mod tests {
         let size = (1440, 1080);
         assert_eq!(plan(&all, 1440, 1080), (Some(StreamUse::Processed { size }), all.pictures.clone()));
         assert_eq!(plan(&all, VIDEO.0, VIDEO.1), (Some(StreamUse::Processed { size: VIDEO }), all.video.clone()));
+        assert_eq!(plan(&all, UHD.0, UHD.1), (Some(StreamUse::Processed { size: UHD }), all.uhd.clone()));
+        assert_eq!(plan(&StockTuning { uhd: None, ..all.clone() }, UHD.0, UHD.1).1, all.video);
         let size = (4608, 3456);
         assert_eq!(plan(&all, 4608, 3456), (Some(StreamUse::Photo { size }), all.photos.clone()));
         // Too large for the image processor, so the GPU has to do it.

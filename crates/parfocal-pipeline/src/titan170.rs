@@ -60,6 +60,8 @@ pub(crate) struct Titan170 {
     /// Sizes of the readout and of the delivered picture.
     readout: (u32, u32),
     output: (u32, u32),
+    /// Size of the final picture. A second processor may cut out its shape and enlarge it.
+    picture: (u32, u32),
     /// The driver is that of the SM7150. It always delivers the whole readout, measures the
     /// focus in one window, and has other numbers for some blocks.
     whole: bool,
@@ -89,6 +91,7 @@ impl Titan170 {
         (settings, statistics): (&Path, &Path),
         readout: (u32, u32),
         output: (u32, u32),
+        picture: (u32, u32),
         whole: bool,
         view: [f32; 4],
         stock: Option<Stock>,
@@ -98,6 +101,7 @@ impl Titan170 {
             statistics: MetaQueue::statistics(statistics, STATISTICS, 4)?,
             readout,
             output,
+            picture,
             whole,
             view,
             sent: vec![],
@@ -188,10 +192,13 @@ impl Titan170 {
         Ok(known.map(|(_, update)| *update))
     }
 
-    /// Where the delivered picture of a frame shows `part` of the readout.
+    /// Where the final picture of a frame shows `part` of the readout.
     pub fn locate(&mut self, sequence: u32, part: Rect) -> Result<Rect> {
-        let whole = Rect { left: 0, top: 0, width: self.output.0, height: self.output.1 };
-        Ok(self.update_of(sequence)?.map_or(whole, |(w, _)| project(part, w.crop, self.output)))
+        let whole = Rect { left: 0, top: 0, width: self.picture.0, height: self.picture.1 };
+        Ok(self.update_of(sequence)?.map_or(whole, |(w, _)| {
+            let crop = if self.picture.0 > self.output.0 { cut(w.crop, self.picture) } else { w.crop };
+            project(part, crop, self.picture)
+        }))
     }
 
     /// Measurements of a frame, or `None` when there are none yet. Frames that were
@@ -222,6 +229,12 @@ impl Titan170 {
     pub fn take_raw_statistics(&mut self) -> Option<RawStatistics> {
         self.raw.pop_back()
     }
+}
+
+/// The middle of `r` with the shape of a picture that is wider than `r`.
+fn cut(r: Rect, picture: (u32, u32)) -> Rect {
+    let height = r.width * picture.1 / picture.0;
+    Rect { top: r.top + (r.height.saturating_sub(height) / 2) as i32, height, ..r }
 }
 
 /// `part` of the readout in pixels of a picture that shows `crop`. If it does not fit there,
@@ -617,6 +630,15 @@ mod tests {
 
     fn words(block: &[u8], from: usize, count: usize) -> Vec<u16> {
         (0..count).map(|i| word(block, from + 2 * i).unwrap()).collect()
+    }
+
+    #[test]
+    fn a_wider_picture_shows_the_middle() {
+        // The Galaxy A52's front camera in 4K.
+        let shown = cut(rect(0, 144, 3264, 2160), (3840, 2176));
+        assert_eq!(shown, rect(0, 299, 3264, 1849));
+        assert_eq!(project(shown, shown, (3840, 2176)), rect(0, 0, 3840, 2176));
+        assert_eq!(project(rect(816, 762, 1632, 924), shown, (3840, 2176)), rect(960, 545, 1920, 1087));
     }
 
     #[test]

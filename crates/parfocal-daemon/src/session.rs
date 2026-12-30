@@ -58,18 +58,21 @@ pub(crate) fn focuses(services: &[ControlService]) -> bool {
 
 impl Session {
     /// Connect with the services for a readout and give them `control`, before the stream
-    /// starts. `None` means that our own control has to do it.
+    /// starts. `recorded` is the size of the picture if it is for a recording. `None` means
+    /// that our own control has to do it.
     pub fn open(
         name: &str,
         services: &[ControlService],
         readout: (u32, u32),
         line_ns: f64,
-        video: bool,
+        recorded: Option<(u32, u32)>,
         control: &mut ControlLoop,
         shading_light: Option<(f32, f32)>,
     ) -> Option<Self> {
         let service = services.iter().find(|s| s.readout == readout)?;
-        let path = service.exposure_video.as_ref().filter(|_| video).unwrap_or(&service.exposure);
+        let video = recorded.is_some();
+        let uhd = service.exposure_uhd.as_ref().filter(|_| recorded.is_some_and(|size| size.0 > readout.0));
+        let path = uhd.or(service.exposure_video.as_ref().filter(|_| video)).unwrap_or(&service.exposure);
         let own = |path: &Path, e: &io::Error| eprintln!("{name}: {}: {e}, using our own control", path.display());
         let exposure = ExposureService::connect(path).inspect_err(|e| own(path, e)).ok()?;
         eprintln!("{name}: {} decides the exposure", path.display());

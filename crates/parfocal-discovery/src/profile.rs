@@ -91,6 +91,8 @@ pub struct ControlService {
     pub exposure: PathBuf,
     /// Used for recordings instead.
     pub exposure_video: Option<PathBuf>,
+    /// Used for recordings that are enlarged to more columns than the readout has.
+    pub exposure_uhd: Option<PathBuf>,
     pub focus: Option<FocusSocket>,
     /// A program that corrects the lens shading. It needs `shading_light` in the tuning.
     pub shading: Option<PathBuf>,

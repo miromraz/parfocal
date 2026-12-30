@@ -54,7 +54,7 @@ impl Motion {
 }
 
 /// A quarter of a size in each direction, in whole squares of 2x2 pixels.
-pub fn smaller((width, height): (u32, u32)) -> (u32, u32) {
+pub const fn smaller((width, height): (u32, u32)) -> (u32, u32) {
     (width.div_ceil(4).next_multiple_of(2), height.div_ceil(4).next_multiple_of(2))
 }
 

@@ -46,6 +46,7 @@ label = "Built-in Front Camera"
 readout = [3264, 2448]
 exposure = "/run/a52q-3a/3a-front-samsung.sock"
 exposure_video = "/run/a52q-3a/3a-front-samsung-video.sock"
+exposure_uhd = "/run/a52q-3a/3a-uhdfront-samsung-video.sock"
 shading = "/run/a52q-3a/tintless.sock"
 
 # The depth and macro cameras use the same sensor on the same I2C bus.

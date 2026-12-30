@@ -250,7 +250,9 @@ impl CamssBackend {
         let ready = self.tuning.is_some() && !self.ipe_failed && Ipe::exists();
         let output = if let StreamUse::Processed { size } = &mut stream {
             if !whole_readout {
-                program = Program::covering(*size).filter(|_| ready);
+                let modes = sensor_modes(&open_sensor(&graph, camera)?)?.into_iter().map(|m| m.0);
+                let columns = modes.filter(|m| titan170::accepts(*m)).map(|m| m.width).max().unwrap_or(0);
+                program = Program::covering(*size, columns).filter(|_| ready);
                 // The picture is cut and shrunk to the wanted size later.
                 *size = program.map_or(*size, |p| p.size);
             }
@@ -384,7 +386,8 @@ impl CamssBackend {
             let nodes = (open("params")?, open("stats")?);
             let stock = self.tuning.clone().map(|tree| Stock { tree, alone: program.is_none() });
             let readout = (format.width, format.height);
-            active.isp = Some(Titan170::open(nodes, readout, (width, height), whole_readout, view, stock)?);
+            let picture = program.map_or((width, height), |p| p.output);
+            active.isp = Some(Titan170::open(nodes, readout, (width, height), picture, whole_readout, view, stock)?);
             let mut pixels = node.set_format(width, height, NV12)?;
             check_layout(&pixels, (width, height), NV12, width, 3)?;
             if let (Some(program), Some(tree)) = (program, &self.tuning) {
