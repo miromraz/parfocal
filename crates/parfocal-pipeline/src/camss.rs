@@ -5,6 +5,7 @@
 use crate::{
     ipe::{Ipe, Program},
     photo::Photo,
+    raws::{self, Raws},
     stock::Tree,
     titan170::{self, Stock, Titan170, Windows},
     ControlTiming, Error, FrameControls, HardwareIspBackend, IspSettings, PipelineBackend, Result, SensorMode,
@@ -202,6 +203,8 @@ struct Active {
     isp: Option<Titan170>,
     ipe: Option<Ipe>,
     photo: Option<Photo>,
+    /// Raw frames beside the processed ones.
+    raws: Option<Raws>,
     /// Newest frame from the sensor that nobody asked for yet.
     captured: Option<u32>,
     /// What the last frame showed.
@@ -215,6 +218,8 @@ pub struct CamssBackend {
     tuning: Option<Arc<Tree>>,
     /// The processors behind the first one failed, so go on without them.
     ipe_failed: bool,
+    /// Buffers for raw frames beside the processed ones, or 0.
+    keep_raw: u32,
 }
 
 /// Frames for the image processor to fill, while a second one works on others.
@@ -224,7 +229,7 @@ const PHOTOS: u32 = 3;
 
 impl CamssBackend {
     pub fn new(device: Arc<CamssDevice>) -> Self {
-        Self { device, active: None, tuning: None, ipe_failed: false }
+        Self { device, active: None, tuning: None, ipe_failed: false, keep_raw: 0 }
     }
 
     /// The caller cleans up through `teardown`, also after an error.
@@ -241,7 +246,7 @@ impl CamssBackend {
         } else {
             Output::Raw
         };
-        let route = {
+        let (route, beside) = {
             // Held until the links are set, so that no other stream puts them back meanwhile.
             let mut in_use = self.device.in_use();
             // Another program may have changed links since the graph was read.
@@ -254,7 +259,11 @@ impl CamssBackend {
                     None => Error::Unsupported(format!("no path for {output:?} pictures of {}", camera.id)),
                 });
             };
-            let entities: Vec<u32> = [camera.sensor].into_iter().chain(route.iter().map(|l| l.sink.entity)).collect();
+            let pixels = route.iter().rev().nth(1).filter(|_| output == Output::Processed && self.keep_raw > 0);
+            let beside = pixels.and_then(|link| raws::links(graph, link));
+            let beside = beside.filter(|links| !links.iter().any(|l| in_use.contains(&l.sink.entity)));
+            let sinks = route.iter().chain(beside.iter().flatten()).map(|l| l.sink.entity);
+            let entities: Vec<u32> = [camera.sensor].into_iter().chain(sinks).collect();
             in_use.extend(&entities);
             self.active = Some(Active {
                 entities,
@@ -265,6 +274,7 @@ impl CamssBackend {
                 isp: None,
                 ipe: None,
                 photo: None,
+                raws: None,
                 captured: None,
                 windows: None,
             });
@@ -272,7 +282,7 @@ impl CamssBackend {
             for (link, enable) in steps.chain(route.iter().filter(|l| !l.enabled()).map(|l| (l, true))) {
                 self.device.media.setup_link(link, enable)?;
             }
-            route
+            (route, beside)
         };
         let graph = &graph;
         let Some(active) = &mut self.active else { unreachable!("set above") };
@@ -356,6 +366,20 @@ impl CamssBackend {
         let vblank = sensor.control(control::VBLANK)?;
         let slowed = (FRAME_NS / line_ns) as i32 - format.height as i32;
         sensor.set_controls(&[(control::VBLANK, slowed.clamp(vblank.min, vblank.max))], None)?;
+        if let Some(links) = &beside {
+            // Pictures without photos beside them are worth more than none.
+            let linked = links.iter().filter(|l| !l.enabled()).try_for_each(|l| self.device.media.setup_link(l, true));
+            let opened =
+                linked.map_err(Error::from).and_then(|()| Raws::open(graph, links, format, line_ns, self.keep_raw));
+            match opened {
+                Ok(raws) => active.raws = Some(raws),
+                Err(e) => {
+                    eprintln!("{}: no raw frames beside the pictures: {e}", camera.id);
+                    // The CSID starts every output that is linked.
+                    self.device.media.setup_link(&links[0], false)?;
+                }
+            }
+        }
         (active.sensor, active.lens, active.node) = (Some(sensor), lens, Some(node));
         let size = (format.width, format.height);
         Ok(StreamConfig { format: pixels, bayer, sensor: Some(SensorMode { size, crop, line_ns }) })
@@ -413,7 +437,7 @@ fn propagate(stages: &[(Subdev, PadId, PadId)], which: Which, format: MbusFormat
 
 /// `line` is the least number of bytes in a line, and `halves` counts the planes' lines in
 /// halves of the picture's height.
-fn check_layout(got: &PixelFormat, size: (u32, u32), fourcc: FourCc, line: u32, halves: u32) -> Result<()> {
+pub(crate) fn check_layout(got: &PixelFormat, size: (u32, u32), fourcc: FourCc, line: u32, halves: u32) -> Result<()> {
     let bytes = u64::from(got.stride) * u64::from(size.1) * u64::from(halves) / 2;
     if ((got.width, got.height), got.fourcc) != (size, fourcc) || got.stride < line || bytes > u64::from(got.size) {
         return Err(Error::Unsupported(format!("video node answered {size:?} {fourcc} with {got:?}")));
@@ -526,6 +550,7 @@ impl PipelineBackend for CamssBackend {
             isp.start()?;
         }
         let active = self.active.as_mut().ok_or_else(not_ready)?;
+        active.raws.as_mut().map_or(Ok(()), Raws::start)?;
         let pool = active.pool.as_mut().ok_or_else(not_ready)?;
         if active.ipe.is_some() || active.photo.is_some() {
             (0..pool.buffers().len() as u32).try_for_each(|index| pool.queue(index, None))?;
@@ -538,7 +563,8 @@ impl PipelineBackend for CamssBackend {
         active
             .flat_map(|a| {
                 let pool = a.pool.iter().map(|p| p.as_fd());
-                pool.chain(a.ipe.iter().flat_map(Ipe::poll_fds)).chain(a.photo.iter().flat_map(Photo::poll_fds))
+                let others = a.ipe.iter().flat_map(Ipe::poll_fds).chain(a.photo.iter().flat_map(Photo::poll_fds));
+                pool.chain(others).chain(a.raws.iter().map(Raws::fd))
             })
             .collect()
     }
@@ -557,11 +583,15 @@ impl PipelineBackend for CamssBackend {
         }
         let (Some(ipe), Some(isp)) = (&mut active.ipe, &mut active.isp) else {
             let frame = pool.dequeue()?;
-            active.captured = frame.map(|f| f.sequence).or(active.captured);
+            if let Some(frame) = &frame {
+                active.captured = Some(frame.sequence);
+                active.raws.iter_mut().for_each(|raws| raws.saw(frame));
+            }
             return Ok(frame);
         };
         while let Some(frame) = pool.dequeue()? {
             active.captured = Some(frame.sequence);
+            active.raws.iter_mut().for_each(|raws| raws.saw(&frame));
             // Every frame has settings, unless something is wrong with it.
             let Some((windows, shot)) = isp.update_of(frame.sequence)?.filter(|_| !frame.corrupt) else {
                 pool.queue(frame.index, None)?;
@@ -582,7 +612,7 @@ impl PipelineBackend for CamssBackend {
         let stopped = active.pool.as_mut().map_or(Ok(()), |p| p.stop().map_err(Error::from));
         let stopped = stopped.and(active.isp.as_mut().map_or(Ok(()), Titan170::stop));
         // Links cannot change while a node or subdevice still streams.
-        active.isp = None;
+        (active.isp, active.raws) = (None, None);
         (active.pool, active.node, active.lens, active.sensor) = (None, None, None, None);
         let released = self.device.release(&active.entities);
         stopped.and(released)
@@ -600,6 +630,22 @@ impl CamssBackend {
 }
 
 impl HardwareIspBackend for CamssBackend {
+    fn keep_raw(&mut self, buffers: u32) {
+        self.keep_raw = buffers;
+    }
+
+    fn raw_frames(&self) -> Option<(PixelFormat, BayerOrder, &[DmaBuf])> {
+        Some(self.active.as_ref()?.raws.as_ref()?.frames())
+    }
+
+    fn take_raw(&mut self) -> Result<Option<Frame>> {
+        self.active.as_mut().and_then(|a| a.raws.as_mut()).map_or(Ok(None), Raws::take)
+    }
+
+    fn give_raw(&mut self, buffer: u32) -> Result<()> {
+        self.active.as_ref().and_then(|a| a.raws.as_ref()).ok_or_else(not_ready)?.give(buffer)
+    }
+
     fn set_tuning(&mut self, data: &[u8]) -> Result<()> {
         self.tuning = Some(Arc::new(Tree::parse(data)?));
         Ok(())
