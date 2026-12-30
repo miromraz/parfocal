@@ -586,8 +586,9 @@ impl PipelineBackend for CamssBackend {
             isp.start()?;
         }
         let active = self.active.as_mut().ok_or_else(not_ready)?;
-        active.raws.as_mut().map_or(Ok(()), Raws::start)?;
+        // In this order. The driver of the Galaxy A52 refuses phase images after raw frames.
         active.phase.as_mut().map_or(Ok(()), Phase::start)?;
+        active.raws.as_mut().map_or(Ok(()), Raws::start)?;
         let pool = active.pool.as_mut().ok_or_else(not_ready)?;
         if active.ipe.is_some() || active.photo.is_some() {
             (0..pool.buffers().len() as u32).try_for_each(|index| pool.queue(index, None))?;
