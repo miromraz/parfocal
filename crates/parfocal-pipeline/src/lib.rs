@@ -1,6 +1,7 @@
 //! The interface between the daemon and the code for one kind of capture hardware.
 
 pub mod camss;
+pub mod choice;
 pub mod developer;
 mod helper;
 mod ipe;

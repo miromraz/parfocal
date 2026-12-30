@@ -3,7 +3,8 @@
 //! beside a stream.
 
 use crate::{
-    helper::Helper,
+    choice::Plan,
+    helper::{Helper, Light},
     ipe::existing,
     photo::{check, processors, rehearse, send, DEVELOPER, FINISHER, NV12, PYRAMID},
     stock::{bps::bps, merged, still::still, video::Controls, Picture, Shot, Tree},
@@ -23,15 +24,26 @@ pub enum Kind {
     /// From the last of the raw frames.
     Single,
     /// From 3 to 5 raw frames with the same exposure, which has less noise. The first of them
-    /// decides what the photo shows, or the last one for a camera whose frames are from before
-    /// the shutter. If anything fails, that one becomes a single photo.
+    /// decides what the photo shows, or the last one if they are from before the shutter.
     Merged,
+    /// High dynamic range, from pictures with several exposures.
+    Hdr,
+    /// The same with another library, for dark scenes.
+    LowLightHdr,
+    /// From 6 to 12 raw frames with the same exposure, for the night.
+    Night,
 }
 
 /// The longest time for a job, which takes 0.1 s. The driver itself gives up earlier.
 const PATIENCE: Duration = Duration::from_secs(3);
 /// Free memory that merging needs, in kB. Its buffers take about half of it.
 const MEMORY: u64 = 380_000;
+/// The same for the manufacturer's libraries, which do not say what they need: for high
+/// dynamic range, and for the night with this for each frame. Their peaks were measured on a PC.
+const HDR_MEMORY: u64 = 580_000;
+const NIGHT_MEMORY: (u64, u64) = (450_000, 34_000);
+/// The library for the night never ends with fewer than 5 frames.
+const NIGHT_FRAMES: std::ops::RangeInclusive<usize> = 6..=12;
 
 /// Node for the jobs that mix two pictures.
 const MERGER: &str = "qcom-icp-ipe-mfnr";
@@ -56,8 +68,19 @@ pub struct Developer {
     merged: Option<Tree>,
     raw: PixelFormat,
     picture: Picture,
+    format: PixelFormat,
     /// How many times wider the photos are than the raw frames.
     scale: u32,
+}
+
+/// A raw frame and how it was taken.
+#[derive(Clone, Copy)]
+struct Raw<'a> {
+    buffer: &'a DmaBuf,
+    shot: Shot,
+    exposure_ns: f64,
+    /// Of the sensor.
+    gain: f32,
 }
 
 /// Whether the light is enough for a raw frame with all pixels of a sensor that has four of
@@ -82,42 +105,133 @@ impl Developer {
         let (_, _, developed, format) = processors(raw, 1)?;
         let picture = Picture { width: raw.width, height: raw.height, passes: developed.len() };
         rehearse(&tree, picture)?;
-        Ok((Self { tree, merged, raw, picture, scale: 1 }, format))
+        Ok((Self { tree, merged, raw, picture, format, scale: 1 }, format))
     }
 
     /// Make photos of twice the width and height from now on. Returns their format.
     pub fn enlarge(&mut self) -> Result<PixelFormat> {
-        let (.., format) = processors(self.raw, 2)?;
+        (.., self.format) = processors(self.raw, 2)?;
         self.scale = 2;
-        Ok(format)
+        Ok(self.format)
     }
 
-    /// Make a photo from raw frames, oldest first, each with the settings that it was taken
-    /// with. This blocks until the photo is finished. All other memory is free again then.
-    pub fn make(&mut self, frames: &[(&DmaBuf, IspSettings)], kind: Kind) -> Result<DmaBuf> {
-        let mut frames: Vec<_> = frames.iter().map(|(raw, settings)| (*raw, shot(settings))).collect();
-        let newest_first = self.merged.as_ref().is_some_and(|tree| tree.member("newest_first").is_some());
-        if kind == Kind::Single || newest_first {
-            frames.reverse();
+    /// Make a photo from raw frames in the order of `plan`, each with the settings that it was
+    /// taken with. If anything fails, the photo is made from fewer of them, and the log says so.
+    /// This blocks until the photo is finished. All other memory is free again then.
+    pub fn make(&mut self, frames: &[(&DmaBuf, IspSettings)], plan: &Plan) -> Result<DmaBuf> {
+        let raw = |&(buffer, ref s): &(_, IspSettings)| Raw {
+            buffer,
+            shot: shot(s),
+            exposure_ns: s.exposure_ns,
+            gain: s.gain,
+        };
+        let mut raws: Vec<_> = frames.iter().map(raw).collect();
+        if plan.kind == Kind::Single || plan.before {
+            raws.reverse();
         }
-        let (raw, light) = frames.first().ok_or_else(|| Error::Unsupported("a photo without a frame".into()))?;
-        if kind == Kind::Merged {
-            match self.merge(&frames) {
-                Ok(photo) => return Ok(photo),
-                Err(e) => eprintln!("a photo of one frame instead of {}: {e}", frames.len()),
-            }
-        }
-        self.single(raw, light)
+        let first = *raws.first().ok_or_else(|| Error::Unsupported("a photo without a frame".into()))?;
+        let photo = match plan.kind {
+            Kind::Single => return self.single(&first),
+            Kind::Merged => self.merge(&raws),
+            Kind::Hdr | Kind::LowLightHdr => self.hdr(&raws, plan),
+            Kind::Night => self.night(&raws).or_else(|e| {
+                eprintln!("a merged photo instead of a night photo: {e}");
+                self.merge(&raws[..raws.len().min(5)])
+            }),
+        };
+        photo.or_else(|e| {
+            eprintln!("a photo of one frame instead of {}: {e}", raws.len());
+            self.single(&first)
+        })
     }
 
-    fn single(&self, raw: &DmaBuf, shot: &Shot) -> Result<DmaBuf> {
+    fn single(&self, raw: &Raw) -> Result<DmaBuf> {
         let (developer, finisher, developed, format) = processors(self.raw, self.scale)?;
         let developed = allocate(&developed)?;
         let photo = allocate(&[format.size])?;
-        Step::new(developer, DEVELOPER)?.run(&bps(&self.tree, shot)?, &[self.whole(raw)], &parts(&developed))?;
-        let controls = still(&self.tree, shot, self.picture)?;
+        let settings = bps(&self.tree, &raw.shot)?;
+        Step::new(developer, DEVELOPER)?.run(&settings, &[self.whole(raw.buffer)], &parts(&developed))?;
+        let controls = still(&self.tree, &raw.shot, self.picture)?;
         Step::new(finisher, FINISHER)?.run(&controls, &parts(&developed), &parts(&photo))?;
         only(photo)
+    }
+
+    fn tuning(&self) -> Result<&Tree> {
+        self.merged.as_ref().ok_or_else(|| Error::Unsupported("no tuning for merged photos".into()))
+    }
+
+    /// What the libraries want to know about the first frame.
+    fn light(&self, raw: &Raw) -> Result<Light> {
+        let helper = self.tuning()?.get("helper")?;
+        Ok(Light {
+            camera: helper.get("camera")?.number()? as u32,
+            seconds: (raw.exposure_ns / 1e9) as f32,
+            iso: raw.gain * helper.get("iso")?.number()? as f32,
+            // Without the digital gain, which is the same for all colours.
+            white_balance: [0, 2].map(|i| (raw.shot.white_balance[i] / raw.shot.white_balance[1]) as f32),
+            lux: raw.shot.lux as u32,
+        })
+    }
+
+    /// Merge the raw frames, and make a single photo of the result.
+    fn night(&self, raws: &[Raw]) -> Result<DmaBuf> {
+        let light = self.light(&raws[0])?;
+        let room = available().saturating_sub(NIGHT_MEMORY.0) / NIGHT_MEMORY.1;
+        let count = raws.len().min(room as usize).min(*NIGHT_FRAMES.end());
+        if count < *NIGHT_FRAMES.start() {
+            return Err(Error::Unsupported(format!("{} frames, and memory for {room}", raws.len())));
+        }
+        if count < raws.len() {
+            eprintln!("a night photo of {count} frames instead of {}", raws.len());
+        }
+        let raw = PixelFormat { size: self.raw.stride * self.raw.height, ..self.raw };
+        let merged = DmaBuf::allocate(raw.size as usize)?;
+        let buffers: Vec<_> = raws[..count].iter().map(|raw| raw.buffer).collect();
+        Helper::connect()?.night(&light, raw, &buffers, &merged)?;
+        self.single(&Raw { buffer: &merged, ..raws[0] })
+    }
+
+    /// Make a picture for each exposure, one of them from several frames, and merge those.
+    fn hdr(&self, raws: &[Raw], plan: &Plan) -> Result<DmaBuf> {
+        let mut groups = vec![&raws[..0]; plan.pictures.len()];
+        let mut rest = raws;
+        for i in plan.order() {
+            let missing = || Error::Unsupported("there are too few frames".into());
+            (groups[i], rest) = rest.split_at_checked(plan.pictures[i].1).ok_or_else(missing)?;
+        }
+        // Without the others this is a good photo already.
+        let main = groups.iter().position(|group| group.len() > 1);
+        let main = main.ok_or_else(|| Error::Unsupported("a plan without equal frames".into()))?;
+        let merged = self.merge(groups[main])?;
+        match self.combine(&groups, (main, &merged), plan) {
+            Ok(photo) => Ok(photo),
+            Err(e) => {
+                eprintln!("a photo without high dynamic range: {e}");
+                Ok(merged)
+            }
+        }
+    }
+
+    fn combine(&self, groups: &[&[Raw]], (main, merged): (usize, &DmaBuf), plan: &Plan) -> Result<DmaBuf> {
+        if self.scale > 1 {
+            return Err(Error::Unsupported("the libraries do not take enlarged pictures".into()));
+        }
+        if available() < HDR_MEMORY {
+            return Err(Error::Unsupported("too little free memory".into()));
+        }
+        let first = &groups[0][0];
+        let mut pictures = vec![];
+        for group in groups {
+            // The scene is as dark as before, however long the exposure is.
+            let shot = Shot { lux: first.shot.lux, ..group[0].shot };
+            pictures.push(if group.len() > 1 { None } else { Some(self.single(&Raw { shot, ..group[0] })?) });
+        }
+        debug_assert!(pictures[main].is_none());
+        let stops = plan.pictures.iter().map(|(stops, _)| stops.unwrap_or(0.0));
+        let pictures: Vec<_> = pictures.iter().map(|p| p.as_ref().unwrap_or(merged)).zip(stops).collect();
+        let photo = DmaBuf::allocate(self.format.size as usize)?;
+        Helper::connect()?.hdr(&self.light(first)?, plan.kind == Kind::LowLightHdr, self.format, &pictures, &photo)?;
+        Ok(photo)
     }
 
     /// A raw frame, with the bytes that count.
@@ -125,8 +239,8 @@ impl Developer {
         (raw, self.raw.stride * self.raw.height)
     }
 
-    fn merge(&self, frames: &[(&DmaBuf, Shot)]) -> Result<DmaBuf> {
-        let tree = self.merged.as_ref().ok_or_else(|| Error::Unsupported("no tuning for merged photos".into()))?;
+    fn merge(&self, frames: &[Raw]) -> Result<DmaBuf> {
+        let tree = self.tuning()?;
         if !(3..=5).contains(&frames.len()) {
             return Err(Error::Unsupported(format!("{} frames do not merge", frames.len())));
         }
@@ -136,14 +250,14 @@ impl Developer {
         let (count, picture) = (frames.len() as u32, self.picture);
         let mut helper = Helper::connect()?;
         let small = merged::registration(picture);
-        let raws: Vec<_> = frames.iter().map(|(raw, _)| *raw).collect();
+        let raws: Vec<_> = frames.iter().map(|raw| raw.buffer).collect();
         // Each frame has its own settings, and the merged picture gets those of the last one.
-        let (first, last) = (&frames[0].1, &frames[frames.len() - 1].1);
+        let (first, last) = (&frames[0].shot, &frames[frames.len() - 1].shot);
         let settings = |job: Job| {
             Ok(match job {
-                Job::Develop(i) => merged::raw(tree, &frames[i].1, frames[i].1.contrast)?,
+                Job::Develop(i) => merged::raw(tree, &frames[i].shot, frames[i].shot.contrast)?,
                 Job::Prefilter => merged::prefilter(tree, first, count, picture)?,
-                Job::Mix(i, warp) => merged::merge(tree, &frames[i].1, (i as u32, count), &warp, picture)?,
+                Job::Mix(i, warp) => merged::merge(tree, &frames[i].shot, (i as u32, count), &warp, picture)?,
                 Job::Clean => merged::clean(tree, last)?,
                 Job::Finish => merged::finish(tree, last, picture)?,
             })

@@ -4,7 +4,8 @@
 use crate::stream::isp_settings;
 use parfocal_3a::{Processing, Tuning};
 use parfocal_pipeline::{
-    developer::{Developer, Kind},
+    choice::Plan,
+    developer::Developer,
     HardwareIspBackend,
 };
 use parfocal_softisp::output_format;
@@ -169,7 +170,7 @@ impl Raw {
             let Rect { left, top, width, height } = shown;
             shown = Rect { left: 2 * left, top: 2 * top, width: 2 * width, height: 2 * height };
         }
-        let picture = developer.make(&[(&buffer, settings)], Kind::Single).map_err(io::Error::other)?;
+        let picture = developer.make(&[(&buffer, settings)], &Plan::single()).map_err(io::Error::other)?;
         Ok(Photo {
             picture: copy(&picture, format)?,
             format: output_format(format.width, format.height, format.fourcc)?,
