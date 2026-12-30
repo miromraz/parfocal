@@ -1,9 +1,12 @@
 //! One camera from sensor to finished picture: CAMSS, the 3A loop and the GPU. The GPU
 //! develops raw frames, or only converts what a hardware image processor made of them.
 
-use crate::{CameraStream, Controls, Mode, Part, SAME_APP};
+use crate::{
+    session::{self, Kept, Session},
+    CameraStream, Controls, Mode, Part, SAME_APP,
+};
 use parfocal_3a::{ControlLoop, Exposure, FocusState, Manual, Processing, Reached, SensorRange, Settings, Tuning};
-use parfocal_discovery::{Camera, MediaGraph};
+use parfocal_discovery::{Camera, ControlService, MediaGraph};
 use parfocal_pipeline::{
     camss::{CamssBackend, CamssDevice},
     Error, FrameControls, HardwareIspBackend, IspSettings, PipelineBackend, SensorState, StreamConfig, StreamUse,
@@ -42,6 +45,9 @@ const GPU_STUCK: Duration = Duration::from_secs(1);
 /// Frames in the ISP at once.
 const PROCESSING: usize = 2;
 const RESTARTS: u32 = 3;
+/// Keep a photo's exposure from a control service for this many frames. Without statistics for
+/// the service, our own control has to do it if the stream lasts longer.
+const PHOTO_FRAMES: u32 = 30;
 /// A camera that was just closed can need this long to let go of shared hardware.
 const CLOSING: Duration = Duration::from_millis(2500);
 
@@ -135,6 +141,10 @@ pub struct SoftIspCamera {
     /// Use the hardware image processor where there is one.
     pub processor: bool,
     pub stock: StockTuning,
+    /// Programs that decide the exposure instead of our own control.
+    pub services: Vec<ControlService>,
+    /// The session of the last viewfinder, for a photo that follows.
+    kept: Kept,
     /// The last exposure was a choice of an app or the user.
     manual_exposure: bool,
     /// A focus request that came while no control loop was there.
@@ -179,6 +189,7 @@ struct Parts<C, I> {
     isp: I,
     capture: C,
     started: Started,
+    session: Option<Session>,
 }
 
 /// What `capture` found out about the stream it started.
@@ -218,6 +229,8 @@ impl SoftIspCamera {
             stopped: None,
             processor: true,
             stock: StockTuning::default(),
+            services: vec![],
+            kept: Kept::default(),
             manual_exposure: false,
             focus_wanted: false,
             running: None,
@@ -319,7 +332,7 @@ impl SoftIspCamera {
             return Err(e);
         }
         // A restart that still runs is as good as another one.
-        if let Some(Parts { isp, mut capture, started }) = r.parts.take() {
+        if let Some(Parts { isp, mut capture, started, .. }) = r.parts.take() {
             self.reached = Some((started.control.reached(), started.line_ns));
             r.first_sequence = r.next_sequence;
             r.used = None;
@@ -364,6 +377,8 @@ impl SoftIspCamera {
             mode,
             hardware: hardware.filter(|_| self.processor),
             stock,
+            services: self.services.clone(),
+            kept: self.kept.clone(),
             cancelled,
         }
     }
@@ -404,6 +419,8 @@ struct Job {
     /// Try the hardware image processors first.
     hardware: Option<StreamUse>,
     stock: Option<Arc<[u8]>>,
+    services: Vec<ControlService>,
+    kept: Kept,
     cancelled: Arc<AtomicBool>,
 }
 
@@ -412,12 +429,13 @@ impl Job {
         if let Some(Err(e)) = self.stock.as_ref().map(|data| backend.set_tuning(data)) {
             eprintln!("{}: {e}, going on without it", self.camera.id);
         }
+        backend.set_readouts(session::readouts(&self.services));
         let deadline = Instant::now() + CLOSING;
         let mut retried = false;
         let mut hardware = self.hardware;
         loop {
             let e = match capture(&mut backend, &mut isp, &self, hardware) {
-                Ok(started) => return Ok(Parts { isp, capture: backend, started }),
+                Ok((started, session)) => return Ok(Parts { isp, capture: backend, started, session }),
                 Err(e) => e,
             };
             backend.teardown().map_err(io::Error::other)?;
@@ -468,7 +486,7 @@ fn capture(
     isp: &mut VulkanIsp,
     job: &Job,
     hardware: Option<StreamUse>,
-) -> io::Result<Started> {
+) -> io::Result<(Started, Option<Session>)> {
     job.check()?;
     let mode = job.mode;
     let size = (mode.format.width, mode.format.height);
@@ -497,6 +515,23 @@ fn capture(
     let mut control = ControlLoop::new(range, tuning.as_ref(), (frame_ns, slowest), start)
         .ok_or_else(|| io::Error::other("the sensor's control ranges make no sense"))?;
     control.set_manual(job.manual);
+    // The last viewfinder's, and it ends here at the latest.
+    let mut last = session::take(&job.kept);
+    let session = if matches!(hardware, Some(StreamUse::Processed { .. })) {
+        drop(last);
+        Session::open(&job.camera.id, &job.services, raw, range.line_ns, size == VIDEO)
+    } else {
+        if let Some(taken) = last.as_mut().map(|session| session.photo(range.line_ns)) {
+            match taken {
+                Ok(exposure) => control.follow(exposure),
+                Err(e) => eprintln!("{}: the control service has no exposure for a photo: {e}", job.camera.id),
+            }
+        }
+        None
+    };
+    if let Some(session) = &session {
+        session.start(&mut control);
+    }
 
     let buffers = backend.allocate_dmabufs(CAPTURE_BUFFERS).map_err(io::Error::other)?;
     let count = buffers.len() as u32;
@@ -524,7 +559,7 @@ fn capture(
     // The slowest step, and it cannot be interrupted.
     job.check()?;
     backend.start().map_err(io::Error::other)?;
-    Ok(Started { control, line_ns: range.line_ns, processed, raw, aim, size: bytes })
+    Ok((Started { control, line_ns: range.line_ns, processed, raw, aim, size: bytes }, session))
 }
 
 /// Fractions of full scale.
@@ -689,7 +724,7 @@ impl<C, I> Running<C, I> {
 impl<C: HardwareIspBackend, I: SoftIsp<Error = io::Error> + Send + 'static> Running<C, I> {
     fn advance(&mut self, tuning: Option<&Tuning>, finished: &mut Vec<Finished>) -> io::Result<()> {
         self.collect(finished)?;
-        let Some(Parts { isp, capture, started }) = &mut self.parts else { return Ok(()) };
+        let Some(Parts { isp, capture, started, session }) = &mut self.parts else { return Ok(()) };
         if self.processing.front().is_some_and(|p| p.since.elapsed() > GPU_STUCK) {
             return Err(io::Error::new(io::ErrorKind::TimedOut, "the GPU does not finish"));
         }
@@ -703,9 +738,15 @@ impl<C: HardwareIspBackend, I: SoftIsp<Error = io::Error> + Send + 'static> Runn
                 started.control.measured(&stats, &used);
             }
         }
+        if let Some(Err(e)) = session.as_mut().map(|s| follow(s, capture, started)) {
+            session.take().into_iter().for_each(|s| s.fail(&mut started.control, &e));
+        }
         // Soon, because the sensor's delay counts from the newest frame. Several can wait
         // here when the caller was busy.
         let newest = capture.captured();
+        if session.is_none() && newest.is_some_and(|sequence| sequence >= PHOTO_FRAMES) {
+            started.control.unfollow();
+        }
         if let Some(asked) = newest.and_then(|sequence| started.control.frame_done(sequence)) {
             let taken = capture.set_controls(&controls(asked)).map_err(io::Error::other)?;
             started.control.accepted(settings(&taken, asked));
@@ -749,7 +790,7 @@ impl<C: HardwareIspBackend, I: SoftIsp<Error = io::Error> + Send + 'static> Runn
 
     /// Take finished frames from the ISP.
     fn collect(&mut self, finished: &mut Vec<Finished>) -> io::Result<()> {
-        let Some(Parts { isp, capture, started }) = &mut self.parts else { return Ok(()) };
+        let Some(Parts { isp, capture, started, .. }) = &mut self.parts else { return Ok(()) };
         while let Some(stats) = isp.finish()? {
             let Submitted { frame, output: buffer, used, .. } =
                 self.processing.pop_front().ok_or_else(|| io::Error::other("the ISP finished an unknown frame"))?;
@@ -783,7 +824,7 @@ impl<C: HardwareIspBackend, I: SoftIsp<Error = io::Error> + Send + 'static> Runn
 
     /// Close the hardware. Returns what the control loop found out and the line time.
     fn close(self) -> (Option<(Reached, f64)>, io::Result<()>) {
-        let Some(Parts { isp, mut capture, started }) = self.parts else { return (None, Ok(())) };
+        let Some(Parts { isp, mut capture, started, .. }) = self.parts else { return (None, Ok(())) };
         let stopped = capture.teardown().map_err(io::Error::other);
         if !self.processing.is_empty() {
             // The ISP waits for its work when it is dropped, forever if the GPU hangs. It
@@ -792,6 +833,15 @@ impl<C: HardwareIspBackend, I: SoftIsp<Error = io::Error> + Send + 'static> Runn
         }
         (Some((started.control.reached(), started.line_ns)), stopped)
     }
+}
+
+/// Exchange measurements and decisions with the control service.
+fn follow(session: &mut Session, capture: &mut impl HardwareIspBackend, started: &mut Started) -> io::Result<()> {
+    session.wish(started.control.manual(), started.aim.1, started.raw);
+    while let Some((sequence, statistics)) = capture.take_raw_statistics() {
+        session.submit(&started.control, sequence, &statistics)?;
+    }
+    session.collect(&mut started.control)
 }
 
 fn requeue(capture: &mut impl PipelineBackend, frame: &Frame) -> io::Result<()> {
@@ -872,6 +922,9 @@ impl CameraStream for SoftIspCamera {
             let wait = move || drop(worker.join());
             self.leaving = thread::Builder::new().name("parfocal-stop".into()).spawn(wait).ok();
             return;
+        }
+        if let Some(session) = r.parts.as_mut().and_then(|p| p.session.take()) {
+            self.kept = session.keep();
         }
         let drained = r.drain();
         let (reached, stopped) = r.close();
@@ -1111,6 +1164,12 @@ mod tests {
         fn take_statistics(&mut self) -> parfocal_pipeline::Result<Option<FrameStats>> {
             Ok(self.statistics.pop_front())
         }
+        fn take_raw_statistics(&mut self) -> Option<(u32, Vec<u8>)> {
+            None
+        }
+        fn set_readouts(&mut self, _: Vec<(u32, u32)>) {
+            unreachable!()
+        }
     }
 
     impl SoftIsp for FakeIsp {
@@ -1166,6 +1225,7 @@ mod tests {
             parts: Some(Parts {
                 isp: FakeIsp { works: true, ..Default::default() },
                 capture: FakeCapture::default(),
+                session: None,
                 started: Started {
                     control: ControlLoop::new(range, None, frame_ns, None).unwrap(),
                     line_ns: range.line_ns,

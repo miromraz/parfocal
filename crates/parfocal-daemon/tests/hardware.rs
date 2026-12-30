@@ -1,7 +1,7 @@
 //! Runs on a phone with free cameras: `hardware --ignored --nocapture`. Takes the
 //! directory with the profiles from PARFOCAL_DATA. With PARFOCAL_OUT it saves the last
 //! picture of each camera there as raw NV12. With PARFOCAL_GPU the hardware image processor
-//! stays unused, and PARFOCAL_TRACE prints the brightness of every picture. PARFOCAL_SIZE is
+//! stays unused, with PARFOCAL_OWN_CONTROL the control services, and PARFOCAL_TRACE prints the brightness of every picture. PARFOCAL_SIZE is
 //! `WIDTHxHEIGHT` or `photo` for the largest.
 
 use parfocal_3a::Tuning;
@@ -34,6 +34,7 @@ fn cameras() -> Vec<Found> {
         let device = SharedDevice::new(path);
         for camera in graph.cameras() {
             let resolved = profiles.resolve(&board, &graph, &camera);
+            let services = resolved.services;
             let stock = resolved.tuning.as_ref().map(|t| StockTuning::beside(&t.path));
             let tuning = resolved.tuning.map(|t| Tuning::parse(&fs::read_to_string(t.path).unwrap()).unwrap());
             let sizes = camss::sizes(&graph, &camera).unwrap();
@@ -42,6 +43,9 @@ fn cameras() -> Vec<Found> {
             let mut camera = SoftIspCamera::new(device.clone(), graph.clone(), camera, tuning, area);
             camera.processor = std::env::var_os("PARFOCAL_GPU").is_none();
             camera.stock = stock.filter(|_| std::env::var_os("PARFOCAL_NO_STOCK").is_none()).unwrap_or_default();
+            if std::env::var_os("PARFOCAL_OWN_CONTROL").is_none() {
+                camera.services = services;
+            }
             found.push((name, camera, sizes));
         }
     }

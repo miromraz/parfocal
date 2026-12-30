@@ -64,6 +64,8 @@ pub(crate) struct Titan170 {
     /// Updates with the first frame that has them, oldest first.
     applied: VecDeque<(u32, (Windows, Shot))>,
     stock: Option<Stock>,
+    /// Statistics as they came, oldest first.
+    raw: VecDeque<(u32, Vec<u8>)>,
 }
 
 /// The manufacturer's tuning, and who applies the colours in it.
@@ -92,6 +94,7 @@ impl Titan170 {
             wanted: None,
             applied: VecDeque::new(),
             stock,
+            raw: VecDeque::new(),
         })
     }
 
@@ -163,15 +166,25 @@ impl Titan170 {
         while let Some((sequence, data)) = self.statistics.receive(|sequence, data| (sequence, data.to_vec()))? {
             self.statistics.offer()?;
             // The driver marks a frame without measurements as damaged.
-            let Some((windows, _)) = self.update_of(sequence)?.filter(|_| !data.is_empty()) else { continue };
+            if data.is_empty() {
+                continue;
+            }
+            // Nobody may want them.
+            self.raw.truncate(1);
+            self.raw.push_front((sequence, data));
+            let Some((windows, _)) = self.update_of(sequence)? else { continue };
             let current = self.wanted.is_some_and(|w| (w.meter, w.focus) == (windows.meter, windows.focus));
-            let stats = decode(&data, sequence, windows.meter)
+            let stats = decode(&self.raw[0].1, sequence, windows.meter)
                 .ok_or_else(|| Error::Unsupported("the driver sends unknown statistics".into()))?;
             if current {
                 return Ok(Some(stats));
             }
         }
         Ok(None)
+    }
+
+    pub fn take_raw_statistics(&mut self) -> Option<(u32, Vec<u8>)> {
+        self.raw.pop_back()
     }
 }
 

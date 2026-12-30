@@ -5,6 +5,7 @@ mod daemon;
 pub mod dbus;
 mod pw;
 mod service;
+mod session;
 mod stream;
 
 pub use daemon::{CameraStream, Daemon};

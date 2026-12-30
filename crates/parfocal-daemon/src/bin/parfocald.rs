@@ -135,6 +135,7 @@ fn find_cameras(profiles: &Profiles, devices: &mut Devices) -> Result<Scan> {
             let new = Published { description, hardware: (path.clone(), camera.clone(), nodes) };
             let mut camera = SoftIspCamera::new(device.clone(), graph.clone(), camera, tuning, area);
             camera.stock = resolved.tuning.map_or_else(StockTuning::default, |t| StockTuning::beside(&t.path));
+            camera.services = resolved.services;
             scan.found.push((new, camera));
         }
     }

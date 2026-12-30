@@ -376,6 +376,10 @@ impl ControlLoop {
         }
     }
 
+    pub fn manual(&self) -> &Manual {
+        &self.manual
+    }
+
     /// `None` without automatic focus.
     pub fn focus_state(&self) -> Option<FocusState> {
         let own = self.focus.as_ref().filter(|_| self.manual.focus.is_none())?;

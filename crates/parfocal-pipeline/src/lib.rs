@@ -204,6 +204,14 @@ pub trait HardwareIspBackend: PipelineBackend {
 
     /// Measurements of a finished frame, only from the part that `set_isp` asked for last.
     fn take_statistics(&mut self) -> Result<Option<FrameStats>>;
+
+    /// The same as the driver wrote it, for programs that know its format, and the number of
+    /// the frame. Call it after `take_statistics`. It leaves nothing out, whatever was measured.
+    fn take_raw_statistics(&mut self) -> Option<(u32, Vec<u8>)>;
+
+    /// Make processed pictures only from readouts of these sizes, if the sensor has one of them.
+    /// Call it before `configure_streams`.
+    fn set_readouts(&mut self, sizes: Vec<(u32, u32)>);
 }
 
 // The daemon picks a backend at run time, so both traits have to stay object safe.

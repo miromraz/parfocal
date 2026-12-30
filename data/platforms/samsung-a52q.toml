@@ -1,5 +1,6 @@
 # GNOME Snapshot on this phone tells the rear lenses apart by these labels.
 # Facing and rotation come from the device tree (rear 270, front 90 degrees).
+# The services run the libraries of the phone's Android camera, if the owner has installed them.
 
 [platform]
 compatible = "samsung,a52q"
@@ -11,15 +12,35 @@ board = "samsung,a52q"
 sensor = "samsung,s5kgw1p"
 label = "Main Camera"
 
+[[module.service]]
+readout = [4624, 3468]
+exposure = "/run/a52q-3a/3a-samsung.sock"
+exposure_video = "/run/a52q-3a/3a-samsung-video.sock"
+
+[[module.service]]
+readout = [4624, 2604]
+exposure = "/run/a52q-3a/3a-wide-samsung.sock"
+exposure_video = "/run/a52q-3a/3a-wide-samsung-video.sock"
+
 [[module]]
 board = "samsung,a52q"
 sensor = "samsung,s5k3l6xx"
 label = "Ultra-Wide Camera"
 
+[[module.service]]
+readout = [4000, 3000]
+exposure = "/run/a52q-3a/3a-uw-samsung.sock"
+exposure_video = "/run/a52q-3a/3a-uw-samsung-video.sock"
+
 [[module]]
 board = "samsung,a52q"
 sensor = "sony,imx616"
 label = "Built-in Front Camera"
+
+[[module.service]]
+readout = [3264, 2448]
+exposure = "/run/a52q-3a/3a-front-samsung.sock"
+exposure_video = "/run/a52q-3a/3a-front-samsung-video.sock"
 
 # The depth and macro cameras use the same sensor on the same I2C bus.
 
@@ -29,8 +50,18 @@ sensor = "galaxycore,gc5035"
 at = { of_node = "camera@37" }
 label = "Depth Camera"
 
+[[module.service]]
+readout = [2576, 1932]
+exposure = "/run/a52q-3a/3a-depth-samsung.sock"
+exposure_video = "/run/a52q-3a/3a-depth-samsung-video.sock"
+
 [[module]]
 board = "samsung,a52q"
 sensor = "galaxycore,gc5035"
 at = { of_node = "camera@3f" }
 label = "Macro Camera"
+
+[[module.service]]
+readout = [2576, 1932]
+exposure = "/run/a52q-3a/3a-macro-samsung.sock"
+exposure_video = "/run/a52q-3a/3a-macro-samsung-video.sock"

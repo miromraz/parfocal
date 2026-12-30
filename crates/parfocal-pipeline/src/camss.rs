@@ -215,6 +215,8 @@ pub struct CamssBackend {
     tuning: Option<Arc<Tree>>,
     /// The processors behind the first one failed, so go on without them.
     ipe_failed: bool,
+    /// Sizes to choose from for processed pictures.
+    readouts: Vec<(u32, u32)>,
 }
 
 /// Frames for the image processor to fill, while a second one works on others.
@@ -224,7 +226,7 @@ const PHOTOS: u32 = 3;
 
 impl CamssBackend {
     pub fn new(device: Arc<CamssDevice>) -> Self {
-        Self { device, active: None, tuning: None, ipe_failed: false }
+        Self { device, active: None, tuning: None, ipe_failed: false, readouts: vec![] }
     }
 
     /// The caller cleans up through `teardown`, also after an error.
@@ -292,6 +294,10 @@ impl CamssBackend {
         let whole = modes.iter().map(|m| m.1).reduce(around);
         if output == Output::Processed {
             modes.retain(|(format, _)| titan170::accepts(*format));
+            let chosen = |format: &MbusFormat| self.readouts.contains(&(format.width, format.height));
+            if modes.iter().any(|(format, _)| chosen(format)) {
+                modes.retain(|(format, _)| chosen(format));
+            }
         }
         // The format of the last stage's output.
         let delivered = |format: MbusFormat| match stream {
@@ -627,6 +633,14 @@ impl HardwareIspBackend for CamssBackend {
             Some(photo) => Ok(photo.take_statistics()),
             None => self.isp()?.take_statistics(),
         }
+    }
+
+    fn take_raw_statistics(&mut self) -> Option<(u32, Vec<u8>)> {
+        self.active.as_mut()?.isp.as_mut()?.take_raw_statistics()
+    }
+
+    fn set_readouts(&mut self, sizes: Vec<(u32, u32)>) {
+        self.readouts = sizes;
     }
 }
 
