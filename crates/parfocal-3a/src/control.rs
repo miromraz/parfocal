@@ -257,10 +257,11 @@ impl ControlLoop {
 
     /// For starting the next stream with it.
     pub fn reached(&self) -> Reached {
+        let found = |state| self.want_focus.map(|position| (position, state == FocusState::Focused));
         Reached {
             exposure: self.want,
             white_balance: self.white_balance.gains.filter(|_| self.whole),
-            focus: self.focus.as_ref().and_then(ContrastFocus::settled),
+            focus: self.guided.map_or_else(|| self.focus.as_ref().and_then(ContrastFocus::settled), found),
         }
     }
 
@@ -1166,6 +1167,7 @@ mod tests {
         assert_eq!(control.processing(0).exposure.gain, 2.0);
         control.unfollow();
         control.follow_focus(Some(1234), FocusState::Focused);
+        assert_eq!(control.reached().focus, Some((1234, true)), "the next stream starts there");
         control.unfollow_focus();
         assert_eq!(control.focus_state(), Some(FocusState::Scanning), "no frame has shown it yet");
         let next = control.frame_done(1).unwrap_or(control.initial());

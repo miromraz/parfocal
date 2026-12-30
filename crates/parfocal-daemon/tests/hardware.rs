@@ -162,6 +162,36 @@ fn finished_pictures() {
     }
 }
 
+/// A photo right after the viewfinder keeps the lens and the brightness.
+#[test]
+#[ignore = "needs a phone with Qualcomm CAMSS and Vulkan"]
+fn photo_after_the_viewfinder() {
+    for (name, mut camera, sizes) in cameras() {
+        let modes = output_modes(&sizes);
+        let photo = *modes.iter().step_by(3).max_by_key(|m| (m.format.width, m.format.height)).unwrap();
+        let mut take = |mode: Mode, frames: usize| {
+            let begin = Instant::now();
+            camera.start(mode).unwrap();
+            let (mut seen, mut status) = (0, None);
+            while seen < frames {
+                assert!(begin.elapsed() < Duration::from_secs(10), "{name}: only {seen} frames");
+                for f in camera.process().unwrap() {
+                    (seen, status) = (seen + 1, camera.status());
+                    camera.release(f.buffer).unwrap();
+                }
+                sleep(Duration::from_millis(1));
+            }
+            camera.stop();
+            status.unwrap()
+        };
+        let before = take(modes[0], 60);
+        let after = take(photo, 1);
+        let light = |s: &parfocal_daemon::Status| s.exposure_us * f64::from(s.gain);
+        println!("{name}: {before:?}\n  then {after:?}\n  light x{:.2}", light(&after) / light(&before));
+        assert_eq!(before.focus, after.focus);
+    }
+}
+
 /// Closing a camera that still starts returns at once, and the next camera gets the
 /// hardware, also when both share some.
 #[test]
