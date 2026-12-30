@@ -3,14 +3,16 @@
 use super::{
     ltm::Ltm13,
     maths::{blend_rows, require},
-    tf::{tf10, TfJob},
-    video::{bytes, common, Controls, INPUT_ICA, STAGES},
+    tf::{tf10, TfJob, ON},
+    video::{bytes, common, Controls, INPUT_ICA, STAGES, TF_PARAMS, TF_REFINEMENT, TF_REGS},
     Picture, Refused, Result, Shot, Tree,
 };
 
 /// The original varies the noise that it adds with the number of the request. A photo
 /// always has the same.
 const REQUEST: u32 = 1;
+/// In `STAGES`.
+const TF_STAGE: u32 = 1 << 7;
 
 /// `picture` is the processor's input, which has all four sizes.
 pub fn still(tree: &Tree, shot: &Shot, picture: Picture) -> Result<Controls> {
@@ -28,8 +30,14 @@ pub fn still(tree: &Tree, shot: &Shot, picture: Picture) -> Result<Controls> {
 
     let mut controls = common(tree, shot, picture, REQUEST, grain(tree.get("gra")?, gain)?, &time, &tones)?;
     controls.push((INPUT_ICA, bytes(&input_filter())));
+    let mut stages = tree.get("stages")?.number()? as u32;
+    // Without any strength the filter turns itself off, and then the driver wants no settings.
+    if time.iq[ON] == 0 {
+        controls.retain(|(id, _)| ![TF_PARAMS, TF_REGS, TF_REFINEMENT].contains(id));
+        stages &= !TF_STAGE;
+    }
     // The switches come last, when everything that they turn on is there.
-    controls.push((STAGES, bytes(&[tree.get("stages")?.number()? as u32])));
+    controls.push((STAGES, bytes(&[stages])));
     Ok(controls)
 }
 

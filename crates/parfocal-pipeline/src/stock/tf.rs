@@ -358,7 +358,7 @@ impl Reserve {
 // chroma, or for the two directions, follow each other. "Indications" are marks of motion
 // that a smaller size hands to the next larger one.
 const WORDS: usize = 86;
-const ON: usize = 0;
+pub(super) const ON: usize = 0;
 const NO_REFERENCE: usize = 1;
 const NO_INDICATIONS_OUT: usize = 2;
 const NO_INDICATIONS_IN: usize = 3;
