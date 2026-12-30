@@ -194,6 +194,65 @@ fn photo_after_the_viewfinder() {
     }
 }
 
+/// The picture changes in the frame that is said to have the new settings. Everything that
+/// controls the exposure builds on that.
+#[test]
+#[ignore = "needs a phone with Qualcomm CAMSS and Vulkan"]
+fn settings_show_when_they_should() {
+    let only = std::env::var("PARFOCAL_CAMERA").ok();
+    let mut wrong = 0;
+    for (name, mut camera, sizes) in cameras() {
+        if only.as_ref().is_some_and(|only| *only != name) {
+            continue;
+        }
+        let wanted = std::env::var("PARFOCAL_SIZE").unwrap_or("1280x720".into());
+        let size = |m: &&Mode| wanted == format!("{}x{}", m.format.width, m.format.height);
+        camera.start(*output_modes(&sizes).iter().find(size).unwrap()).unwrap();
+        // Time and gain change on their own, in short and in long frames.
+        let steps = [(20_000, 8.0), (10_000, 8.0), (20_000, 8.0), (20_000, 3.0), (20_000, 8.0), (50_000, 8.0)];
+        let steps = steps.into_iter().chain([(50_000, 3.0), (50_000, 8.0), (20_000, 8.0)]);
+        let mut seen = vec![];
+        for (time, gain) in steps {
+            camera.control(Controls { exposure_us: Some(time), gain: Some(gain), ..Default::default() }, false);
+            let end = seen.len() + 9;
+            let begin = Instant::now();
+            while seen.len() < end {
+                assert!(begin.elapsed() < Duration::from_secs(10), "{name}: only {} frames", seen.len());
+                for f in camera.process().unwrap() {
+                    // SAFETY: the picture is finished and its buffer was not released.
+                    let picture = unsafe { camera.buffers()[f.buffer as usize].map() }.unwrap();
+                    let samples = picture[..picture.len() * 2 / 3].iter().step_by(997);
+                    let luma = samples.clone().map(|&v| f64::from(v)).sum::<f64>() / samples.len() as f64;
+                    let s = camera.status().unwrap();
+                    seen.push((f.sequence, s.exposure_us, s.gain, luma));
+                    drop(picture);
+                    camera.release(f.buffer).unwrap();
+                }
+                sleep(Duration::from_millis(1));
+            }
+        }
+        camera.stop();
+        for i in 6..seen.len() - 3 {
+            let (before, now) = (seen[i - 1], seen[i]);
+            // More gain is there at once, because the image processor fills in.
+            if (before.1, before.2) == (now.1, now.2) || before.2 < now.2 {
+                continue;
+            }
+            // Between the brightness of three frames before and three frames after.
+            let (old, new) = (seen[i - 3].3, seen[i + 3].3);
+            let share = |i: usize| (seen[i].3 - old) / (new - old);
+            let shares = [i - 1, i, i + 1].map(share);
+            let good = shares[0] < 0.2 && shares[1] > 0.8;
+            wrong += u32::from(!good);
+            println!(
+                "{name} frame {}: {:.0} us x{:.2} to {:.0} us x{:.2}, changed by {shares:.2?} from the frame before on{}",
+                now.0, before.1, before.2, now.1, now.2, if good { "" } else { " <--" }
+            );
+        }
+    }
+    assert_eq!(wrong, 0, "changes in the wrong frame");
+}
+
 /// What an app asks for changes the picture, and goes away again.
 #[test]
 #[ignore = "needs a phone with Qualcomm CAMSS and Vulkan"]
