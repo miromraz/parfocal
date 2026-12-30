@@ -23,8 +23,8 @@ const DECISION: usize = 84;
 const GREETING: usize = 12 + DECISION;
 /// Of three more numbers about bright parts of the picture.
 const BRIGHT: usize = 12;
-/// Of the colour matrix and the tone curve behind those.
-const LOOK: usize = 36 + 512;
+/// Of the colour matrix, the tone curve and the notes for photo programs behind those.
+const LOOK: usize = 36 + 512 + 64;
 /// Most exposures that one request for photos can ask for.
 pub const PHOTOS: usize = 4;
 /// Statistics that may wait for an answer. More would only make the answers late.
@@ -308,6 +308,8 @@ fn decision(data: &[u8]) -> io::Result<Decision> {
     let look = (data.len() == DECISION + BRIGHT + LOOK).then_some(DECISION + BRIGHT);
     let matrix = look.map(|at| std::array::from_fn(|i| fields.float(at + 4 * i))).filter(|m| *m != [0.0; 9]);
     let tones = look.map(|at| std::array::from_fn(|i| fields.long(at + 36 + 4 * i))).filter(|t| t[0] != 0);
+    let notes = look.map(|at| std::array::from_fn(|i| fields.float(at + 548 + 4 * i)));
+    let notes = notes.filter(|n| *n != [0.0; 16] && n.iter().all(|v| v.is_finite()));
     let light = Light {
         gain: fields.float(80),
         lux: fields.float(68),
@@ -315,6 +317,7 @@ fn decision(data: &[u8]) -> io::Result<Decision> {
         contrast: fields.float(72).max(1.0),
         matrix,
         tones,
+        notes,
     };
     let decision = Decision {
         sequence: fields.long(8),
@@ -449,7 +452,15 @@ pub(crate) mod tests {
         assert_eq!(got.white_balance, [1.8, 1.0, 2.2]);
         assert_eq!(
             got.light,
-            Light { gain: 3.5, lux: 250.0, temperature_k: 4100.0, contrast: 1.0, matrix: None, tones: None }
+            Light {
+                gain: 3.5,
+                lux: 250.0,
+                temperature_k: 4100.0,
+                contrast: 1.0,
+                matrix: None,
+                tones: None,
+                notes: None
+            }
         );
         assert_eq!(got.bright, None, "not measured");
         let got = wait(&mut service).unwrap();
@@ -477,16 +488,17 @@ pub(crate) mod tests {
                 reply[3] = b'3';
                 reply.extend([matrix; 9].map(f32::to_le_bytes).concat());
                 reply.extend([tone; 128].map(u32::to_le_bytes).concat());
+                reply.extend([matrix; 16].map(f32::to_le_bytes).concat());
                 client.write_all(&reply).unwrap();
             }
         });
         let mut service = ExposureService::connect(&path).unwrap();
         let mut looks = (5..8).map(|sequence| {
             service.submit(sequence, 1000, 64, &[9; 100]).unwrap();
-            wait(&mut service).map(|got| (got.light.matrix, got.light.tones))
+            wait(&mut service).map(|got| (got.light.matrix, got.light.tones, got.light.notes))
         });
-        assert_eq!(looks.next().unwrap().unwrap(), (None, None), "nothing yet");
-        assert_eq!(looks.next().unwrap().unwrap(), (Some([1.5; 9]), Some([4096; 128])));
+        assert_eq!(looks.next().unwrap().unwrap(), (None, None, None), "nothing yet");
+        assert_eq!(looks.next().unwrap().unwrap(), (Some([1.5; 9]), Some([4096; 128]), Some([1.5; 16])));
         assert!(looks.next().unwrap().is_err(), "the image processor cannot do this");
         server.join().unwrap();
     }

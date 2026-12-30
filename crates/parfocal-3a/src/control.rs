@@ -1133,7 +1133,15 @@ mod tests {
             isp_gain: 1.5,
             predictive: 1.1,
             white_balance: [1.8, 1.0, 2.2],
-            light: Light { gain: 1.7, lux: 250.0, temperature_k: 4000.0, contrast: 1.2, matrix: None, tones: None },
+            light: Light {
+                gain: 1.7,
+                lux: 250.0,
+                temperature_k: 4000.0,
+                contrast: 1.2,
+                matrix: None,
+                tones: None,
+                notes: None,
+            },
             settled: true,
             bright: None,
         }

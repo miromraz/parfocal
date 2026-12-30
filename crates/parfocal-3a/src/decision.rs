@@ -41,4 +41,6 @@ pub struct Light {
     /// The tone curve before all others, in place of that in the tuning: 64 factors in 1/4096,
     /// then the slopes between them, as the image processor of Titan 170 takes them.
     pub tones: Option<[u32; 128]>,
+    /// What the service leaves for programs that make photos of raw frames. Nobody here reads it.
+    pub notes: Option<[f32; 16]>,
 }
