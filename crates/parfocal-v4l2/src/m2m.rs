@@ -30,9 +30,13 @@ const SIDES: [u32; 2] = [abi::V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, abi::V4L2_BUF_T
 
 impl Converter {
     /// `input` asks for a width, height and format. `None` keeps what the driver starts with,
-    /// and `FourCc(0)` leaves the format to it. Returns the formats of the input and the
-    /// output, too.
-    pub fn open(path: &Path, input: Option<(u32, u32, FourCc)>) -> Result<(Self, [Planes; 2])> {
+    /// and `FourCc(0)` leaves the format to it. `output` is the same for the other side, for a
+    /// device whose job depends on it. Returns the formats of the input and the output, too.
+    pub fn open(
+        path: &Path,
+        input: Option<(u32, u32, FourCc)>,
+        output: Option<(u32, u32, FourCc)>,
+    ) -> Result<(Self, [Planes; 2])> {
         let file = open_rw(path)?;
         let format = |side: u32, wanted: Option<(u32, u32, FourCc)>| -> Result<Planes> {
             let mut f = abi::v4l2_format { type_: side, ..Default::default() };
@@ -61,7 +65,7 @@ impl Converter {
             })
         };
         // The size of the input decides that of the output.
-        let formats = [format(SIDES[0], input)?, format(SIDES[1], None)?];
+        let formats = [format(SIDES[0], input)?, format(SIDES[1], output)?];
         let planes = [formats[0].sizes.len(), formats[1].sizes.len()];
         Ok((Self { file, planes, busy: false }, formats))
     }

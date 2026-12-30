@@ -25,6 +25,7 @@ pub mod colour;
 pub mod ife;
 pub mod ltm;
 pub mod maths;
+pub mod merged;
 pub mod motion;
 pub mod still;
 pub mod tf;

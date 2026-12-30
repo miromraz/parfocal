@@ -110,7 +110,7 @@ impl Photos {
         let whole = Rect { left: 0, top: 0, width: raw.width, height: raw.height };
         let make = move || -> io::Result<Photo> {
             let settings = isp_settings(tuning.as_ref(), &used, line_ns, (whole, None));
-            let (mut developer, format) = Developer::open(&data, raw).map_err(io::Error::other)?;
+            let (mut developer, format) = Developer::open(&data, None, raw).map_err(io::Error::other)?;
             let picture = developer.make(&[(&buffer, settings)], Kind::Single).map_err(io::Error::other)?;
             Ok(Photo {
                 picture: copy(&picture, format)?,
