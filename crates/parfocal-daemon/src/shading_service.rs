@@ -48,6 +48,21 @@ pub(crate) struct PhotoShading {
 }
 
 impl PhotoShading {
+    /// The same for a photo with all lines of the sensor. The stream can lack some at the top and
+    /// bottom. Its outer cells stand for those.
+    pub fn whole(mut self, lines: u32) -> Self {
+        let [_, height] = self.readout;
+        let row = |i: u32| {
+            let middle = (2 * i + 1) * lines / (2 * CELLS[1]);
+            let there = middle.saturating_sub((lines - height) / 2) * CELLS[1] / height;
+            let size = CELLS[0] as usize * CELL;
+            &self.cells.0[there.min(CELLS[1] - 1) as usize * size..][..size]
+        };
+        self.cells = Cells((0..CELLS[1]).flat_map(row).copied().collect());
+        self.readout[1] = lines;
+        self
+    }
+
     /// Wait for the corrected gains. Photos have a mesh of their own, and do not depend on the
     /// frames before.
     pub fn correct(&self, lux: f32, mesh: &ShadingMesh) -> io::Result<Vec<f32>> {
@@ -259,6 +274,24 @@ mod tests {
         server.join().unwrap();
         assert_eq!([200.0, 203.3, 203.4, 215.0, 220.0].map(|lux| darkest(lux, (200.0, 220.0))), [1, 1, 2, 3, 4]);
         assert_eq!(darkest(150.0, (0.0, 0.0)), 4);
+    }
+
+    #[test]
+    fn outer_cells_stand_for_missing_lines() {
+        let row = CELLS[0] as usize * CELL;
+        let photo = PhotoShading {
+            path: Path::new("/").into(),
+            readout: [4624, 2604],
+            light: (0.0, 0.0),
+            cells: Cells((0..24).flat_map(|i| vec![i; row]).collect()),
+            wire: Arc::default(),
+        };
+        let rows = |photo: &PhotoShading| photo.cells.0.iter().step_by(row).copied().collect::<Vec<_>>();
+        assert_eq!(rows(&photo.clone().whole(2604)), (0..24).collect::<Vec<_>>());
+        let whole = photo.whole(3468);
+        assert_eq!(whole.readout, [4624, 3468]);
+        let want = [0, 0, 0, 0, 2, 3, 4, 6, 7, 8, 10, 11, 12, 13, 15, 16, 17, 19, 20, 21, 23, 23, 23, 23];
+        assert_eq!(rows(&whole), want);
     }
 
     /// The gains that the original gave the hardware for photos, from the same light and cells.
