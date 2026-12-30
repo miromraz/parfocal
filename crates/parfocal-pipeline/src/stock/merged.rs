@@ -8,8 +8,7 @@
 
 use super::{
     anr::anr10,
-    bps::bps,
-    maths::{blend_rows, require},
+    bps::{bps, bps_of},
     motion::ica2_lut,
     still::still,
     tf::{tf10, TfJob, TfKind},
@@ -19,7 +18,6 @@ use super::{
 
 /// Control numbers of the driver's `qcom-icp-bps.h` and `qcom-icp-ipe.h`.
 const BLOCKS: u32 = 0x0098_0900 + 0x1340;
-const BROKEN_PIXELS: u32 = BLOCKS + 12;
 const GREEN_BALANCE: u32 = BLOCKS + 13;
 const COLOUR_NOISE: u32 = BLOCKS + 14;
 const MODULES_OFF: u32 = BLOCKS + 17;
@@ -57,7 +55,7 @@ pub fn registration(picture: Picture) -> (u32, u32) {
 /// tuning made of it.
 pub fn raw(tree: &Tree, shot: &Shot, exposures: f64) -> Result<Controls> {
     let tree = tree.get("raws")?;
-    let mut controls = bps(tree, shot)?;
+    let mut controls = bps_of(tree, shot, exposures)?;
     controls.retain(|(id, _)| *id != COLOUR_NOISE);
     // The driver can only leave out the noise filter in the green balance for the main camera.
     // For the others it filters with no strength, which is the same.
@@ -70,30 +68,10 @@ pub fn raw(tree: &Tree, shot: &Shot, exposures: f64) -> Result<Controls> {
             MODULES_OFF if quiet => *data = bytes(&[COLOUR_NOISE_BLOCK]),
             MODULES_OFF => *data = bytes(&[word(data) | COLOUR_NOISE_BLOCK]),
             GREEN_BALANCE if quiet => data[6..8].fill(0),
-            BROKEN_PIXELS => broken_pixels(tree.get("bps")?, shot.lux, exposures, data)?,
             _ => {}
         }
     }
     Ok(controls)
-}
-
-/// What `bps` leaves out here: the ratio of the exposures, and the thresholds of a camera that
-/// goes by the light index instead of the gain.
-fn broken_pixels(tree: &Tree, lux: f64, exposures: f64, data: &mut [u8]) -> Result<()> {
-    let mut put = |at: usize, value: f64| {
-        data[2 * at..][..2].copy_from_slice(&((value + 0.5) as u16).to_le_bytes());
-    };
-    put(10, exposures * 1024.0);
-    put(11, 256.0 / exposures);
-    let Some(rows) = tree.member("pdpc_lux") else { return Ok(()) };
-    let region = blend_rows(rows, "lux", lux)?;
-    require(region.len() == 12, "thresholds for broken pixels")?;
-    for (at, from) in [0, 1, 4, 5, 6, 7, 8, 11].into_iter().enumerate() {
-        put(at, region[from].clamp(0.0, if from < 2 { 255.0 } else { 16383.0 }));
-    }
-    put(8, region[10].trunc());
-    put(9, region[9].trunc());
-    Ok(())
 }
 
 /// To clean the merged picture of noise in colours.

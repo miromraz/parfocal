@@ -48,7 +48,7 @@ pub fn bps(tree: &Tree, shot: &Shot) -> Result<Controls> {
 
 /// `exposures`: how much more light the longest exposure gets than the shortest. The contrast is
 /// close to it, but not the same.
-fn bps_of(tree: &Tree, shot: &Shot, exposures: f64) -> Result<Controls> {
+pub(super) fn bps_of(tree: &Tree, shot: &Shot, exposures: f64) -> Result<Controls> {
     let tree = tree.get("bps")?;
     let [red, green, blue] = shot.white_balance;
     let Shot { gain, lux, temperature_k: cct, contrast, digital_gain, .. } = *shot;
