@@ -6,7 +6,11 @@ use crate::{
     service::{connect, unknown, Fields, Wire},
 };
 use parfocal_pipeline::ShadingMesh;
-use std::{io, path::Path, sync::Arc, thread, time::Duration};
+use std::{
+    io,
+    path::Path,
+    sync::{Arc, Mutex, PoisonError},
+};
 
 /// Points of the mesh for each colour, and values for all of them.
 const MESH: [u32; 2] = [17, 13];
@@ -39,22 +43,23 @@ pub(crate) struct PhotoShading {
     readout: [u32; 2],
     light: (f32, f32),
     cells: Cells,
+    /// The photos of a session share a connection. It saves most of the time, and the service takes only four.
+    wire: Arc<Mutex<Option<Wire>>>,
 }
 
 impl PhotoShading {
     /// Wait for the corrected gains. Photos have a mesh of their own, and do not depend on the
     /// frames before.
     pub fn correct(&self, lux: f32, mesh: &ShadingMesh) -> io::Result<Vec<f32>> {
-        let mut service = ShadingService::connect(&self.path, self.readout.into(), self.light)?;
-        let darkest = darkest(lux, self.light);
-        service.wire.send(request(self.readout, darkest, &self.cells, mesh, false), 4 + 4 * GAINS);
-        loop {
-            // The wire gives up on a service that hangs.
-            if let Some((_, gains)) = service.receive()? {
-                return Ok(gains);
-            }
-            thread::sleep(Duration::from_millis(1));
-        }
+        let request = request(self.readout, darkest(lux, self.light), &self.cells, mesh, false);
+        let mut kept = self.wire.lock().unwrap_or_else(PoisonError::into_inner);
+        let ask = |mut wire: Wire| wire.ask(request.clone(), 4 + 4 * GAINS).map(|answer| (wire, answer));
+        // The service can have ended since the last photo.
+        let again = kept.take().and_then(|wire| ask(wire).ok());
+        let (wire, answer) = again.map_or_else(|| ask(open(&self.path)?), Ok)?;
+        let gains = gains(&answer)?;
+        *kept = Some(wire);
+        Ok(gains)
     }
 }
 
@@ -62,6 +67,8 @@ impl PhotoShading {
 pub(crate) struct ShadingService {
     wire: Wire,
     path: Arc<Path>,
+    /// See `PhotoShading`.
+    photos: Arc<Mutex<Option<Wire>>>,
     readout: [u32; 2],
     /// See `shading_light` in the tuning.
     light: (f32, f32),
@@ -71,14 +78,25 @@ pub(crate) struct ShadingService {
 
 impl ShadingService {
     pub fn connect(path: &Path, readout: (u32, u32), light: (f32, f32)) -> io::Result<Self> {
-        let mut wire = Wire::new(connect(path)?)?;
-        wire.send(b"C\0\0\0\0".to_vec(), 0);
-        Ok(Self { wire, path: path.into(), readout: readout.into(), light, frame: 0 })
+        Ok(Self {
+            wire: open(path)?,
+            path: path.into(),
+            photos: Arc::default(),
+            readout: readout.into(),
+            light,
+            frame: 0,
+        })
     }
 
     /// For a photo of the scene in `cells`.
     pub fn photo(&self, cells: &Cells) -> PhotoShading {
-        PhotoShading { path: self.path.clone(), readout: self.readout, light: self.light, cells: cells.clone() }
+        PhotoShading {
+            path: self.path.clone(),
+            readout: self.readout,
+            light: self.light,
+            cells: cells.clone(),
+            wire: self.photos.clone(),
+        }
     }
 
     /// The service still works on an earlier frame, so this one would be late.
@@ -94,13 +112,23 @@ impl ShadingService {
 
     /// Corrected gains, and the frame that they come from.
     pub fn receive(&mut self) -> io::Result<Option<(u32, Vec<f32>)>> {
-        let Some(answer) = self.wire.receive()? else { return Ok(None) };
-        let gains: Vec<f32> = answer[4..].chunks_exact(4).map(|v| f32::from_bits(Fields(v).long(0))).collect();
-        if Fields(&answer).long(0) != 0 || !gains.iter().all(|gain| (1.0..=8.0).contains(gain)) {
-            return Err(unknown("lens shading"));
-        }
-        Ok(Some((self.frame, gains)))
+        self.wire.receive()?.map(|answer| Ok((self.frame, gains(&answer)?))).transpose()
     }
+}
+
+/// A new session of the service.
+fn open(path: &Path) -> io::Result<Wire> {
+    let mut wire = Wire::new(connect(path)?)?;
+    wire.send(b"C\0\0\0\0".to_vec(), 0);
+    Ok(wire)
+}
+
+fn gains(answer: &[u8]) -> io::Result<Vec<f32>> {
+    let gains: Vec<f32> = answer[4..].chunks_exact(4).map(|v| f32::from_bits(Fields(v).long(0))).collect();
+    if Fields(answer).long(0) != 0 || !gains.iter().all(|gain| (1.0..=8.0).contains(gain)) {
+        return Err(unknown("lens shading"));
+    }
+    Ok(gains)
 }
 
 /// The lowest level that counts, from 1 in bright light to 4 in the dark.
@@ -206,14 +234,28 @@ mod tests {
 
         // A photo has its own connection, and nothing to do with the frames before.
         let (path, server) = serve("photo-shading", move |mut client| {
-            let mut request = vec![0; 5 + REQUEST];
-            client.read_exact(&mut request).unwrap();
-            assert_eq!((&request[..6], request[5 + 5 + 77]), (&b"C\0\0\0\0P"[..], 4));
-            assert_eq!(request[5 + 5 + 108..][..4], [0; 4]);
-            client.write_all(&answer(0, 1.5)).unwrap();
+            client.read_exact(&mut [0; 5]).unwrap();
+            for gain in [1.5, 1.25] {
+                let mut request = vec![0; REQUEST];
+                client.read_exact(&mut request).unwrap();
+                assert_eq!((request[0], request[5 + 77]), (b"P"[0], 4));
+                assert_eq!(request[5 + 108..][..4], [0; 4]);
+                client.write_all(&answer(0, gain)).unwrap();
+            }
         });
-        let service = PhotoShading { path: path.into(), ..service.photo(&cells) };
-        assert_eq!(service.correct(300.0, &mesh).unwrap(), vec![1.5; GAINS]);
+        let photo = PhotoShading { path: path.into(), ..service.photo(&cells) };
+        // The second one shares the connection.
+        assert_eq!(photo.correct(300.0, &mesh).unwrap(), vec![1.5; GAINS]);
+        assert!(service.photo(&cells).wire.lock().unwrap().is_some());
+        assert_eq!(photo.correct(300.0, &mesh).unwrap(), vec![1.25; GAINS]);
+        server.join().unwrap();
+        // The service has ended. The next photo starts it again.
+        let (path, server) = serve("photo-shading-again", move |mut client| {
+            client.read_exact(&mut vec![0; 5 + REQUEST]).unwrap();
+            client.write_all(&answer(0, 1.75)).unwrap();
+        });
+        let photo = PhotoShading { path: path.into(), ..photo };
+        assert_eq!(photo.correct(300.0, &mesh).unwrap(), vec![1.75; GAINS]);
         server.join().unwrap();
         assert_eq!([200.0, 203.3, 203.4, 215.0, 220.0].map(|lux| darkest(lux, (200.0, 220.0))), [1, 1, 2, 3, 4]);
         assert_eq!(darkest(150.0, (0.0, 0.0)), 4);
@@ -225,7 +267,7 @@ mod tests {
     fn photos_as_recorded() {
         let root = env::var("PARFOCAL_SHADING").expect("PARFOCAL_SHADING has to name the recordings");
         let files = fs::read_dir(root).unwrap().map(|entry| entry.unwrap().path());
-        let mut wrong = vec![];
+        let (mut wrong, wire) = (vec![], Arc::default());
         for file in files.filter(|path| path.extension().is_some_and(|e| e == "shade")) {
             let data = fs::read(&file).unwrap();
             let (fields, (cells, want)) = (Fields(&data), data[24..].split_at(768 * CELL));
@@ -266,6 +308,7 @@ mod tests {
                 readout: [width, height],
                 light: (bright, dark),
                 cells: Cells(cells.into()),
+                wire: Arc::clone(&wire),
             };
             let gains = photo.correct(lux, &developer.shading_mesh(&settings).unwrap()).unwrap();
             let codes = gains.iter().map(|gain| (gain * 1024.0 + 0.5) as i64);

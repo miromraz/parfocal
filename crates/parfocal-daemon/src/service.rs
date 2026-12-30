@@ -101,7 +101,7 @@ impl Wire {
     }
 
     /// Send a request, wait for its answer and drop the answers before it.
-    fn ask(&mut self, request: Vec<u8>, answer: usize) -> io::Result<Vec<u8>> {
+    pub fn ask(&mut self, request: Vec<u8>, answer: usize) -> io::Result<Vec<u8>> {
         self.send(request, answer);
         loop {
             // The thread gives up by itself.
