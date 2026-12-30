@@ -1,7 +1,10 @@
 //! One camera from sensor to finished picture: CAMSS, the 3A loop and the GPU. The GPU
 //! develops raw frames, or only converts what a hardware image processor made of them.
 
-use crate::{CameraStream, Controls, Mode, Part, SAME_APP};
+use crate::{
+    photos::{Photos, Taken, RAWS},
+    CameraStream, Controls, Mode, Part, Reply, SAME_APP,
+};
 use parfocal_3a::{ControlLoop, Exposure, FocusState, Manual, Processing, Reached, SensorRange, Settings, Tuning};
 use parfocal_discovery::{Camera, MediaGraph};
 use parfocal_pipeline::{
@@ -139,6 +142,8 @@ pub struct SoftIspCamera {
     manual_exposure: bool,
     /// A focus request that came while no control loop was there.
     focus_wanted: bool,
+    /// Keep raw frames for photos until the stream ends.
+    photos_wanted: bool,
     running: Option<Running>,
     /// Waits for a start that was cancelled, and closes the hardware after it.
     leaving: Option<JoinHandle<()>>,
@@ -158,6 +163,7 @@ struct Running<C = CamssBackend, I = VulkanIsp> {
     free: VecDeque<u32>,
     /// Frames in the ISP, oldest first.
     processing: VecDeque<Submitted>,
+    photos: Photos,
     /// How the last finished frame was taken.
     used: Option<Processing>,
     last_frame: Instant,
@@ -220,6 +226,7 @@ impl SoftIspCamera {
             stock: StockTuning::default(),
             manual_exposure: false,
             focus_wanted: false,
+            photos_wanted: false,
             running: None,
             leaving: None,
         }
@@ -266,6 +273,30 @@ impl SoftIspCamera {
                     reached.focus = None;
                 }
             }
+        }
+    }
+
+    /// Get raw frames for photos beside the stream, or beside the next one.
+    pub fn prepare_photos(&mut self) -> io::Result<()> {
+        let already = mem::replace(&mut self.photos_wanted, true);
+        if already || self.running.is_none() {
+            return Ok(());
+        }
+        self.restart()
+    }
+
+    /// Take a photo of this moment while the stream goes on.
+    pub fn take_photo(&mut self, reply: Reply) {
+        let no = |why: &str| Err(io::Error::new(io::ErrorKind::Unsupported, why));
+        let Some(r) = &mut self.running else { return reply(no("no stream runs")) };
+        let hardware = self.stock.plan(r.mode).0.filter(|_| self.processor);
+        if self.stock.photos.is_none() || !matches!(hardware, Some(StreamUse::Processed { .. })) {
+            return reply(no("this stream has no photos beside it"));
+        }
+        r.photos.ask(reply);
+        // Without the frames, this photo comes after a restart.
+        if let Err(e) = self.prepare_photos() {
+            eprintln!("{}: {e}", self.camera.id);
         }
     }
 
@@ -322,6 +353,7 @@ impl SoftIspCamera {
         if let Some(Parts { isp, mut capture, started }) = r.parts.take() {
             self.reached = Some((started.control.reached(), started.line_ns));
             r.first_sequence = r.next_sequence;
+            r.photos.forget_frames();
             r.used = None;
             let job = self.job(r.mode, r.cancelled.clone());
             r.worker = Some(thread::Builder::new().name("parfocal-start".into()).spawn(move || {
@@ -364,6 +396,7 @@ impl SoftIspCamera {
             mode,
             hardware: hardware.filter(|_| self.processor),
             stock,
+            raws: if self.photos_wanted && self.stock.photos.is_some() { RAWS } else { 0 },
             cancelled,
         }
     }
@@ -404,6 +437,8 @@ struct Job {
     /// Try the hardware image processors first.
     hardware: Option<StreamUse>,
     stock: Option<Arc<[u8]>>,
+    /// Buffers for raw frames beside the pictures.
+    raws: u32,
     cancelled: Arc<AtomicBool>,
 }
 
@@ -412,6 +447,7 @@ impl Job {
         if let Some(Err(e)) = self.stock.as_ref().map(|data| backend.set_tuning(data)) {
             eprintln!("{}: {e}, going on without it", self.camera.id);
         }
+        backend.keep_raw(self.raws);
         let deadline = Instant::now() + CLOSING;
         let mut retried = false;
         let mut hardware = self.hardware;
@@ -534,7 +570,7 @@ fn black_level(tuning: Option<&Tuning>) -> [f32; 4] {
     tuning.map_or([0.0; 4], |t| t.black_level.map(|b| f32::from(b) / ((1u32 << t.bit_depth) - 1) as f32))
 }
 
-fn isp_settings<'a>(
+pub(crate) fn isp_settings<'a>(
     tuning: Option<&'a Tuning>,
     used: &Processing,
     line_ns: f64,
@@ -714,6 +750,8 @@ impl<C: HardwareIspBackend, I: SoftIsp<Error = io::Error> + Send + 'static> Runn
             let used = started.control.processing(newest + 2);
             capture.set_isp(&isp_settings(tuning, &used, started.line_ns, started.aim)).map_err(io::Error::other)?;
         }
+        let taken = Taken { tuning, line_ns: started.line_ns, shown: started.aim.0 };
+        self.photos.advance(capture, |sequence| started.control.processing(sequence), taken)?;
         let (good, bad): (Vec<_>, Vec<_>) =
             frames.into_iter().partition(|f| !f.corrupt && f.bytes_used >= started.size);
         if !good.is_empty() {
@@ -825,6 +863,7 @@ impl CameraStream for SoftIspCamera {
             free: (0..outputs.len() as u32).collect(),
             outputs,
             processing: VecDeque::new(),
+            photos: Photos::new(self.stock.photos.clone()),
             used: None,
             last_frame: Instant::now(),
             restarts: 0,
@@ -861,7 +900,7 @@ impl CameraStream for SoftIspCamera {
 
     fn stop(&mut self) {
         let Some(mut r) = self.running.take() else { return };
-        (self.stopped, self.focus_wanted) = (Some(Instant::now()), false);
+        (self.stopped, self.focus_wanted, self.photos_wanted) = (Some(Instant::now()), false, false);
         let used = self.wanted();
         self.manual_exposure = used.exposure_us.is_some() || used.gain.is_some();
         r.cancelled.store(true, Ordering::Relaxed);
@@ -1178,6 +1217,7 @@ mod tests {
             outputs: vec![],
             free: (0..OUTPUT_BUFFERS).collect(),
             processing: VecDeque::new(),
+            photos: Photos::default(),
             used: None,
             last_frame: Instant::now(),
             restarts: 0,

@@ -186,3 +186,66 @@ fn closing_during_the_start() {
         }
     }
 }
+
+/// Photos beside a stream, the first one without any preparation. The stream has no gap at the
+/// others.
+#[test]
+#[ignore = "needs a phone with Qualcomm's converters and the manufacturer's tuning"]
+fn photos_beside_a_stream() {
+    let only = std::env::var("PARFOCAL_CAMERA").ok();
+    'cameras: for (name, mut camera, sizes) in cameras() {
+        if only.as_ref().is_some_and(|only| *only != name) {
+            continue;
+        }
+        let modes = output_modes(&sizes);
+        camera.start(*modes.iter().find(|m| m.format.width == 1440).unwrap_or(&modes[0])).unwrap();
+        let mut last = None;
+        for round in 0..3 {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (mut asked, mut seen, mut longest) = (None, 0, 0);
+            let begin = Instant::now();
+            let photo = loop {
+                assert!(begin.elapsed() < Duration::from_secs(12), "{name}: no photo");
+                for f in camera.process().unwrap() {
+                    if let Some(last) = last.filter(|_| asked.is_some()) {
+                        longest = longest.max(f.timestamp_ns - last);
+                    }
+                    last = Some(f.timestamp_ns);
+                    camera.release(f.buffer).unwrap();
+                    seen += 1;
+                    if seen == 30 {
+                        let tx = tx.clone();
+                        camera.take_photo(Box::new(move |photo| tx.send(photo).unwrap()));
+                        asked = Some((Instant::now(), f.timestamp_ns));
+                    }
+                }
+                match rx.try_recv() {
+                    Ok(Err(e)) if e.kind() == std::io::ErrorKind::Unsupported => {
+                        println!("{name}: {e}");
+                        continue 'cameras;
+                    }
+                    Ok(photo) => break photo.unwrap(),
+                    Err(_) => {}
+                }
+                sleep(Duration::from_millis(1));
+            };
+            let (at, shown) = asked.unwrap();
+            println!(
+                "{name} photo {round}: {}x{} after {} ms, {} ms from the last picture, longest gap {} ms, {:.0} us x{:.2}",
+                photo.format.width,
+                photo.format.height,
+                at.elapsed().as_millis(),
+                (photo.timestamp_ns - shown) / 1_000_000,
+                longest / 1_000_000,
+                photo.exposure_us,
+                photo.gain,
+            );
+            if let (Ok(out), 2) = (std::env::var("PARFOCAL_OUT"), round) {
+                let (w, h) = (photo.format.width, photo.format.height);
+                let mut file = fs::File::create(format!("{out}/{name}-{w}x{h}.nv12")).unwrap();
+                std::io::copy(&mut fs::File::from(photo.picture), &mut file).unwrap();
+            }
+        }
+        camera.stop();
+    }
+}

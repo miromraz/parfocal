@@ -3,10 +3,12 @@
 mod daemon;
 #[cfg(feature = "dbus")]
 pub mod dbus;
+mod photos;
 mod pw;
 mod stream;
 
 pub use daemon::{CameraStream, Daemon};
+pub use photos::{Photo, Reply};
 pub use pw::PipeWireFrontend;
 pub use stream::{largest, output_modes, Finished, SharedDevice, SoftIspCamera, Status, StockTuning};
 

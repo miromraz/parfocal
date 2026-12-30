@@ -2,6 +2,7 @@
 //! VFE stores raw frames through its raw dump interface (RDI). With an extended driver it
 //! can also process them on its pixel path (PIX).
 
+pub use crate::photo::Developer;
 use crate::{
     ipe::{Ipe, Program},
     photo::Photo,

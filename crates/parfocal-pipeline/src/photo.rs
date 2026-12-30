@@ -14,11 +14,15 @@ use std::{
     collections::VecDeque,
     os::fd::{AsFd, BorrowedFd},
     sync::Arc,
+    thread::sleep,
+    time::{Duration, Instant},
 };
 
 /// Names of the video nodes.
 const DEVELOPER: &str = "qcom-icp-bps";
 const FINISHER: &str = "qcom-icp-ipe-still";
+/// Both processors together need a tenth of this for a photo.
+const STUCK: Duration = Duration::from_secs(2);
 /// The picture with a quarter, a sixteenth and a 64th of the width as well, in formats that
 /// only the two processors know.
 const PYRAMID: FourCc = FourCc(u32::from_le_bytes(*b"QBPY"));
@@ -204,6 +208,48 @@ impl Photo {
         let output = self.free[0];
         let target = [(&self.outputs[output as usize], self.size)];
         Ok(self.finisher.run((0, &input), (output, &target), frame.timestamp_ns)?)
+    }
+}
+
+/// Makes photos of raw frames that a stream kept, one after the other.
+pub struct Developer {
+    photo: Photo,
+    format: PixelFormat,
+}
+
+impl Developer {
+    /// `tuning` is the manufacturer's, as for the backend. `raw` and `order` describe the frames.
+    pub fn open(tuning: &[u8], raw: PixelFormat, order: BayerOrder) -> Result<Self> {
+        let (photo, format) = Photo::open(Arc::new(Tree::parse(tuning)?), raw, order)?;
+        Ok(Self { photo, format })
+    }
+
+    /// Of the photos.
+    pub fn format(&self) -> PixelFormat {
+        self.format
+    }
+
+    /// Waits until the photo is finished. After an error, open another developer.
+    pub fn make(&mut self, frames: &[(&DmaBuf, IspSettings)]) -> Result<&DmaBuf> {
+        let [(raw, settings)] = frames else {
+            return Err(Error::Unsupported(format!("a photo of {} frames", frames.len())));
+        };
+        let photo = &mut self.photo;
+        if photo.outputs.is_empty() {
+            photo.allocate(&[raw.try_clone()?], 1)?;
+        }
+        photo.inputs = vec![raw.try_clone()?];
+        let frame = Frame { index: 0, sequence: 0, timestamp_ns: 0, bytes_used: self.format.size, corrupt: false };
+        photo.waiting = Some((frame, shot(settings)));
+        photo.give(0)?;
+        let begin = Instant::now();
+        while photo.advance()?.1.is_none() {
+            if begin.elapsed() > STUCK {
+                return Err(Error::Unsupported("the processors do not finish".into()));
+            }
+            sleep(Duration::from_millis(1));
+        }
+        Ok(&photo.outputs[0])
     }
 }
 

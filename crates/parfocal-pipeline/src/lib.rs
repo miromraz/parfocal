@@ -199,16 +199,22 @@ pub trait HardwareIspBackend: PipelineBackend {
 
     /// Also deliver the sensor's raw frames while [`StreamUse::Processed`] runs, in this many
     /// buffers. 0 is the default and means none. Call it before `configure_streams`.
-    fn keep_raw(&mut self, buffers: u32);
+    fn keep_raw(&mut self, _buffers: u32) {}
 
     /// Format and buffers of these raw frames. `None` if the hardware cannot deliver them.
-    fn raw_frames(&self) -> Option<(PixelFormat, BayerOrder, &[DmaBuf])>;
+    fn raw_frames(&self) -> Option<(PixelFormat, BayerOrder, &[DmaBuf])> {
+        None
+    }
 
     /// The next raw frame. Its number is that of the picture that shows the same. Take them
     /// whenever one of `poll_fds` is readable, and give them back soon.
-    fn take_raw(&mut self) -> Result<Option<Frame>>;
+    fn take_raw(&mut self) -> Result<Option<Frame>> {
+        Ok(None)
+    }
 
-    fn give_raw(&mut self, buffer: u32) -> Result<()>;
+    fn give_raw(&mut self, _buffer: u32) -> Result<()> {
+        Ok(())
+    }
 
     /// Where the picture of a frame shows `part` of the readout. A crop takes time to
     /// apply, and hardware that cannot enlarge delivers more than a deep zoom needs.
