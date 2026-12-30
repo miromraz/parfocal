@@ -194,6 +194,12 @@ impl Titan170 {
         Ok(self.update_of(sequence)?.map_or(whole, |(w, _)| project(part, w.crop, self.output)))
     }
 
+    /// The part of the readout that fills the delivered picture of a frame.
+    pub fn shown(&mut self, sequence: u32) -> Result<Rect> {
+        let whole = Rect { left: 0, top: 0, width: self.readout.0, height: self.readout.1 };
+        Ok(self.update_of(sequence)?.map_or(whole, |(w, _)| w.crop))
+    }
+
     /// Measurements of a frame, or `None` when there are none yet. Frames that were
     /// measured in another place than the last settings ask for are left out.
     pub fn take_statistics(&mut self) -> Result<Option<FrameStats>> {

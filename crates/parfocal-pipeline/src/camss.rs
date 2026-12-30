@@ -737,6 +737,10 @@ impl HardwareIspBackend for CamssBackend {
         self.photo().map(|_| Ok(part)).unwrap_or_else(|| self.isp()?.locate(sequence, part))
     }
 
+    fn shown(&mut self, sequence: u32) -> Result<Rect> {
+        self.isp()?.shown(sequence)
+    }
+
     fn take_statistics(&mut self) -> Result<Option<FrameStats>> {
         match self.photo() {
             Some(photo) => Ok(photo.take_statistics()),

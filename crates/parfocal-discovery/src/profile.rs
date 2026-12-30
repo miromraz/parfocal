@@ -94,6 +94,8 @@ pub struct ControlService {
     pub focus: Option<FocusSocket>,
     /// A program that corrects the lens shading. It needs `shading_light` in the tuning.
     pub shading: Option<PathBuf>,
+    /// A program that finds faces. Those for exposure and focus have to know its answers.
+    pub faces: Option<PathBuf>,
 }
 
 /// A program that moves the lens. It works with the decisions of the one for exposure.

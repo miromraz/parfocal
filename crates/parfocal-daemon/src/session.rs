@@ -1,6 +1,7 @@
 //! Connects the control loop of one stream with the services that the phone's profile names.
 
 use crate::{
+    face_service::{FaceService, Faces},
     focus_service::{FocusService, Shot},
     service::{ExposureService, PhotoExposure, Wishes},
     shading_service::{Cells, ShadingService},
@@ -9,7 +10,7 @@ use crate::{
 use parfocal_3a::{ControlLoop, Decision, FocusState};
 use parfocal_discovery::ControlService;
 use parfocal_pipeline::{FocusWindows, HardwareIspBackend, RawStatistics};
-use parfocal_v4l2::Rect;
+use parfocal_v4l2::{DmaBuf, Frame, PixelFormat, Rect};
 use std::{
     collections::VecDeque,
     io,
@@ -38,6 +39,9 @@ pub(crate) struct Session {
     cells: VecDeque<(u32, Cells)>,
     /// Corrected lens shading with the frames that it comes from, newest last.
     gains: VecDeque<(u32, Vec<f32>)>,
+    detector: Option<FaceService>,
+    /// The newest ones.
+    faces: Faces,
 }
 
 /// More frames than a decision needs to show.
@@ -111,7 +115,46 @@ impl Session {
             shading,
             cells: VecDeque::new(),
             gains: VecDeque::new(),
+            detector: None,
+            faces: Faces::none(),
         })
+    }
+
+    /// Look for faces in the pictures of this stream, if the phone has a service for that.
+    pub fn find_faces(&mut self, services: &[ControlService], pictures: &[DmaBuf], format: PixelFormat) {
+        let path = services.iter().find(|s| s.readout == self.readout).and_then(|s| s.faces.as_ref());
+        let Some(path) = path else { return };
+        match FaceService::connect(path, self.readout, pictures, format) {
+            Ok(detector) => {
+                eprintln!("{}: {} finds faces", self.name, path.display());
+                self.detector = Some(detector);
+            }
+            Err(e) => eprintln!("{}: {}: {e}, going on without faces", self.name, path.display()),
+        }
+    }
+
+    /// Give a finished picture to the face service, if it waits for one. The driver must not have
+    /// it back yet.
+    pub fn look(&mut self, frame: &Frame, capture: &mut impl HardwareIspBackend) {
+        let Some(detector) = self.detector.as_mut().filter(|d| !d.busy()) else { return };
+        let shown = capture.shown(frame.sequence).map_err(io::Error::other);
+        if let Err(e) = shown.and_then(|shown| detector.submit(frame, shown)) {
+            self.lose_faces(&e);
+        }
+    }
+
+    fn take_faces(&mut self) {
+        let Some(detector) = &mut self.detector else { return };
+        match detector.receive() {
+            Ok(Some(faces)) => self.faces = faces,
+            Ok(None) => {}
+            Err(e) => self.lose_faces(&e),
+        }
+    }
+
+    fn lose_faces(&mut self, error: &io::Error) {
+        eprintln!("{}: the face service failed: {error}, going on without faces", self.name);
+        (self.detector, self.faces) = (None, Faces::none());
     }
 
     /// Where to measure contrast.
@@ -135,6 +178,7 @@ impl Session {
         (shown, meter): (Rect, Option<Rect>),
     ) -> io::Result<()> {
         self.wish(control, meter);
+        self.take_faces();
         while let Some(decision) = self.exposure.receive()? {
             self.decision = decision;
             control.follow(decision);
@@ -274,7 +318,9 @@ impl Session {
     }
 
     /// Keep the session for the photo that may follow a viewfinder.
-    pub fn keep(self) -> Kept {
+    pub fn keep(mut self) -> Kept {
+        // It holds the memory of the stream's pictures.
+        self.detector = None;
         let kept = Arc::new(Mutex::new(Some(self)));
         let slot = kept.clone();
         let wait = move || {

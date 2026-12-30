@@ -809,7 +809,7 @@ fn capture(
     let processed = hardware.is_some();
     let stream = hardware.unwrap_or(StreamUse::Preview { min_size: size });
     let mut ready = ready(backend, job, stream, processed && job.stock.is_some())?;
-    let session = if matches!(hardware, Some(StreamUse::Processed { .. })) {
+    let mut session = if matches!(hardware, Some(StreamUse::Processed { .. })) {
         drop(session::take(&job.kept));
         let Ready { raw, range, control, .. } = &mut ready;
         let light = job.tuning.as_ref().and_then(|t| t.shading_light);
@@ -831,6 +831,9 @@ fn capture(
         frame
     } else {
         isp.import_processed(buffers, config.format)?;
+        if let Some(session) = &mut session {
+            session.find_faces(&job.services, buffers, config.format);
+        }
         frame * 3 / 2
     };
     if processed {
@@ -1085,6 +1088,9 @@ impl<C: HardwareIspBackend, I: SoftIsp<Error = io::Error> + Send + 'static> Runn
         // The viewfinder pauses while a photo needs other exposures.
         let (hidden, good): (Vec<_>, Vec<_>) =
             good.into_iter().partition(|f| started.control.processing(f.sequence).series.is_some());
+        if let (Some(session), Some(newest)) = (session, good.last()) {
+            session.look(newest, capture);
+        }
         // Skip the oldest frames while the GPU is behind or clients hold every buffer.
         let room = (PROCESSING - self.processing.len()).min(self.free.len());
         let skip = good.len().saturating_sub(room);
@@ -1493,6 +1499,9 @@ mod tests {
         }
         fn locate(&mut self, sequence: u32, part: Rect) -> parfocal_pipeline::Result<Rect> {
             Ok(Rect { left: sequence as i32, ..part })
+        }
+        fn shown(&mut self, _: u32) -> parfocal_pipeline::Result<Rect> {
+            unreachable!("only for a session")
         }
         fn take_statistics(&mut self) -> parfocal_pipeline::Result<Option<FrameStats>> {
             Ok(self.statistics.pop_front())

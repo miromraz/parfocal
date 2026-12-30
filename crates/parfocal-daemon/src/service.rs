@@ -14,9 +14,9 @@ use std::{
 };
 
 /// A service that takes longer is broken. The first answer can take a third of a second.
-const TIMEOUT: Duration = Duration::from_secs(2);
+pub(crate) const TIMEOUT: Duration = Duration::from_secs(2);
 /// For the greeting. A service that systemd starts now has its libraries to load first.
-const STARTING: Duration = Duration::from_secs(8);
+pub(crate) const STARTING: Duration = Duration::from_secs(8);
 /// Bytes of the statistics that a service takes, all blocks up to this type.
 const STATISTICS: usize = 302_216;
 const LAST_BLOCK: u16 = 0x8004;
@@ -73,6 +73,11 @@ impl Wire {
             }
         })?;
         Ok(Self { socket: own, requests, answers, waiting: 0 })
+    }
+
+    /// How long the next answers may take.
+    pub fn patience(&self, time: Duration) -> io::Result<()> {
+        self.socket.set_read_timeout(Some(time))
     }
 
     /// Errors come with the next answer.
