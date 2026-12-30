@@ -3,6 +3,7 @@
 //! PARFOCAL_RECORDING the file with the statistics of all frames, one after the other.
 //! PARFOCAL_DECISIONS is a text file with what the manufacturer's software decided on each:
 //! exposure in nanoseconds, gain, white balance, colour temperature, light index, settled.
+//! PARFOCAL_FACES is a file with an `A3D3` message to send before each frame.
 
 use parfocal_3a::{ControlLoop, SensorRange, Tuning};
 use parfocal_daemon::ExposureService;
@@ -43,9 +44,11 @@ fn decisions_reach_the_sensor_as_recorded() {
     control.follow(service.first);
     // As in a stream, where the first answer comes after the first frame.
     control.frame_done(0, 0.0);
+    let faces = std::env::var("PARFOCAL_FACES").ok().map(|file| fs::read(file).unwrap());
     let mut commands = vec![];
     for (sequence, (statistics, recorded)) in (0..).zip(recording.chunks(STATISTICS).zip(decisions.lines())) {
         let used = control.applied(sequence);
+        faces.iter().for_each(|message| service.faces(message));
         service.submit(sequence, used.exposure_lines as u32, used.gain_code as u32, statistics).unwrap();
         let begin = Instant::now();
         let d = loop {

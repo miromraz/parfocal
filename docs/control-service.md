@@ -130,6 +130,14 @@ The driver's code is not limited by the service. parfocal keeps it inside `lens_
 profile and reports the position where the lens really is. `start` in the profile is the pair of
 position and code that a new session begins with.
 
+### Faces for both
+
+`A3D3` goes to the sockets for exposure and for focus, has no answer and holds for all later
+statistics. The 496 bytes behind the name are the result of the service that finds faces, see below.
+parfocal sends every result, also the one without faces after a face is gone. A touch wins over a
+face: the service for exposure then has the part of `A3C1`, and that for focus the one of `A3C2`.
+parfocal sends this only if the profile names a service for faces, so older services never get it.
+
 ### Lens shading
 
 A lens darkens the edges of the picture, and not every colour alike. How much depends on the

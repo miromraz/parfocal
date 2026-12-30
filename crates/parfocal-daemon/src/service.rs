@@ -223,6 +223,11 @@ impl ExposureService {
         self.wire.send(request, 0);
     }
 
+    /// The faces for all statistics from now on, as an `A3D3` message.
+    pub fn faces(&mut self, message: &[u8]) {
+        self.wire.send(message.to_vec(), 0);
+    }
+
     /// The next decision, if there is one.
     pub fn receive(&mut self) -> io::Result<Option<Decision>> {
         self.wire.receive()?.map(|answer| decision(&answer)).transpose()
@@ -397,7 +402,7 @@ pub(crate) mod tests {
         decision
     }
 
-    fn greeting() -> Vec<u8> {
+    pub fn greeting() -> Vec<u8> {
         [b"A3H3".to_vec(), [0, 4].map(u32::to_le_bytes).concat(), reply(1, 0, 1000)].concat()
     }
 

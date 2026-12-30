@@ -19,7 +19,6 @@ const RESULT: usize = 496;
 
 /// The faces in a frame.
 pub(crate) struct Faces {
-    #[cfg_attr(not(test), expect(dead_code, reason = "nobody takes it yet"))]
     /// `A3D3`, the message for the services for exposure and focus.
     pub message: Vec<u8>,
     #[cfg_attr(not(test), expect(dead_code, reason = "nobody takes it yet"))]
@@ -158,7 +157,7 @@ fn faces(answer: &[u8], readout: (u32, u32)) -> Faces {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::service::tests::serve;
     use parfocal_softisp::{output_format, NV12};
@@ -169,7 +168,7 @@ mod tests {
     };
 
     /// An answer with these faces: left, top, width and height in the readout.
-    fn answer(frame: u32, faces: &[[u32; 4]]) -> Vec<u8> {
+    pub fn answer(frame: u32, faces: &[[u32; 4]]) -> Vec<u8> {
         let list = |faces: &[[u32; 4]]| {
             let mut list: Vec<u8> = (1..)
                 .zip(faces)
@@ -187,6 +186,16 @@ mod tests {
         data.extend(faces.iter().flat_map(|[x, y, w, h]| [*x, *y, x + w, y + h]).flat_map(u32::to_le_bytes));
         data.resize(ANSWER, 0);
         data
+    }
+
+    impl FaceService {
+        /// Send an empty picture. A real one needs a camera's memory.
+        pub fn ask(&mut self, frame: u32) {
+            let whole = Rect { left: 0, top: 0, width: self.readout.0, height: self.readout.1 };
+            let picture = vec![0; self.format.size as usize];
+            self.frame = frame;
+            self.wire.send(request(frame, &picture, self.format, self.readout, whole), ANSWER);
+        }
     }
 
     fn wait(service: &mut FaceService) -> io::Result<Faces> {
@@ -255,12 +264,9 @@ mod tests {
             }
         });
         let format = output_format(640, 480, NV12).unwrap();
-        let picture = vec![0; format.size as usize];
         let mut service = FaceService::connect(&path, (4624, 3468), &[], format).unwrap();
-        let whole = Rect { left: 0, top: 0, width: 4624, height: 3468 };
         let mut ask = |frame| {
-            service.frame = frame;
-            service.wire.send(request(frame, &picture, format, (4624, 3468), whole), ANSWER);
+            service.ask(frame);
             assert!(service.busy());
             wait(&mut service)
         };
@@ -292,9 +298,7 @@ mod tests {
         let format = output_format(640, 480, NV12).unwrap();
         let mut service = FaceService::connect(&path, (4624, 3468), &[], format).unwrap();
         service.wire.patience(Duration::from_millis(50)).unwrap();
-        let whole = Rect { left: 0, top: 0, width: 4624, height: 3468 };
-        let picture = vec![0; format.size as usize];
-        service.wire.send(request(0, &picture, format, (4624, 3468), whole), ANSWER);
+        service.ask(0);
         assert!(service.busy() && service.receive().unwrap().is_none());
         assert!(wait(&mut service).is_err());
         drop(service);

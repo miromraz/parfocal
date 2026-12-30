@@ -129,6 +129,11 @@ impl FocusService {
         }
     }
 
+    /// The faces for all statistics from now on, as an `A3D3` message.
+    pub fn faces(&mut self, message: &[u8]) {
+        self.wire.send(message.to_vec(), 0);
+    }
+
     /// Begin a stream, before its first frame. `shot` is how that will be taken.
     pub fn begin(&mut self, shot: &Shot) {
         for _ in 0..EARLY {
@@ -403,7 +408,7 @@ fn greeting(socket: &mut UnixStream) -> io::Result<([u8; GREETING], Option<File>
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::service::tests::{decision_for_tests, serve};
     use std::{
@@ -441,7 +446,7 @@ mod tests {
         [[1u32, 8 + 816].map(u32::to_le_bytes).concat(), [0x8001u32, 8].map(u32::to_le_bytes).concat(), block].concat()
     }
 
-    fn answer(sequence: u32, position: u32, code: u32, state: u32) -> Vec<u8> {
+    pub fn answer(sequence: u32, position: u32, code: u32, state: u32) -> Vec<u8> {
         let mut data = b"A3S1".to_vec();
         data.extend([0, sequence, position, code, 5, 6, 0, 1, state].map(u32::to_le_bytes).concat());
         data.extend((0..100u16).flat_map(u16::to_le_bytes));
@@ -535,7 +540,7 @@ mod tests {
     /// PARFOCAL_FOCUS_SERVICE is the socket. PARFOCAL_FOCUS_RECORDING is a directory with a line
     /// in `frames.txt` for each frame: number, light index, gain, frames per second, exposure in
     /// nanoseconds, brightness and stock's lens position. `N.qcis` are the statistics, `N.y10p`
-    /// the phase images.
+    /// the phase images. PARFOCAL_FACES is a file with an `A3D3` message to send before each frame.
     #[test]
     #[ignore = "needs a recording and the service that decided on it"]
     fn the_lens_goes_where_it_went_in_the_recording() {
@@ -543,6 +548,7 @@ mod tests {
         let recording = path("PARFOCAL_FOCUS_RECORDING");
         let mut service = FocusService::connect(&path("PARFOCAL_FOCUS_SERVICE"), (0, 1023), (365, 251)).unwrap();
         let (mut same, mut all) = (0, 0);
+        let faces = std::env::var_os("PARFOCAL_FACES").map(|file| std::fs::read(file).unwrap());
         service.begin(&shot());
         while service.busy() {
             assert_eq!(wait(&mut service).lens, Some(251));
@@ -557,6 +563,7 @@ mod tests {
             let brightness = f32::from_le_bytes(head(0, 0, 0, &shot)[32..36].try_into().unwrap());
             let phase = phase.map(|data| PhaseFrame { stride: 592, data });
             let seen = phase.is_some();
+            faces.iter().for_each(|message| service.faces(message));
             service.submit(&shot, &statistics, phase).unwrap();
             wait(&mut service);
             println!(
