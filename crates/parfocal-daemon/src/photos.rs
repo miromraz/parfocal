@@ -9,12 +9,16 @@ use parfocal_pipeline::{
     HardwareIspBackend,
 };
 use parfocal_softisp::output_format;
-use parfocal_v4l2::{DmaBuf, Frame, PixelFormat, Rect};
+use parfocal_v4l2::{BayerOrder, DmaBuf, Frame, PixelFormat, Rect};
 use std::{
     collections::VecDeque,
     fs::File,
-    io::{self, Seek, Write},
-    os::fd::{FromRawFd, OwnedFd},
+    io::{self, Read, Seek, Write},
+    mem,
+    os::{
+        fd::{AsFd, FromRawFd, OwnedFd},
+        unix::net::UnixStream,
+    },
     sync::Arc,
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -50,6 +54,30 @@ pub struct Photo {
     /// Start of the frame, in CLOCK_MONOTONIC.
     pub timestamp_ns: i64,
 }
+
+/// The newest raw frames, for a program that makes photos of its own.
+pub struct RawFrames {
+    /// Oldest first.
+    pub frames: Vec<RawFrame>,
+    /// The sensor gets the buffers back when every copy of this is closed.
+    pub lease: OwnedFd,
+}
+
+/// A frame as the sensor sent it, and what the stream's picture of it was made with.
+pub struct RawFrame {
+    /// A DMA-BUF.
+    pub buffer: OwnedFd,
+    pub format: PixelFormat,
+    pub order: BayerOrder,
+    /// Start of the frame, in CLOCK_MONOTONIC.
+    pub timestamp_ns: i64,
+    /// From the first line to the last.
+    pub readout_ns: i64,
+    pub used: Processing,
+    pub exposure_us: f64,
+}
+
+pub type RawReply = Box<dyn FnOnce(io::Result<RawFrames>) + Send>;
 
 /// Gets the photo, or why there is none. It runs in some thread and must not wait.
 pub type Reply = Box<dyn FnOnce(io::Result<Photo>) + Send>;
@@ -102,6 +130,12 @@ pub(crate) struct Photos {
     held: VecDeque<(Frame, Processing)>,
     /// The raw frames that the thread reads.
     lent: Vec<u32>,
+    /// How many raw frames another program wants to get at once.
+    pub hold: usize,
+    /// One that waits for them, and for how many.
+    borrower: Option<(usize, RawReply)>,
+    /// Raw frames that other programs have, until they close the other end.
+    away: Vec<(UnixStream, Vec<u32>)>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -114,10 +148,10 @@ pub(crate) struct Taken<'a> {
 
 impl Photos {
     /// `tuning` is for photos of one frame, and `merged` for the others.
-    pub fn new(tuning: &Option<Arc<[u8]>>, merged: &Option<Arc<[u8]>>, mode: Wish) -> Self {
+    pub fn new(tuning: &Option<Arc<[u8]>>, merged: &Option<Arc<[u8]>>, mode: Wish, hold: u32) -> Self {
         let choice = merged.as_ref().map(|data| Choice::new(data)).transpose();
         let choice = choice.inspect_err(|e| eprintln!("photos of one frame only: {e}")).ok().flatten();
-        Self { tuning: tuning.clone(), merged: merged.clone(), choice, mode, ..Default::default() }
+        Self { tuning: tuning.clone(), merged: merged.clone(), choice, mode, hold: hold as usize, ..Default::default() }
     }
 
     pub fn busy(&self) -> bool {
@@ -130,6 +164,11 @@ impl Photos {
         self.wanted = Some(Wanted { reply, enlarge });
     }
 
+    /// Lend the newest raw frames to another program.
+    pub fn lend(&mut self, count: usize, reply: RawReply) {
+        self.borrower = Some((count, reply));
+    }
+
     /// This is busy until the result is gone.
     pub fn reserve(&self) -> Arc<()> {
         self.alone.clone()
@@ -139,6 +178,7 @@ impl Photos {
     pub fn forget_frames(&mut self) {
         self.held.clear();
         self.lent.clear();
+        self.away.clear();
         if let Some(series) = self.series.take() {
             self.wanted = Some(series.wanted);
         }
@@ -164,7 +204,20 @@ impl Photos {
                 capture.give_raw(index).map_err(io::Error::other)?;
             }
         }
-        let Some((raw, _, buffers)) = capture.raw_frames() else {
+        for (mut lease, indices) in mem::take(&mut self.away) {
+            if matches!(lease.read(&mut [0]), Ok(0)) {
+                for index in indices {
+                    capture.give_raw(index).map_err(io::Error::other)?;
+                }
+            } else {
+                self.away.push((lease, indices));
+            }
+        }
+        let away: usize = self.away.iter().map(|(_, indices)| indices.len()).sum();
+        let Some((raw, order, buffers)) = capture.raw_frames() else {
+            if let Some((_, reply)) = self.borrower.take() {
+                reply(Err(io::Error::new(io::ErrorKind::Unsupported, "no raw frames beside this stream")));
+            }
             if let Some(Wanted { reply, .. }) = self.wanted.take() {
                 reply(Err(io::Error::new(io::ErrorKind::Unsupported, "no raw frames beside this stream")));
             }
@@ -172,7 +225,7 @@ impl Photos {
         };
         let buffers = buffers.iter().map(DmaBuf::try_clone).collect::<Result<Vec<_>, _>>().map_err(io::Error::other)?;
         if let Some(wanted) = self.wanted.take() {
-            let room = buffers.len().saturating_sub(CAPTURING + self.lent.len());
+            let room = buffers.len().saturating_sub(CAPTURING + self.lent.len() + away);
             self.begin(wanted, room, control, expose);
         }
         while let Some(frame) = capture.take_raw().map_err(io::Error::other)? {
@@ -187,11 +240,35 @@ impl Photos {
                 None => {}
             }
             let collected = self.series.as_ref().map_or(0, |series| series.frames.len());
-            let others = CAPTURING + self.lent.len() + collected;
-            while self.held.len() > HELD.min(buffers.len().saturating_sub(others)) {
+            let others = CAPTURING + self.lent.len() + away + collected;
+            while self.held.len() > HELD.max(self.hold).min(buffers.len().saturating_sub(others)) {
                 let oldest = self.held.pop_front().map(|(frame, _)| frame.index);
                 oldest.map_or(Ok(()), |index| capture.give_raw(index)).map_err(io::Error::other)?;
             }
+        }
+        if let Some((count, reply)) = self.borrower.take() {
+            let newest = self.held.split_off(self.held.len().saturating_sub(count));
+            let indices = newest.iter().map(|(frame, _)| frame.index).collect();
+            let frame = |(frame, used): (Frame, Processing)| {
+                Ok(RawFrame {
+                    buffer: buffers[frame.index as usize].as_fd().try_clone_to_owned()?,
+                    format: raw,
+                    order,
+                    timestamp_ns: frame.timestamp_ns,
+                    readout_ns: (f64::from(raw.height) * taken.line_ns) as i64,
+                    used,
+                    exposure_us: f64::from(used.exposure.lines) * taken.line_ns / 1000.0,
+                })
+            };
+            let (ours, theirs) = UnixStream::pair()?;
+            ours.set_nonblocking(true)?;
+            let frames = newest.into_iter().map(frame).collect::<io::Result<Vec<_>>>()?;
+            self.away.push((ours, indices));
+            // Nobody has these if the reply fails, because that closes the other end.
+            reply(match frames.is_empty() {
+                true => Err(io::Error::new(io::ErrorKind::ResourceBusy, "no raw frames yet")),
+                false => Ok(RawFrames { frames, lease: theirs.into() }),
+            });
         }
         let Some(mut series) = self.series.take_if(|s| s.missing.is_empty() || s.late()) else { return Ok(()) };
         if !series.missing.is_empty() {

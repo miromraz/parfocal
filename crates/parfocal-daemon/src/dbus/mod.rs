@@ -6,7 +6,7 @@ mod photos;
 mod tests;
 mod torch;
 
-use crate::{CameraDescription, Daemon, Part, PipeWireFrontend, Reply, Size, SoftIspCamera, Status};
+use crate::{CameraDescription, Daemon, Part, PipeWireFrontend, RawReply, Reply, Size, SoftIspCamera, Status};
 use camera::Camera;
 use parfocal_3a::Manual;
 use parfocal_discovery::{Profiles, Roots};
@@ -39,7 +39,8 @@ enum Command {
     Focus(String, u64),
     Show(String, u64, Option<Part>),
     FocusOn(String, u64, Option<Part>),
-    Prepare(String, u64, Wish),
+    Prepare(String, u64, Wish, u32),
+    Raws(String, u64, u32, RawReply),
     Photo(String, u64, Size, Reply),
     Prefer(String, Option<u64>, u64),
     Reconnect(SyncSender<Update>),
@@ -231,10 +232,13 @@ impl Bus {
                 Command::FocusOn(id, n, part) if daemon.incarnation(&id) == Some(n) => {
                     daemon.camera(&id).unwrap().focus_on(part);
                 }
-                Command::Prepare(id, n, mode) if daemon.incarnation(&id) == Some(n) => {
-                    if let Err(e) = daemon.camera(&id).unwrap().prepare_photos(mode) {
+                Command::Prepare(id, n, mode, lending) if daemon.incarnation(&id) == Some(n) => {
+                    if let Err(e) = daemon.camera(&id).unwrap().prepare_photos(mode, lending) {
                         eprintln!("{id}: {e}");
                     }
+                }
+                Command::Raws(id, n, count, reply) if daemon.incarnation(&id) == Some(n) => {
+                    daemon.camera(&id).unwrap().lend_raws(count, reply);
                 }
                 Command::Photo(id, n, size, reply) if daemon.incarnation(&id) == Some(n) => {
                     daemon.camera(&id).unwrap().take_photo(size, reply);

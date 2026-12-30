@@ -11,7 +11,7 @@ mod session;
 mod stream;
 
 pub use daemon::{CameraStream, Daemon};
-pub use photos::{Photo, Reply, Size};
+pub use photos::{Photo, RawFrame, RawFrames, RawReply, Reply, Size};
 pub use pw::PipeWireFrontend;
 pub use service::{ExposureService, PhotoExposure, Wishes, PHOTOS};
 pub use stream::{largest, output_modes, Finished, SharedDevice, SoftIspCamera, Status, StockTuning};
