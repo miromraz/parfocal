@@ -74,7 +74,7 @@ pub(super) fn grain(tuning: &Tree, gain: f64, request: u32) -> Result<Vec<u8>> {
 
 /// How the processor reads its input: no margin, 8 bits, and the weights of the Catmull-Rom
 /// filter between two pixels, in 1/4096 for each 1/32 of the way.
-fn input_filter() -> Vec<u32> {
+pub(super) fn input_filter() -> Vec<u32> {
     const OUTER: fn(f64) -> f64 = |t| -0.5 * t.powi(3) + t.powi(2) - 0.5 * t;
     const NEAR: fn(f64) -> f64 = |t| 1.5 * t.powi(3) - 2.5 * t.powi(2) + 1.0;
     const FAR: fn(f64) -> f64 = |t| -1.5 * t.powi(3) + 2.0 * t.powi(2) + 0.5 * t;

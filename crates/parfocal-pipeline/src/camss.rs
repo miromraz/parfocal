@@ -236,12 +236,15 @@ impl CamssBackend {
     fn configure(&mut self, graph: &MediaGraph, camera: &Camera, stream: StreamUse) -> Result<StreamConfig> {
         let mut graph = graph.clone();
         let (mut stream, mut program) = (stream, None);
+        // This driver delivers the whole readout. Others cut out the shape of the program.
+        let whole_readout = graph.bridge.compatible().iter().any(|c| c == "qcom,sm7150-camss");
+        let ready = self.tuning.is_some() && !self.ipe_failed && Ipe::exists();
         let output = if let StreamUse::Processed { size } = &mut stream {
-            if self.tuning.is_some() && !self.ipe_failed && Ipe::exists() {
-                program = Program::covering(*size);
+            if !whole_readout {
+                program = Program::covering(*size).filter(|_| ready);
+                // The picture is cut and shrunk to the wanted size later.
+                *size = program.map_or(*size, |p| p.size);
             }
-            // The picture is cut and shrunk to the wanted size later.
-            *size = program.map_or(*size, |p| p.size);
             Output::Processed
         } else {
             Output::Raw
@@ -306,9 +309,16 @@ impl CamssBackend {
         if output == Output::Processed {
             modes.retain(|(format, _)| titan170::accepts(*format));
         }
+        let of_whole = |format: MbusFormat, size| {
+            Program::of_whole((format.width, format.height), size).filter(|_| whole_readout && ready)
+        };
         // The format of the last stage's output.
         let delivered = |format: MbusFormat| match stream {
-            StreamUse::Processed { size: (width, height) } => MbusFormat { width, height, code: YUYV8_1_5X8 },
+            StreamUse::Processed { size } => {
+                let without = if whole_readout { (format.width, format.height) } else { size };
+                let (width, height) = of_whole(format, size).map_or(without, |p| p.size);
+                MbusFormat { width, height, code: YUYV8_1_5X8 }
+            }
             _ => format,
         };
         let (format, crop) = rank_modes(modes, stream)
@@ -319,12 +329,15 @@ impl CamssBackend {
         if chosen != format {
             return Err(Error::Unsupported(format!("sensor offered {format} and set {chosen}")));
         }
-        propagate(&stages, Which::Active, format, delivered(format))?;
+        let last = delivered(format);
+        propagate(&stages, Which::Active, format, last)?;
 
         let missing = |what: &str| Error::Unsupported(format!("{what} node is missing"));
         let node = route.last().and_then(|l| graph.entities.get(&l.sink.entity)?.devnode.as_ref());
         let node = VideoNode::open(node.ok_or_else(|| missing("video"))?)?;
-        let (pixels, bayer) = if let StreamUse::Processed { size: (width, height) } = stream {
+        let (pixels, bayer) = if let StreamUse::Processed { size } = stream {
+            program = program.or(of_whole(format, size));
+            let (width, height) = (last.width, last.height);
             // The settings and statistics nodes have the name of the pixel path.
             let pix = route.last().and_then(|l| graph.entities.get(&l.source.entity)?.name.strip_suffix("pix"));
             let open = |what: &str| {
@@ -335,7 +348,8 @@ impl CamssBackend {
             let view = whole.map_or([0.0, 0.0, 1.0, 1.0], |whole| share(crop, whole));
             let nodes = (open("params")?, open("stats")?);
             let stock = self.tuning.clone().map(|tree| Stock { tree, alone: program.is_none() });
-            active.isp = Some(Titan170::open(nodes, (format.width, format.height), (width, height), view, stock)?);
+            let readout = (format.width, format.height);
+            active.isp = Some(Titan170::open(nodes, readout, (width, height), whole_readout, view, stock)?);
             let mut pixels = node.set_format(width, height, NV12)?;
             check_layout(&pixels, (width, height), NV12, width, 3)?;
             if let (Some(program), Some(tree)) = (program, &self.tuning) {

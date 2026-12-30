@@ -251,6 +251,19 @@ pub fn tdl10(entry: &Tree, cct: f64, lux: f64, gain: f64) -> Result<[u32; 987]> 
     exactly(out, "TDL: a wrong number of results")
 }
 
+/// Limits for brightness and colour between which coloured edges are found, or `None` when the
+/// gain is too high for that.
+pub fn cac22(rows: &Tree, gain: f64) -> Result<Option<[u32; 4]>> {
+    let pair = pair_of(rows, "gain", gain)?;
+    let values = |row: usize| rows.item(row)?.get("v")?.numbers();
+    let (low, high) = (values(pair.a)?, values(pair.b)?);
+    let mixed: [f64; 5] = exactly(blend(&low, &high, pair.ratio)?, "coloured edges")?;
+    // The switch does not mix.
+    let on = if pair.ratio == 1.0 { high[0] } else { low[0] };
+    let [_, limits @ ..] = mixed.map(|v| (v + 0.5) as u32);
+    Ok((on != 0.0).then_some(limits))
+}
+
 /// `one / span`, rounded up.
 fn reciprocal(one: i32, span: i32, limit: u32) -> u32 {
     ((one as f32 / span as f32).ceil() as u32).min(limit)
@@ -288,6 +301,22 @@ impl Root {
 mod tests {
     use super::super::recorded;
     use super::*;
+
+    #[test]
+    fn coloured_edges_until_the_gain_is_too_high() {
+        let list = |values: &[f64]| Tree::List(values.iter().map(|v| Tree::Number(*v)).collect());
+        let row =
+            |gain: [f64; 2], v: [f64; 5]| Tree::Members(vec![("gain".into(), list(&gain)), ("v".into(), list(&v))]);
+        let rows = Tree::List(vec![
+            row([1.0, 2.0], [1.0, 10.0, 480.0, 10.0, 5.0]),
+            row([4.0, 8.0], [1.0, 10.0, 960.0, 10.0, 5.0]),
+            row([16.0, 32.0], [0.0, 10.0, 960.0, 10.0, 5.0]),
+        ]);
+        assert_eq!(cac22(&rows, 1.0), Ok(Some([10, 480, 10, 5])));
+        assert_eq!(cac22(&rows, 3.0), Ok(Some([10, 720, 10, 5])));
+        assert_eq!(cac22(&rows, 15.0), Ok(Some([10, 960, 10, 5])));
+        assert_eq!(cac22(&rows, 16.0), Ok(None));
+    }
 
     #[test]
     #[ignore = "needs recordings, see the module stock"]
