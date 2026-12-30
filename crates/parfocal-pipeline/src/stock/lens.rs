@@ -3,15 +3,17 @@
 //! warp unit of the noise and sharpening processor for the lens.
 
 use super::{maths::require, Result, Tree};
-use std::thread;
+use std::{ops::Range, sync::Mutex, thread};
 
 /// Points of the table in a row, and rows. They span the whole picture.
 const NODES: usize = 33;
+const CELLS: f32 = (NODES - 1) as f32;
 /// The size of the picture that the table is for.
 const SIZE: [f32; 2] = [4032.0, 3024.0];
 /// The original reads nothing closer to the edge, in pixels.
 const MARGIN: f32 = 2.00001;
-const THREADS: usize = 4;
+/// Lines of a part of the work. The parts are small, because a phone has slow and fast processor cores.
+const PART: usize = 32;
 
 /// Where to read each point of the picture: all columns, then all rows.
 pub struct Lens(Vec<f32>);
@@ -36,55 +38,77 @@ impl Lens {
         let luma = stride * height;
         require(from.len() >= luma * 3 / 2 && to.len() >= luma * 3 / 2, "a picture is too short")?;
         let (to_luma, to_chroma) = to[..luma * 3 / 2].split_at_mut(luma);
+        let threads = thread::available_parallelism().map_or(1, |n| n.get());
         for (from, to, samples) in [(&from[..luma], to_luma, 1), (&from[luma..], to_chroma, 2)] {
-            let rows = (height / samples).div_ceil(THREADS);
-            thread::scope(|scope| {
-                for (part, to) in to.chunks_mut(rows * stride).enumerate() {
-                    scope.spawn(move || {
-                        for (i, line) in to.chunks_exact_mut(stride).enumerate() {
-                            let places = self.places([width / samples, height / samples], part * rows + i, samples);
-                            match samples {
-                                1 => read::<1>(from, stride, places, line),
-                                _ => read::<2>(from, stride, places, line),
-                            }
+            let columns = Columns::new(width / samples);
+            let parts = Mutex::new(to.chunks_mut(PART * stride).enumerate());
+            let work = || {
+                let mut places = [vec![0; width / samples], vec![0; width / samples]];
+                loop {
+                    // Not in the condition of a loop, which would keep the lock.
+                    let next = parts.lock().ok().and_then(|mut parts| parts.next());
+                    let Some((part, to)) = next else { return };
+                    for (i, line) in to.chunks_exact_mut(stride).enumerate() {
+                        self.places(&columns, height / samples, part * PART + i, samples, &mut places);
+                        match samples {
+                            1 => read::<1>(from, stride, &places, line),
+                            _ => read::<2>(from, stride, &places, line),
                         }
-                    });
+                    }
                 }
-            });
+            };
+            thread::scope(|scope| (0..threads).for_each(|_| drop(scope.spawn(work))));
         }
         Ok(())
     }
 
     /// Where to read the points of a line, in 1/256 of the distance between two samples. There
-    /// is a sample for every `step` pixels, and `size` of them.
-    fn places(&self, size: [usize; 2], row: usize, step: usize) -> impl Iterator<Item = [usize; 2]> + '_ {
-        const CELLS: f32 = (NODES - 1) as f32;
-        let v = row as f32 * CELLS / size[1] as f32;
-        let line: [[f32; NODES]; 2] = [0, 1].map(|axis| {
-            let rows = &self.0[(axis * NODES + v as usize) * NODES..];
-            std::array::from_fn(|i| rows[i] + (rows[NODES + i] - rows[i]) * v.fract())
-        });
+    /// is a sample for every `step` pixels, and `rows` lines of them.
+    fn places(&self, columns: &Columns, rows: usize, row: usize, step: usize, places: &mut [Vec<u32>; 2]) {
+        let v = row as f32 * CELLS / rows as f32;
         let step = step as f32;
-        let axes = [0, 1].map(|axis| {
-            let pixels = size[axis] as f32 * step;
-            (pixels / SIZE[axis] / step, MARGIN / step, (pixels - MARGIN) / step)
-        });
-        (0..size[0]).map(move |column| {
-            let u = column as f32 * CELLS / size[0] as f32;
-            [0, 1].map(|axis| {
-                let (near, next) = (line[axis][u as usize], line[axis][u as usize + 1]);
-                let (scale, low, high) = axes[axis];
-                let place = ((near + (next - near) * u.fract()) * scale).clamp(low, high);
-                // There has to be a next sample.
-                ((place * 256.0 + 0.5) as usize).min((size[axis] - 1) * 256 - 1)
-            })
-        })
+        for (axis, (places, size)) in places.iter_mut().zip([columns.right.len(), rows]).enumerate() {
+            let table = &self.0[(axis * NODES + v as usize) * NODES..];
+            let line: [f32; NODES] = std::array::from_fn(|i| table[i] + (table[NODES + i] - table[i]) * v.fract());
+            let pixels = size as f32 * step;
+            let (scale, low, high) = (pixels / SIZE[axis] / step, MARGIN / step, (pixels - MARGIN) / step);
+            // There has to be a next sample.
+            let last = (size as u32 - 1) * 256 - 1;
+            for (ends, cell) in line.windows(2).zip(&columns.cells) {
+                let (near, way) = (ends[0], ends[1] - ends[0]);
+                for (place, right) in places[cell.clone()].iter_mut().zip(&columns.right[cell.clone()]) {
+                    let at = ((near + way * right) * scale).clamp(low, high);
+                    *place = ((at * 256.0 + 0.5) as u32).min(last);
+                }
+            }
+        }
+    }
+}
+
+/// The columns of a picture between the points of the table.
+struct Columns {
+    cells: Vec<Range<usize>>,
+    /// The way of each to the next point, from 0 to 1.
+    right: Vec<f32>,
+}
+
+impl Columns {
+    fn new(count: usize) -> Self {
+        let at = |column: usize| column as f32 * CELLS / count as f32;
+        let mut end = 0;
+        let cell = |i: usize| {
+            let start = end;
+            end += (start..count).take_while(|column| at(*column) as usize == i).count();
+            start..end
+        };
+        Self { cells: (0..NODES - 1).map(cell).collect(), right: (0..count).map(|i| at(i).fract()).collect() }
     }
 }
 
 /// Mix the four samples around each place. One has `BYTES`.
-fn read<const BYTES: usize>(from: &[u8], stride: usize, places: impl Iterator<Item = [usize; 2]>, to: &mut [u8]) {
-    for ([x, y], to) in places.zip(to.chunks_exact_mut(BYTES)) {
+fn read<const BYTES: usize>(from: &[u8], stride: usize, [x, y]: &[Vec<u32>; 2], to: &mut [u8]) {
+    for ((x, y), to) in x.iter().zip(y).zip(to.chunks_exact_mut(BYTES)) {
+        let (x, y) = (*x as usize, *y as usize);
         let at = (y >> 8) * stride + (x >> 8) * BYTES;
         let (upper, lower) = (&from[at..at + 2 * BYTES], &from[at + stride..at + stride + 2 * BYTES]);
         let (right, down) = (x as u32 & 255, y as u32 & 255);
@@ -107,9 +131,11 @@ mod tests {
             let lens = Lens::new(tree).unwrap().expect("a lens table");
             for (input, expected) in cases {
                 let [width, height, x, y] = input[..].try_into().map(|v: [f64; 4]| v.map(|v| v as usize)).unwrap();
-                let place = lens.places([width, height], y, 1).nth(x).unwrap();
+                let mut places = [vec![0; width], vec![0; width]];
+                lens.places(&Columns::new(width), height, y, 1, &mut places);
+                let place = places.map(|axis| axis[x]);
                 // It has them in `f32`, and we in steps of 1/256 pixel.
-                let near = expected.unwrap().iter().zip(place).all(|(v, own)| own.abs_diff(*v as usize) <= 1);
+                let near = expected.unwrap().iter().zip(place).all(|(v, own)| own.abs_diff(*v) <= 1);
                 assert!(near, "{camera} {x} {y}: {place:?}");
             }
         });
