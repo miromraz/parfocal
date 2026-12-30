@@ -141,8 +141,10 @@ fn only_light_differs(regions: &[Tree]) -> Result<()> {
     for row in regions {
         let keys = ["lens_position", "lens_zoom", "post_scale_ratio", "pre_scale_ratio", "hdr_triggers"];
         others.push(selection(row, &keys)?);
-        let light = selection(row, &["drc_gain", "lux_index", "aec_gain"])?;
-        require(!lights.contains(&light), "TF depends on the colour temperature")?;
+        let light = (selection(row, &["drc_gain", "lux_index", "aec_gain"])?, selection(row, &["cct"])?);
+        // One of the tunings has the same region twice.
+        let coloured = |(old, cct): &(Vec<f64>, Vec<f64>)| *old == light.0 && *cct != light.1;
+        require(!lights.iter().any(coloured), "TF depends on the colour temperature")?;
         lights.push(light);
     }
     require(others.iter().all(|other| *other == others[0]), "TF depends on more than the light")
@@ -358,7 +360,7 @@ impl Reserve {
 // chroma, or for the two directions, follow each other. "Indications" are marks of motion
 // that a smaller size hands to the next larger one.
 const WORDS: usize = 86;
-const ON: usize = 0;
+pub(super) const ON: usize = 0;
 const NO_REFERENCE: usize = 1;
 const NO_INDICATIONS_OUT: usize = 2;
 const NO_INDICATIONS_IN: usize = 3;

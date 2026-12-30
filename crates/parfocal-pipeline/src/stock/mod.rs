@@ -7,9 +7,13 @@
 //!
 //! The arithmetic has to match bit for bit, down to where a value is rounded to `f32`. It was
 //! ported from a libcamera fork for the Galaxy A52 (LGPL-2.1-or-later): its `ipe` and
-//! `a52q-bps` directories and `camss_bps.cpp`. That fork was itself checked against recordings
-//! of the original camera. The tests compare with recordings of the fork. They need the
-//! tuning, so they do not run by default.
+//! `a52q-bps` directories and `camss_bps.cpp`. What counts is the original: the tests named
+//! `matches_the_original` compare with what it gave the hardware for the same light, block by
+//! block. The others compare many more inputs with the fork. All of them need recordings and
+//! tuning, which are not free, so they do not run by default.
+//!
+//! One part of the original is missing here: it corrects the lens shading of red and blue by the
+//! colours of the scene.
 //!
 //! The names of the parts (ANR, TF, LTM, ...) are Qualcomm's.
 
@@ -19,8 +23,10 @@ pub mod block;
 pub mod bps;
 pub mod colour;
 pub mod ife;
+pub mod lens;
 pub mod ltm;
 pub mod maths;
+pub mod merged;
 pub mod motion;
 pub mod still;
 pub mod tf;
@@ -79,25 +85,89 @@ pub fn temperature(white_balance: [f64; 3]) -> f64 {
 #[cfg(test)]
 pub(crate) mod recorded {
     use super::{Picture, Result, Tree};
+    use std::collections::BTreeMap;
 
     /// Compare `run` with every recorded case of `name.bin`, for each tuning. `start` makes a
     /// new one for each tuning, so it can keep a state from case to case.
+    pub fn check<F: FnMut(&Tree, &[f64]) -> Result<Vec<u32>>>(name: &str, start: impl Fn() -> F) {
+        each(name, |camera, tree, cases| {
+            let mut run = start();
+            for (i, (input, expected)) in cases.into_iter().enumerate() {
+                let shown = &input[..input.len().min(16)];
+                compare(run(tree, &input), expected, &format!("{camera} {name} case {i} {shown:?}"));
+            }
+        });
+    }
+
+    /// Compare the blocks of settings that `run` makes with those that the original software gave
+    /// the hardware in the same light. Each has a number. The recording has some parts of them:
+    /// the block's number, the first byte, how many bytes, and the bytes. No bytes from the start
+    /// stand for a block that has to be missing.
+    pub fn stock<F: FnMut(&Tree, &[f64]) -> Result<Vec<(u32, Vec<u8>)>>>(name: &str, start: impl Fn() -> F) {
+        let mut wrong = false;
+        each(&format!("stock-{name}"), |camera, tree, cases| {
+            let mut run = start();
+            // For each block: frames, frames with a difference, and the first difference.
+            let mut blocks = BTreeMap::<u32, (u32, u32, String)>::new();
+            for (i, (input, expected)) in cases.into_iter().enumerate() {
+                let made = run(tree, &input).unwrap_or_else(|why| panic!("{camera} {name} case {i}: {}", why.0));
+                let expected = expected.unwrap();
+                let mut rest = &expected[..];
+                while let [id, first, length, after @ ..] = rest {
+                    let (words, after) = after.split_at(length.div_ceil(4) as usize);
+                    rest = after;
+                    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).take(*length as usize).collect();
+                    let block = made.iter().find(|(made, _)| made == id);
+                    let part = block.and_then(|(_, data)| data.get(*first as usize..)?.get(..bytes.len()));
+                    let same = if (*first, *length) == (0, 0) { block.is_none() } else { part == Some(&bytes[..]) };
+                    let (frames, bad, example) = blocks.entry(*id).or_default();
+                    *frames += 1;
+                    if !same {
+                        let part = part.unwrap_or_default();
+                        let differ: Vec<_> = (0..part.len()).filter(|&i| part[i] != bytes[i]).collect();
+                        if *bad == 0 {
+                            let at = differ.first().map_or(0, |i| i & !1);
+                            let near = |data: &[u8]| data.get(at..data.len().min(at + 8)).map(<[u8]>::to_vec);
+                            *example = format!(
+                                "case {i} {:.4?}: {} of {length} bytes, at {at} {:?}, not {:?}",
+                                &input[..input.len().min(9)],
+                                differ.len(),
+                                near(part),
+                                near(&bytes)
+                            );
+                        }
+                        *bad += 1;
+                    }
+                }
+            }
+            let good: Vec<_> =
+                blocks.iter().filter(|(_, b)| b.1 == 0).map(|(id, b)| format!("{id:#x}:{}", b.0)).collect();
+            println!("{camera} {name}: equal {}", good.join(" "));
+            for (id, (frames, bad, example)) in blocks.iter().filter(|(_, b)| b.1 > 0) {
+                println!("{camera} {name}: block {id:#x} DIFFERS in {bad} of {frames} frames, {example}");
+                wrong = true;
+            }
+        });
+        assert!(!wrong, "{name} differs from the original software");
+    }
+
+    type Case = (Vec<f64>, Option<Vec<u32>>);
+
+    /// Read `name.bin` of each camera that has one, beside its tuning.
     ///
     /// A case is a count and that many `f64` inputs, then a count and that many `u32`
     /// results. The count `u32::MAX` stands for a refusal.
-    pub fn check<F: FnMut(&Tree, &[f64]) -> Result<Vec<u32>>>(name: &str, start: impl Fn() -> F) {
+    pub fn each(name: &str, mut test: impl FnMut(&str, &Tree, Vec<Case>)) {
         let root = std::env::var("PARFOCAL_RECORDED").expect("PARFOCAL_RECORDED has to name the recordings");
-        let mut cases = 0;
+        let mut count = 0;
         for camera in std::fs::read_dir(root).unwrap() {
             let camera = camera.unwrap().path();
+            let Ok(data) = std::fs::read(camera.join(name).with_extension("bin")) else { continue };
             let tree = Tree::parse(&std::fs::read(camera.join("tree")).unwrap()).unwrap();
-            let data = std::fs::read(camera.join(name).with_extension("bin")).unwrap();
-            let mut rest = &data[..];
-            let mut run = start();
-            let mut case = 0;
+            let (mut rest, mut cases) = (&data[..], vec![]);
             while !rest.is_empty() {
                 let count = u32::from_le_bytes(take(&mut rest, 4).try_into().unwrap()) as usize;
-                let input: Vec<f64> =
+                let input =
                     take(&mut rest, 8 * count).chunks(8).map(|b| f64::from_le_bytes(b.try_into().unwrap())).collect();
                 let count = u32::from_le_bytes(take(&mut rest, 4).try_into().unwrap());
                 let expected = (count != u32::MAX).then(|| {
@@ -106,14 +176,13 @@ pub(crate) mod recorded {
                         .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
                         .collect()
                 });
-                let shown = &input[..input.len().min(16)];
-                compare(run(&tree, &input), expected, &format!("{} {name} case {case} {shown:?}", camera.display()));
-                case += 1;
+                cases.push((input, expected));
             }
-            cases += case;
+            count += cases.len();
+            test(&camera.file_name().unwrap().to_string_lossy(), &tree, cases);
         }
-        assert!(cases > 0, "no recordings");
-        println!("{name}: {cases} cases");
+        assert!(count > 0, "no recordings");
+        println!("{name}: {count} cases");
     }
 
     fn take<'a>(data: &mut &'a [u8], count: usize) -> &'a [u8] {

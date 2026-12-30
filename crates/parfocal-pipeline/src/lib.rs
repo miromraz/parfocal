@@ -1,9 +1,13 @@
 //! The interface between the daemon and the code for one kind of capture hardware.
 
 pub mod camss;
+pub mod choice;
+pub mod developer;
+mod helper;
 mod ipe;
 mod phase;
 mod photo;
+mod raws;
 mod stock;
 mod titan170;
 
@@ -224,6 +228,25 @@ pub trait HardwareIspBackend: PipelineBackend {
     /// Change the settings. They take effect with the second frame from now, or later when
     /// the driver is busy. So call this for every frame, also without a change.
     fn set_isp(&mut self, settings: &IspSettings) -> Result<()>;
+
+    /// Also deliver the sensor's raw frames while [`StreamUse::Processed`] runs, in this many
+    /// buffers. 0 is the default and means none. Call it before `configure_streams`.
+    fn keep_raw(&mut self, _buffers: u32) {}
+
+    /// Format and buffers of these raw frames. `None` if the hardware cannot deliver them.
+    fn raw_frames(&self) -> Option<(PixelFormat, BayerOrder, &[DmaBuf])> {
+        None
+    }
+
+    /// The next raw frame. Its number is that of the picture that shows the same. Take them
+    /// whenever one of `poll_fds` is readable, and give them back soon.
+    fn take_raw(&mut self) -> Result<Option<Frame>> {
+        Ok(None)
+    }
+
+    fn give_raw(&mut self, _buffer: u32) -> Result<()> {
+        Ok(())
+    }
 
     /// Where the picture of a frame shows `part` of the readout. A crop takes time to
     /// apply, and hardware that cannot enlarge delivers more than a deep zoom needs.

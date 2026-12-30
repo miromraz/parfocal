@@ -5,9 +5,11 @@
 //! `WIDTHxHEIGHT` or `photo` for the largest.
 
 use parfocal_3a::Tuning;
-use parfocal_daemon::{largest, output_modes, CameraStream, Controls, Mode, SharedDevice, SoftIspCamera, StockTuning};
+use parfocal_daemon::{
+    largest, output_modes, CameraStream, Controls, Mode, SharedDevice, Size, SoftIspCamera, StockTuning,
+};
 use parfocal_discovery::{MediaGraph, Profiles, Roots};
-use parfocal_pipeline::camss;
+use parfocal_pipeline::{camss, choice::Wish};
 use parfocal_v4l2::MediaDevice;
 use std::{
     fs,
@@ -266,5 +268,79 @@ fn closing_during_the_start() {
             println!("{} then {}: picture after {picture} ms", all[first].0, all[second].0);
             all[second].1.stop();
         }
+    }
+}
+
+/// Photos beside a stream, the first one without any preparation. The stream has no gap at the
+/// others. With PARFOCAL_FULL, they have all pixels, and it has. PARFOCAL_MODE is hdr, plain or
+/// night.
+#[test]
+#[ignore = "needs a phone with Qualcomm's converters and the manufacturer's tuning"]
+fn photos_beside_a_stream() {
+    let only = std::env::var("PARFOCAL_CAMERA").ok();
+    'cameras: for (name, mut camera, sizes) in cameras() {
+        if only.as_ref().is_some_and(|only| *only != name) {
+            continue;
+        }
+        let modes = output_modes(&sizes);
+        camera.start(*modes.iter().find(|m| m.format.width == 1440).unwrap_or(&modes[0])).unwrap();
+        let mut last = None;
+        let size = if std::env::var_os("PARFOCAL_FULL").is_some() { Size::Full } else { Size::Normal };
+        match std::env::var("PARFOCAL_MODE").as_deref() {
+            Ok("hdr") => camera.prepare_photos(Wish::HighDynamicRange).unwrap(),
+            Ok("plain") => camera.prepare_photos(Wish::Plain).unwrap(),
+            Ok("night") => camera.prepare_photos(Wish::Night).unwrap(),
+            _ => {}
+        }
+        for round in 0..3 {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (mut asked, mut seen, mut longest) = (None, 0, 0);
+            let begin = Instant::now();
+            let photo = loop {
+                assert!(begin.elapsed() < Duration::from_secs(12), "{name}: no photo");
+                for f in camera.process().unwrap() {
+                    if let Some(last) = last.filter(|_| asked.is_some()) {
+                        longest = longest.max(f.timestamp_ns - last);
+                    }
+                    last = Some(f.timestamp_ns);
+                    camera.release(f.buffer).unwrap();
+                    seen += 1;
+                    if seen == 30 {
+                        let tx = tx.clone();
+                        camera.take_photo(size, Box::new(move |photo| tx.send(photo).unwrap()));
+                        asked = Some((Instant::now(), f.timestamp_ns));
+                    }
+                }
+                match rx.try_recv() {
+                    Ok(Err(e)) if e.kind() == std::io::ErrorKind::Unsupported => {
+                        println!("{name}: {e}");
+                        continue 'cameras;
+                    }
+                    Ok(photo) => break photo.unwrap(),
+                    Err(_) => {}
+                }
+                sleep(Duration::from_millis(1));
+            };
+            let (at, shown) = asked.unwrap();
+            println!(
+                "{name} photo {round}: {:?} of {}, {}x{} (enlarged: {}) after {} ms, {} ms from the last picture, longest gap {} ms, {:.0} us x{:.2}",
+                photo.kind,
+                photo.frames,
+                photo.format.width,
+                photo.format.height,
+                photo.enlarged,
+                at.elapsed().as_millis(),
+                (photo.timestamp_ns - shown) / 1_000_000,
+                longest / 1_000_000,
+                photo.exposure_us,
+                photo.gain,
+            );
+            if let (Ok(out), 2) = (std::env::var("PARFOCAL_OUT"), round) {
+                let (w, h) = (photo.format.width, photo.format.height);
+                let mut file = fs::File::create(format!("{out}/{name}-{w}x{h}.nv12")).unwrap();
+                std::io::copy(&mut fs::File::from(photo.picture), &mut file).unwrap();
+            }
+        }
+        camera.stop();
     }
 }

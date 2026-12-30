@@ -1,14 +1,17 @@
 //! Session controls. Only descriptions, settings and readings cross the thread boundary.
 
 mod camera;
+mod photos;
 #[cfg(test)]
 mod tests;
 mod torch;
 
-use crate::{CameraDescription, Daemon, PipeWireFrontend, SoftIspCamera, Status};
+use crate::{CameraDescription, Daemon, Part, PipeWireFrontend, Reply, Size, SoftIspCamera, Status};
 use camera::Camera;
 use parfocal_3a::Manual;
 use parfocal_discovery::{Profiles, Roots};
+use parfocal_pipeline::choice::Wish;
+use photos::Photos;
 use std::{
     collections::HashMap,
     io,
@@ -34,6 +37,10 @@ const CAPACITY: usize = 32;
 enum Command {
     Set(String, u64, Manual),
     Focus(String, u64),
+    Show(String, u64, Option<Part>),
+    FocusOn(String, u64, Option<Part>),
+    Prepare(String, u64, Wish),
+    Photo(String, u64, Size, Reply),
     Prefer(String, Option<u64>, u64),
     Reconnect(SyncSender<Update>),
 }
@@ -218,6 +225,20 @@ impl Bus {
                         camera.trigger_focus();
                     }
                 }
+                Command::Show(id, n, part) if daemon.incarnation(&id) == Some(n) => {
+                    daemon.camera(&id).unwrap().show(part);
+                }
+                Command::FocusOn(id, n, part) if daemon.incarnation(&id) == Some(n) => {
+                    daemon.camera(&id).unwrap().focus_on(part);
+                }
+                Command::Prepare(id, n, mode) if daemon.incarnation(&id) == Some(n) => {
+                    if let Err(e) = daemon.camera(&id).unwrap().prepare_photos(mode) {
+                        eprintln!("{id}: {e}");
+                    }
+                }
+                Command::Photo(id, n, size, reply) if daemon.incarnation(&id) == Some(n) => {
+                    daemon.camera(&id).unwrap().take_photo(size, reply);
+                }
                 Command::Prefer(id, n, revision) => {
                     self.revision = revision;
                     if daemon.incarnation(&id) == n {
@@ -386,6 +407,7 @@ async fn sync(
     }
     for camera in &old.cameras {
         if !new.cameras.iter().any(|c| c.incarnation == camera.incarnation) {
+            server.remove::<Photos, _>(path(&camera.description.id)).await?;
             server.remove::<Camera, _>(path(&camera.description.id)).await?;
         }
     }
@@ -404,7 +426,13 @@ async fn sync(
                 manual: current.manual,
                 status: current.status,
             };
-            server.at(path, camera).await?;
+            let photos = Photos {
+                id: current.description.id.clone(),
+                incarnation: current.incarnation,
+                requests: requests.clone(),
+            };
+            server.at(path.as_str(), camera).await?;
+            server.at(path, photos).await?;
         }
     }
     for (n, reason) in failures {

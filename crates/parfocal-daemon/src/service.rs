@@ -21,6 +21,8 @@ const LAST_BLOCK: u16 = 0x8004;
 /// Bytes of a decision, and of the greeting that has the first one in it.
 const DECISION: usize = 84;
 const GREETING: usize = 12 + DECISION;
+/// Of three more numbers about bright parts of the picture.
+const BRIGHT: usize = 12;
 /// Most exposures that one request for photos can ask for.
 pub const PHOTOS: usize = 4;
 /// Statistics that may wait for an answer. More would only make the answers late.
@@ -174,12 +176,14 @@ impl ExposureService {
             return Ok(());
         }
         let mut request = Vec::with_capacity(28 + STATISTICS);
-        request.extend(b"A3Q1");
+        // The second one also asks for bright parts.
+        let (name, answer) = if self.photos { (b"A3Q2", DECISION + BRIGHT) } else { (b"A3Q1", DECISION) };
+        request.extend(name);
         request.extend(sequence.to_le_bytes());
         request.extend(0u64.to_le_bytes());
         request.extend([lines, gain_code, STATISTICS as u32].map(u32::to_le_bytes).concat());
         add_known_blocks(statistics, &mut request).ok_or_else(|| unknown("statistics"))?;
-        self.wire.send(request, DECISION);
+        self.wire.send(request, answer);
         Ok(())
     }
 
@@ -276,7 +280,12 @@ impl Fields<'_> {
 
 fn decision(data: &[u8]) -> io::Result<Decision> {
     let fields = Fields(data);
-    if &data[..4] != b"A3R1" || fields.long(4) != 0 {
+    let more = match &data[..4] {
+        b"A3R1" => false,
+        b"A3R2" => data.len() == DECISION + BRIGHT,
+        _ => return Err(unknown("answer")),
+    };
+    if fields.long(4) != 0 {
         return Err(unknown("answer"));
     }
     let [gain, isp_gain, predictive, red, green, blue] = [40, 44, 48, 52, 56, 60].map(|at| fields.float(at));
@@ -300,6 +309,7 @@ fn decision(data: &[u8]) -> io::Result<Decision> {
         white_balance: [red, green, blue],
         light,
         settled: fields.long(76) != 0,
+        bright: (more && fields.long(92) != 0).then(|| (fields.long(84), fields.long(88))),
     };
     let positive = [gain, isp_gain, predictive, red, blue, light.gain, light.temperature_k];
     let valid = positive.iter().all(|v| v.is_finite() && *v > 0.0)
@@ -337,6 +347,13 @@ pub(crate) mod tests {
         data.extend(1u32.to_le_bytes());
         data.extend(3.5f32.to_le_bytes());
         data
+    }
+
+    /// The answer for those who ask for bright parts, too.
+    fn bright(mut reply: Vec<u8>, numbers: [u32; 3]) -> Vec<u8> {
+        reply[3] = b'2';
+        reply.extend(numbers.map(u32::to_le_bytes).concat());
+        reply
     }
 
     pub fn decision_for_tests() -> Decision {
@@ -383,12 +400,13 @@ pub(crate) mod tests {
                 let mut request = vec![0; 28 + STATISTICS];
                 client.read_exact(&mut request).unwrap();
                 let fields = Fields(&request);
-                assert_eq!((&request[..4], fields.long(4), fields.wide(8)), (&b"A3Q1"[..], sequence, 0));
+                assert_eq!((&request[..4], fields.long(4), fields.wide(8)), (&b"A3Q2"[..], sequence, 0));
                 assert_eq!([16, 20, 24].map(|at| fields.long(at)), [1000, 64, STATISTICS as u32]);
                 assert_eq!((fields.long(28), fields.long(32)), (1, STATISTICS as u32 - 8));
                 // The block that only we know is gone, and the one behind it is not.
                 assert_eq!(fields.long(28 + STATISTICS - 100) & 0xffff, 0x8003);
-                client.write_all(&reply(sequence, sequence + 4, 2000)).unwrap();
+                let reply = reply(sequence, sequence + 4, 2000);
+                client.write_all(&bright(reply, [70, 180, sequence - 5])).unwrap();
             }
         });
         let mut service = ExposureService::connect(&path).unwrap();
@@ -406,7 +424,9 @@ pub(crate) mod tests {
         assert_eq!((got.gain, got.isp_gain, got.predictive), (4.0, 1.5, 1.1));
         assert_eq!(got.white_balance, [1.8, 1.0, 2.2]);
         assert_eq!(got.light, Light { gain: 3.5, lux: 250.0, temperature_k: 4100.0, contrast: 1.0 });
-        assert_eq!(wait(&mut service).unwrap().sequence, 6);
+        assert_eq!(got.bright, None, "not measured");
+        let got = wait(&mut service).unwrap();
+        assert_eq!((got.sequence, got.bright), (6, Some((70, 180))));
         server.join().unwrap();
         // The service is gone.
         service.submit(7, 0, 0, &statistics()).unwrap();
@@ -420,7 +440,7 @@ pub(crate) mod tests {
             client.write_all(&greeting()).unwrap();
             let mut request = [0; 28 + STATISTICS];
             client.read_exact(&mut request).unwrap();
-            client.write_all(&reply(1, 5, 2000)).unwrap();
+            client.write_all(&bright(reply(1, 5, 2000), [70, 180, 1])).unwrap();
             let mut request = [0; 12];
             client.read_exact(&mut request).unwrap();
             assert_eq!(request, *b"A3B1\x01\x00\x01\xe2\x00\x00\x00\x00");

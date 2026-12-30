@@ -113,6 +113,44 @@ last value. Clear both to resume automatic exposure with compensation.
 Call `TriggerAutofocus()` on an active camera with a movable lens in automatic
 focus mode.
 
+Some apps cannot pass zoom and focus through PipeWire. `Show(dddd)` shows only
+a part of the picture, given as left, top, width and height between 0 and 1.
+`FocusOn(dddd)` focuses there and measures the light there. Four zeros end
+either. Both can come before the stream and are forgotten once it was off for
+two seconds.
+
+## Photos beside a stream
+
+Cameras also implement `local.parfocal.Parfocal1.Photos`.
+`Take(a{sv} options) → (h, a{sv})` returns a photo of this moment with all that
+the sensor sees, while the stream goes on. The descriptor is a file with NV12
+data without padding. The facts are `Width`, `Height`, `Shown` (the part that
+the stream shows, in pixels), `ExposureTime`, `Gain`, `Frames`, `Kind`,
+`Enlarged` and `Timestamp`. An unknown option is an error.
+
+`Prepare({})` keeps raw frames ready for photos, which takes about 200 MB.
+Without that, the first photo restarts the stream. Its option `Mode` chooses
+what photos are made of, if the tuning is there and the phone can do it:
+
+| Mode | Photos |
+|-|-|
+| `auto` | what Android's camera would take: one frame in good light, 3 or 5 merged ones in little, high dynamic range where the scene needs it |
+| `hdr` | high dynamic range, from frames with several exposures. The viewfinder pauses for it. |
+| `plain` | as `auto`, but without high dynamic range |
+| `night` | up to 12 merged frames in the dark, which take 100 MB more |
+
+`Kind` says what the photo became: `single`, `merged`, `hdr` or `night`, and
+`Frames` from how many frames. An app that sets the exposure gets one frame.
+
+With the option `Full` = `true`, the photo has all pixels of a sensor that has
+four of them for each colour filter, 64 or 32 megapixels on the Galaxy A52. The
+stream pauses for about two seconds. In little light such a photo is worse than
+a normal one. So, like Android, the daemon then enlarges a normal one, sets
+`Enlarged`, and the stream goes on.
+
+This needs hardware that processes the stream and photos, and the
+manufacturer's tuning. Other streams answer `NotSupported`.
+
 The root has two writable properties.
 
 * `DefaultCamera` (s) holds a camera Id or the empty string for no preference.

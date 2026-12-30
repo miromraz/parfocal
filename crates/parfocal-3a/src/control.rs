@@ -45,6 +45,8 @@ pub struct Processing {
     pub colour_matrix: [[f32; 3]; 3],
     /// From a service outside.
     pub light: Option<Light>,
+    /// This frame belongs to a series with other exposures, see [`ControlLoop::series`].
+    pub series: Option<u8>,
     /// Counts changes of the measured part, see `view_changed`.
     view: u32,
 }
@@ -113,6 +115,9 @@ pub struct ControlLoop {
     /// Decisions from outside whose time has not come, and the one in force.
     coming: VecDeque<Decision>,
     decision: Option<Decision>,
+    /// Exposures for the next frames, and the one that is written now.
+    series: VecDeque<(u8, Decision)>,
+    special: Option<(u8, Decision)>,
     /// A service outside moves the lens.
     guided: Option<FocusState>,
 }
@@ -126,6 +131,7 @@ struct Written {
     settings: Settings,
     /// Where the settings come from, if not from our own control.
     decision: Option<Decision>,
+    series: Option<u8>,
 }
 
 impl ControlLoop {
@@ -224,12 +230,14 @@ impl ControlLoop {
             requested: None,
             written: VecDeque::new(),
             coming: VecDeque::new(),
+            series: VecDeque::new(),
+            special: None,
             decision: None,
             guided: None,
         };
         // Written before the stream starts, so every frame has them.
         let settings = new.settings();
-        new.written.push_back(Written { after: i64::MIN / 2, long: false, settings, decision: None });
+        new.written.push_back(Written { after: i64::MIN / 2, long: false, settings, decision: None, series: None });
         Some(new)
     }
 
@@ -333,7 +341,15 @@ impl ControlLoop {
 
     /// The decision to carry out.
     fn outside(&self) -> Option<Decision> {
-        self.decision.filter(|_| !self.manual_exposure())
+        let usual = self.decision.filter(|_| !self.manual_exposure());
+        self.special.map(|(_, decision)| decision).or(usual)
+    }
+
+    /// Take the next frames with these exposures, one each, and go on as before after them.
+    /// `processing` tells the numbers of their frames. If the caller is slow, some of them can
+    /// be missing and others there twice. An empty series ends one that is not finished.
+    pub fn series(&mut self, exposures: impl IntoIterator<Item = (u8, Decision)>) {
+        self.series = exposures.into_iter().collect();
     }
 
     /// Nothing was written yet, so change what every frame will have.
@@ -491,13 +507,14 @@ impl ControlLoop {
             self.decision = Some(next);
             self.coming.pop_front();
         }
-        let (new, decision) = (self.settings(), self.outside());
+        self.special = self.series.pop_front();
+        let (new, decision, series) = (self.settings(), self.outside(), self.special.map(|(number, _)| number));
         let previous = self.requested.replace(new).unwrap_or(self.written[0].settings);
-        if previous == new && self.written.back().is_some_and(|w| w.decision == decision) {
+        if previous == new && self.written.back().is_some_and(|w| (w.decision, w.series) == (decision, series)) {
             return None;
         }
         let settings = if previous == new { self.written.back().map_or(new, |w| w.settings) } else { new };
-        self.written.push_back(Written { after: sequence.into(), long, settings, decision });
+        self.written.push_back(Written { after: sequence.into(), long, settings, decision, series });
         // `processing` can ask for the four frames of a backlog.
         if self.written.len() > self.delays.0.max(self.delays.1).max(Self::LENS_DELAY) as usize + 4 + 1 {
             self.written.pop_front();
@@ -509,7 +526,8 @@ impl ControlLoop {
     pub fn processing(&self, sequence: u32) -> Processing {
         let focus = self.shown(sequence, Self::LENS_DELAY).focus;
         let exposure = self.used(sequence);
-        if let Some(d) = self.sensor(sequence, self.delays.0).decision {
+        let Written { decision, series, .. } = self.sensor(sequence, self.delays.0);
+        if let Some(d) = decision {
             return Processing {
                 exposure: Exposure { gain: d.gain, ..exposure },
                 focus,
@@ -517,6 +535,7 @@ impl ControlLoop {
                 white_balance: self.manual_gains().unwrap_or(d.white_balance).map(|g| g * d.predictive),
                 colour_matrix: self.matrix,
                 light: Some(d.light),
+                series,
                 view: self.view,
             };
         }
@@ -532,6 +551,7 @@ impl ControlLoop {
             white_balance: self.gains(),
             colour_matrix: self.matrix,
             light: None,
+            series,
             view: self.view,
         }
     }
@@ -541,7 +561,7 @@ impl ControlLoop {
         let Some(mean) = stats.mean_luma() else {
             return;
         };
-        if used.view != self.view {
+        if used.view != self.view || used.series.is_some() {
             return;
         }
         if self.outside().is_none() {
@@ -1115,6 +1135,7 @@ mod tests {
             white_balance: [1.8, 1.0, 2.2],
             light: Light { gain: 1.7, lux: 250.0, temperature_k: 4000.0, contrast: 1.2 },
             settled: true,
+            bright: None,
         }
     }
 
@@ -1147,6 +1168,25 @@ mod tests {
             }
             assert_eq!(frames[5], 100);
             assert!((12..30).all(|n| frames[n] == 1000 + n as i32 - 4), "delay {delay}: {frames:?}");
+        }
+    }
+
+    #[test]
+    fn a_series_shows_its_exposures_once_and_then_the_usual_one() {
+        let mut control = ControlLoop::new(RANGE, Some(&tuning(2, 2)), FRAME_NS, None).unwrap();
+        control.follow(decision(0, 1000));
+        for n in 0..12 {
+            if n == 3 {
+                control.series([(0, decision(0, 1000)), (0, decision(0, 1000)), (1, decision(0, 250))]);
+            }
+            control.frame_done(n);
+            let used = control.processing(n);
+            let expected = match n {
+                5 | 6 => (Some(0), 1000),
+                7 => (Some(1), 250),
+                _ => (None, 1000),
+            };
+            assert_eq!((used.series, used.exposure.lines), expected, "frame {n}");
         }
     }
 

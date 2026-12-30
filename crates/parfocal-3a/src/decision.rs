@@ -21,6 +21,9 @@ pub struct Decision {
     pub light: Light,
     /// The exposure fits the scene.
     pub settled: bool,
+    /// How many cells of a grid of 16 by 16 are brighter than 120 of 255, and their mean
+    /// brightness. `None` while the exposure changes, or if the service does not tell.
+    pub bright: Option<(u32, u32)>,
 }
 
 /// What the image processor's own settings depend on.

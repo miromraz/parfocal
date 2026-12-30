@@ -120,6 +120,10 @@ impl Session {
             control.follow(decision);
         }
         while let Some(statistics) = capture.take_raw_statistics() {
+            if control.processing(statistics.sequence).series.is_some() {
+                // It would follow an exposure that it did not choose.
+                continue;
+            }
             let used = control.applied(statistics.sequence);
             let (lines, gain_code) = (used.exposure_lines as u32, used.gain_code as u32);
             self.exposure.submit(statistics.sequence, lines, gain_code, &statistics.data)?;
@@ -190,9 +194,24 @@ impl Session {
     /// Expose a photo as the service wants it, with a sensor mode of this line time. The
     /// light is that of the viewfinder's last frame.
     pub fn photo(&mut self, line_ns: f64) -> io::Result<Decision> {
-        let photo = self.exposure.photos(&[None])?.pop().flatten();
-        let p = photo.ok_or_else(|| io::Error::other("no exposure for a photo"))?;
-        Ok(taken_with(self.decision, p, self.line_ns / line_ns))
+        let photos = self.photos(&[None])?;
+        Ok(taken_with(self.decision, photos[0], self.line_ns / line_ns))
+    }
+
+    /// The same for frames of this stream, each with a brightness correction in stops.
+    pub fn series(&mut self, stops: &[f32]) -> io::Result<Vec<Decision>> {
+        let photos = self.photos(&stops.iter().copied().map(Some).collect::<Vec<_>>())?;
+        Ok(photos.into_iter().map(|p| taken_with(self.decision, p, 1.0)).collect())
+    }
+
+    fn photos(&mut self, stops: &[Option<f32>]) -> io::Result<Vec<PhotoExposure>> {
+        let photos: Option<Vec<_>> = self.exposure.photos(stops)?.into_iter().collect();
+        photos.ok_or_else(|| io::Error::other("no exposure for a photo"))
+    }
+
+    /// The newest decision, which describes the scene.
+    pub fn decision(&self) -> &Decision {
+        &self.decision
     }
 
     /// Keep the session for the photo that may follow a viewfinder.

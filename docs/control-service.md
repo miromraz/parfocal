@@ -20,7 +20,7 @@ answers. After any error the service closes the connection.
 
 On connection the service sends `A3H3`, `u32 status`, `u32 delay` and a decision with what the
 sensor should start with. In this first decision, bit 0 of `sequence` says that the service knows
-`A3B1`.
+`A3B1` and `A3Q2`.
 
 `A3Q1` hands over the statistics of one frame:
 
@@ -54,6 +54,10 @@ Frames may be left out. The answer is a decision, `A3R1`, 84 bytes:
 | f32 | exposure of the shadows relative to the highlights |
 | u32 | 1 when the exposure has settled |
 | f32 | the gain that noise filters should count with |
+
+A service that knows `A3B1` also knows `A3Q2`, the same request for more. The answer is `A3R2`,
+the same fields and then 3 × `u32`: how many cells of a grid of 16 by 16 are brighter than 120 of
+255, their mean brightness, and 1 if both were measured. They are not while the exposure changes.
 
 `A3C1` has no answer and holds for all later statistics: `f32` brightness correction in stops,
 `u32` 1 to lock the exposure, 4 × `f32` left, top, width and height of the part that counts, as
