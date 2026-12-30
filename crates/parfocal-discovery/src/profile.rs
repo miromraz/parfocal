@@ -91,6 +91,18 @@ pub struct ControlService {
     pub exposure: PathBuf,
     /// Used for recordings instead.
     pub exposure_video: Option<PathBuf>,
+    pub focus: Option<FocusSocket>,
+}
+
+/// A program that moves the lens. It works with the decisions of the one for exposure.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FocusSocket {
+    pub socket: PathBuf,
+    /// Used for recordings instead.
+    pub video: Option<PathBuf>,
+    /// The program's lens position at the start, and the code for the lens driver there.
+    pub start: (i32, i32),
 }
 
 /// How specific a matching rule is. Earlier variants win.

@@ -64,3 +64,51 @@ brightness correction, then that in tenths of a stop. The answer is `A3E1`, `u32
 each photo 4 × `u32` (frame lines, exposure lines, analogue and digital gain code) and 4 × `f32`
 (gain of the sensor, gain of the image processor, gain for noise filters, exposure of the
 shadows relative to the highlights). A photo that the sensor cannot take is all zero.
+
+### Focus
+
+A socket for the focus sends the same greeting. If the service can use phase images, a file
+descriptor comes with its first byte (`SCM_RIGHTS`): a file of 3264512 bytes that both sides
+share, because 3 MB in every frame are too much for a socket.
+
+`A3F1` hands over what the lens control needs of one frame:
+
+| Type | Content |
+|-|-|
+| u32 | sequence number, rising |
+| u32 | flags, see below |
+| i32 | lens position now, in the service's steps |
+| f32, u32 | light index of the frame, the second time without its fraction |
+| f32, u32, f32 | gain, frames per second, brightness in APEX units |
+| u64 | exposure time in nanoseconds |
+| f32, u32, u32 | gain, frames per second and lines of the readout for the start of the phase image |
+| f32, u32 | gain and frames per second for its end |
+| 4 × 25 × u64 | contrast windows: sums of brightness and of sharpness, each for both filters |
+| 2 × 25 × u32 | how many pixels were counted in each window, for both filters |
+
+| Flag | Meaning |
+|-|-|
+| 1 | the contrast windows are valid |
+| 2 + 4 | the shared file has the phase image of this frame: 16 bits for each of the 472 pixels in a line, lines without gaps, the rest zero. The client writes it only while no request is open. |
+| 0x100 | bits 4 to 6 (mode) and 12 to 14 (command) are valid. Follow the scene: mode 1, command 2. Search once: 0, 0. Rest: 0, 7. |
+
+The answer is `A3S1`, 288 bytes:
+
+| Type | Content |
+|-|-|
+| u32 | status |
+| u32 | sequence number of the request |
+| i32 | where the lens should go, in the service's steps |
+| i32 | the same as a code for the lens driver |
+| 3 × f32 or u32 | defocus, its confidence and the phase of the search, only for logs |
+| u32 | 1 when the search is over |
+| u32 | 2 sharp, 3 nothing sharp was found, others: not finished |
+| 25 × 4 × u16 | the contrast windows for the next frames, as the image processor takes them |
+| 12 × u32 | the settings of its two contrast filters |
+
+`A3C2` has no answer: 9 × `u32`, namely left, top, width and height of what is shown, the same
+for what should be sharp, and 1 if the second part is valid. Both are in pixels of the readout.
+
+The driver's code is not limited by the service. parfocal keeps it inside `lens_range` of the
+profile and reports the position where the lens really is. `start` in the profile is the pair of
+position and code that a new session begins with.

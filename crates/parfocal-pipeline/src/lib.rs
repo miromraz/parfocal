@@ -2,6 +2,7 @@
 
 pub mod camss;
 mod ipe;
+mod phase;
 mod photo;
 mod stock;
 mod titan170;
@@ -180,6 +181,32 @@ pub struct IspSettings<'a> {
     pub crop: Rect,
     /// The part to measure instead of all that `crop` shows.
     pub meter: Option<Rect>,
+    /// Where to measure contrast if not in the middle or in `meter`.
+    pub focus: Option<&'a FocusWindows>,
+}
+
+/// Windows for measuring contrast, in units of the hardware.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FocusWindows {
+    /// Left, top, width and height in pixels of the readout.
+    pub cells: [[u16; 4]; 25],
+    /// Registers of the filters.
+    pub filter: [u32; 12],
+}
+
+/// Measurements as the driver wrote them.
+#[derive(Debug, Clone)]
+pub struct RawStatistics {
+    pub sequence: u32,
+    pub data: Vec<u8>,
+}
+
+/// An image from the sensor's focus pixels, with four pixels of ten bits in five bytes.
+#[derive(Debug, Clone)]
+pub struct PhaseFrame {
+    /// Bytes from one line to the next.
+    pub stride: usize,
+    pub data: Vec<u8>,
 }
 
 /// A backend that can also process pictures, after `configure_streams` with
@@ -205,13 +232,19 @@ pub trait HardwareIspBackend: PipelineBackend {
     /// Measurements of a finished frame, only from the part that `set_isp` asked for last.
     fn take_statistics(&mut self) -> Result<Option<FrameStats>>;
 
-    /// The same as the driver wrote it, for programs that know its format, and the number of
-    /// the frame. Call it after `take_statistics`. It leaves nothing out, whatever was measured.
-    fn take_raw_statistics(&mut self) -> Option<(u32, Vec<u8>)>;
+    /// The same for programs that know the driver's format. Call it after `take_statistics`. It
+    /// leaves nothing out, whatever was measured.
+    fn take_raw_statistics(&mut self) -> Option<RawStatistics>;
 
-    /// Make processed pictures only from readouts of these sizes, if the sensor has one of them.
-    /// Call it before `configure_streams`.
-    fn set_readouts(&mut self, sizes: Vec<(u32, u32)>);
+    /// Make processed pictures only from readouts of these sizes, if the sensor has one of them,
+    /// and capture phase images beside them if it can. Call it before `configure_streams`.
+    fn set_readouts(&mut self, sizes: Vec<(u32, u32)>, phase: bool);
+
+    /// The phase image of this frame. It can come later than the statistics.
+    fn take_phase(&mut self, sequence: u32) -> Result<Option<PhaseFrame>>;
+
+    /// Whether there are phase images in this stream.
+    fn has_phase(&self) -> bool;
 }
 
 // The daemon picks a backend at run time, so both traits have to stay object safe.

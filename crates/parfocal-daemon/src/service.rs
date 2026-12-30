@@ -28,23 +28,33 @@ const WAITING: usize = 2;
 
 /// Writes requests and reads the answers in a thread, so that frames never wait for a
 /// service.
-struct Wire {
+pub(crate) struct Wire {
     socket: UnixStream,
-    /// A request and the length of its answer.
-    requests: Sender<(Vec<u8>, usize)>,
+    requests: Sender<Job>,
     answers: Receiver<io::Result<Vec<u8>>>,
-    waiting: usize,
+    /// Requests without an answer yet.
+    pub waiting: usize,
+}
+
+pub(crate) struct Job {
+    /// Slow work that comes first.
+    pub before: Option<Box<dyn FnOnce() -> io::Result<()> + Send>>,
+    pub request: Vec<u8>,
+    /// Length of the answer.
+    pub answer: usize,
 }
 
 impl Wire {
-    fn new(mut socket: UnixStream) -> io::Result<Self> {
-        let (requests, jobs) = mpsc::channel::<(Vec<u8>, usize)>();
+    pub fn new(mut socket: UnixStream) -> io::Result<Self> {
+        let (requests, jobs) = mpsc::channel::<Job>();
         let (results, answers) = mpsc::channel();
         let own = socket.try_clone()?;
         thread::Builder::new().name("parfocal-control".into()).spawn(move || {
-            for (request, length) in jobs {
+            for Job { before, request, answer: length } in jobs {
                 let mut answer = vec![0; length];
-                let result = socket.write_all(&request).and_then(|()| socket.read_exact(&mut answer));
+                let ready = before.map_or(Ok(()), |work| work());
+                let sent = ready.and_then(|()| socket.write_all(&request));
+                let result = sent.and_then(|()| socket.read_exact(&mut answer));
                 let failed = result.is_err();
                 // Messages without an answer only report failures.
                 if failed || length > 0 {
@@ -59,12 +69,16 @@ impl Wire {
     }
 
     /// Errors come with the next answer.
-    fn send(&mut self, request: Vec<u8>, answer: usize) {
-        self.waiting += usize::from(answer > 0);
-        let _ = self.requests.send((request, answer));
+    pub fn send(&mut self, request: Vec<u8>, answer: usize) {
+        self.run(Job { before: None, request, answer });
     }
 
-    fn receive(&mut self) -> io::Result<Option<Vec<u8>>> {
+    pub fn run(&mut self, job: Job) {
+        self.waiting += usize::from(job.answer > 0);
+        let _ = self.requests.send(job);
+    }
+
+    pub fn receive(&mut self) -> io::Result<Option<Vec<u8>>> {
         let answer = match self.answers.try_recv() {
             Err(TryRecvError::Empty) => return Ok(None),
             Err(TryRecvError::Disconnected) => return Err(ErrorKind::BrokenPipe.into()),
@@ -95,7 +109,7 @@ impl Drop for Wire {
     }
 }
 
-fn connect(path: &Path) -> io::Result<UnixStream> {
+pub(crate) fn connect(path: &Path) -> io::Result<UnixStream> {
     let socket = UnixStream::connect(path)?;
     socket.set_read_timeout(Some(TIMEOUT))?;
     socket.set_write_timeout(Some(TIMEOUT))?;
@@ -244,18 +258,18 @@ fn add_known_blocks(data: &[u8], request: &mut Vec<u8>) -> Option<()> {
 }
 
 /// Little-endian fields at offsets that the caller has checked.
-struct Fields<'a>(&'a [u8]);
+pub(crate) struct Fields<'a>(pub &'a [u8]);
 
 impl Fields<'_> {
-    fn long(&self, at: usize) -> u32 {
+    pub fn long(&self, at: usize) -> u32 {
         u32::from_le_bytes([0, 1, 2, 3].map(|i| self.0[at + i]))
     }
 
-    fn wide(&self, at: usize) -> u64 {
+    pub fn wide(&self, at: usize) -> u64 {
         u64::from(self.long(at)) | (u64::from(self.long(at + 4)) << 32)
     }
 
-    fn float(&self, at: usize) -> f32 {
+    pub fn float(&self, at: usize) -> f32 {
         f32::from_bits(self.long(at))
     }
 }
@@ -296,17 +310,17 @@ fn decision(data: &[u8]) -> io::Result<Decision> {
     valid.then_some(decision).ok_or_else(|| unknown("decision"))
 }
 
-fn unknown(what: &str) -> io::Error {
+pub(crate) fn unknown(what: &str) -> io::Error {
     io::Error::new(ErrorKind::InvalidData, format!("unknown {what}"))
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::{os::unix::net::UnixListener, path::PathBuf, thread::JoinHandle, time::Instant};
 
     /// A socket with one client and what the service does with it.
-    fn serve(name: &str, service: impl FnOnce(UnixStream) + Send + 'static) -> (PathBuf, JoinHandle<()>) {
+    pub fn serve(name: &str, service: impl FnOnce(UnixStream) + Send + 'static) -> (PathBuf, JoinHandle<()>) {
         let path = std::env::temp_dir().join(format!("parfocal-{}-{name}.sock", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let listener = UnixListener::bind(&path).unwrap();
@@ -323,6 +337,12 @@ mod tests {
         data.extend(1u32.to_le_bytes());
         data.extend(3.5f32.to_le_bytes());
         data
+    }
+
+    pub fn decision_for_tests() -> Decision {
+        let mut decision = decision(&reply(1, 5, 1000)).unwrap();
+        decision.light.lux = 250.5;
+        decision
     }
 
     fn greeting() -> Vec<u8> {

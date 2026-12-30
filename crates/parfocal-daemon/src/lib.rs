@@ -3,6 +3,7 @@
 mod daemon;
 #[cfg(feature = "dbus")]
 pub mod dbus;
+mod focus_service;
 mod pw;
 mod service;
 mod session;

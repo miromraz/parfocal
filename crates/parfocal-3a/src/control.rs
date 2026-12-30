@@ -300,9 +300,14 @@ impl ControlLoop {
         self.decision = None;
     }
 
-    /// Take the lens position from a service outside.
-    pub fn follow_focus(&mut self, position: i32, state: FocusState) {
-        if let (Some((min, max, _)), None) = (self.range.focus, self.manual.focus) {
+    /// Lowest, highest and default position of the lens. `None` means fixed focus.
+    pub fn lens_range(&self) -> Option<(i32, i32, i32)> {
+        self.range.focus
+    }
+
+    /// Take the lens position from a service outside. `None` leaves the lens where it is.
+    pub fn follow_focus(&mut self, position: Option<i32>, state: FocusState) {
+        if let (Some(position), Some((min, max, _)), None) = (position, self.range.focus, self.manual.focus) {
             self.want_focus = Some(position.clamp(min, max));
         }
         self.guided = Some(state);
@@ -388,7 +393,7 @@ impl ControlLoop {
 
     /// Search for the best focus again.
     pub fn trigger_focus(&mut self) {
-        if let Some(focus) = &mut self.focus {
+        if let (Some(focus), None) = (&mut self.focus, self.guided) {
             focus.trigger();
         }
     }
@@ -469,10 +474,11 @@ impl ControlLoop {
         }
     }
 
-    /// Exposure lines and gain code that frame `sequence` was taken with.
-    pub fn applied(&self, sequence: u32) -> (i32, i32) {
-        let gain = self.sensor(sequence, self.delays.1).settings.gain_code;
-        (self.sensor(sequence, self.delays.0).settings.exposure_lines, gain)
+    /// The settings that frame `sequence` was taken with.
+    pub fn applied(&self, sequence: u32) -> Settings {
+        let gain_code = self.sensor(sequence, self.delays.1).settings.gain_code;
+        let focus = self.shown(sequence, Self::LENS_DELAY).focus;
+        Settings { gain_code, focus, ..self.sensor(sequence, self.delays.0).settings }
     }
 
     /// Frame `sequence` is complete. Write the returned settings now.
@@ -1133,7 +1139,8 @@ mod tests {
                 }
                 let used = control.processing(n);
                 assert_eq!((used.exposure.lines as i32, n), (frames[n as usize], n));
-                assert_eq!(control.applied(n), (frames[n as usize], 256));
+                let applied = control.applied(n);
+                assert_eq!((applied.exposure_lines, applied.gain_code), (frames[n as usize], 256));
                 assert_eq!((used.exposure.gain, used.digital_gain, used.light), (2.0, 1.5, Some(decision(0, 1).light)));
                 control.measured(&stats(n, 90), &used);
             }
@@ -1146,7 +1153,7 @@ mod tests {
     fn manual_values_and_our_control_replace_a_service() {
         let mut control = ControlLoop::new(RANGE, Some(&tuning(2, 2)), FRAME_NS, None).unwrap();
         control.follow(decision(0, 1000));
-        control.follow_focus(5000, FocusState::Scanning);
+        control.follow_focus(Some(5000), FocusState::Scanning);
         assert_eq!((control.initial().focus, control.focus_state()), (Some(4095), Some(FocusState::Scanning)));
         // Locks are the service's business, but not a single one.
         control.set_manual(Manual { lock_time: true, lock_gain: true, ..Default::default() });
@@ -1158,7 +1165,7 @@ mod tests {
         control.set_manual(Manual::default());
         assert_eq!(control.processing(0).exposure.gain, 2.0);
         control.unfollow();
-        control.follow_focus(1234, FocusState::Focused);
+        control.follow_focus(Some(1234), FocusState::Focused);
         control.unfollow_focus();
         assert_eq!(control.focus_state(), Some(FocusState::Scanning), "no frame has shown it yet");
         let next = control.frame_done(1).unwrap_or(control.initial());
@@ -1166,9 +1173,9 @@ mod tests {
         assert!((1000..=3010).contains(&next.exposure_lines) && next.focus == Some(1234), "{next:?}");
         assert_eq!(control.processing(9).white_balance, [1.8, 1.0, 2.2]);
         control.set_manual(Manual { gain: Some(4.0), ..Default::default() });
-        control.follow_focus(5000, FocusState::Focused);
+        control.follow_focus(Some(5000), FocusState::Focused);
         control.set_manual(Manual { focus: Some(77), ..Default::default() });
-        control.follow_focus(5000, FocusState::Focused);
+        control.follow_focus(Some(5000), FocusState::Focused);
         assert_eq!((control.initial().focus, control.focus_state()), (Some(77), None));
     }
 }
