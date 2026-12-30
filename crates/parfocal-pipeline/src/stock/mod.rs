@@ -62,6 +62,9 @@ pub struct Shot {
     pub digital_gain: f64,
     /// R, G, B
     pub white_balance: [f64; 3],
+    /// The colour matrix, row by row, and the first tone curve, if not those of the tuning.
+    pub matrix: Option<[f32; 9]>,
+    pub tones: Option<[u32; 128]>,
 }
 
 /// Colour temperature in kelvin of light that needs this white balance, for a usual sensor.

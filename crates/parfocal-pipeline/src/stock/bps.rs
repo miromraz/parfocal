@@ -652,7 +652,7 @@ mod tests {
             panic!("short input")
         };
         let white_balance = white_balance.try_into().unwrap();
-        Shot { gain, lux, temperature_k, contrast, digital_gain, white_balance }
+        Shot { gain, lux, temperature_k, contrast, digital_gain, white_balance, matrix: None, tones: None }
     }
 
     #[test]

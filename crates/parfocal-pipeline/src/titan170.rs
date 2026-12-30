@@ -312,6 +312,8 @@ pub(crate) fn shot(s: &IspSettings) -> Shot {
             contrast: light.contrast.into(),
             digital_gain: s.digital_gain.into(),
             white_balance,
+            matrix: light.matrix,
+            tones: light.tones,
         };
     }
     Shot {
@@ -322,6 +324,8 @@ pub(crate) fn shot(s: &IspSettings) -> Shot {
         // Together with the white balance, because the statistics are taken before that.
         digital_gain: 1.0,
         white_balance: white_balance.map(|g| g * f64::from(s.digital_gain)),
+        matrix: None,
+        tones: None,
     }
 }
 

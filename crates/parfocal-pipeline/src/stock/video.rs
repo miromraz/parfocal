@@ -3,7 +3,7 @@
 use super::{
     anr::anr10,
     asf::asf30,
-    colour::{cac22, cc13, cs20, cv12, exactly, gamma15, tdl10},
+    colour::{cac22, colour_matrix, cs20, cv12, exactly, gamma15, tdl10},
     ltm::{Ltm13, Tables},
     motion::{ica2_lut, Motion, Moved, IDENTITY},
     still::{grain, input_filter},
@@ -65,7 +65,7 @@ pub struct Video {
     /// light. It is one more at 60 frames per second, which we do not offer.
     no_past: u32,
     /// What `held` was calculated for, and whether that had a frame to compare with.
-    held_for: Option<([f32; 4], bool)>,
+    held_for: Option<([f32; 4], Option<[f32; 9]>, bool)>,
     held: Controls,
     lux: f64,
     motion: Motion,
@@ -113,7 +113,7 @@ impl Video {
         // After a failure, start over with the next frame.
         let (steady, steady_grain, before) = match self.held_for.take() {
             // The contrast makes no difference to the grain.
-            Some((old, compared)) => (same(&old), same(&old[..3]), Some(compared)),
+            Some((old, matrix, compared)) => (same(&old) && matrix == shot.matrix, same(&old[..3]), Some(compared)),
             None => (false, false, None),
         };
         if !steady || before != Some(compared) {
@@ -131,7 +131,7 @@ impl Video {
             }
             self.held = new;
         }
-        self.held_for = Some((light, compared));
+        self.held_for = Some((light, shot.matrix, compared));
 
         let mut controls = self.held.clone();
         if self.picture.passes > 1 {
@@ -204,7 +204,7 @@ pub(super) fn common(
 
     let mut controls = vec![
         (CST, given::<21>(tree, "cst")?),
-        (CCM, bytes(&cc13(tree.get("cc13")?, cct, lux, gain)?)),
+        (CCM, bytes(&colour_matrix(tree, shot)?)),
         (
             CV,
             match tree.member("cv12") {
@@ -276,7 +276,16 @@ mod tests {
                 let [width, height, id, lux, temperature_k, gain, contrast, compared, confidence, no_past] =
                     input.try_into().unwrap();
                 let white_balance = [1.0; 3];
-                let shot = Shot { gain, lux, temperature_k, contrast, digital_gain: 1.0, white_balance };
+                let shot = Shot {
+                    gain,
+                    lux,
+                    temperature_k,
+                    contrast,
+                    digital_gain: 1.0,
+                    white_balance,
+                    matrix: None,
+                    tones: None,
+                };
                 let stream = match &mut stream {
                     Some(stream) => stream,
                     none => none.insert(Video::new(tree.clone(), (width as u32, height as u32), PASSES)?),
@@ -310,6 +319,8 @@ mod tests {
                     contrast: f64::from((input[10] / input[7]) as f32),
                     digital_gain: 1.0,
                     white_balance: [1.0; 3],
+                    matrix: None,
+                    tones: None,
                 };
                 assert!(gain > 0.0 && share > 0.0);
                 if id == 1.0 {

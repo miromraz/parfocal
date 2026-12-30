@@ -467,7 +467,19 @@ mod tests {
                     panic!("short line")
                 };
                 warps = rest.chunks(9).map(|w| std::array::from_fn(|i| w[i] as f32)).collect::<Vec<[f32; 9]>>();
-                (Shot { gain, lux, temperature_k, contrast, digital_gain, white_balance: [r, g, b] }, exposures)
+                (
+                    Shot {
+                        gain,
+                        lux,
+                        temperature_k,
+                        contrast,
+                        digital_gain,
+                        white_balance: [r, g, b],
+                        matrix: None,
+                        tones: None,
+                    },
+                    exposures,
+                )
             })
             .collect();
         let raws: Vec<DmaBuf> = (0..lights.len())

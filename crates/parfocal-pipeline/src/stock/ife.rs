@@ -4,7 +4,7 @@
 use super::{
     block::Block,
     bps::Grid,
-    colour::{cc13, gamma15},
+    colour::{colour_matrix, gamma15},
     maths::{blend, blend_rows, pair_of, require},
     Refused, Result, Shot, Tree,
 };
@@ -28,7 +28,10 @@ pub fn ife(tree: &Tree, shot: &Shot, alone: bool, readout: (u32, u32)) -> Result
     let mut blocks = vec![];
 
     if let Some(gtm) = ife.member("gtm") {
-        let words = global_tone(&by_contrast(gtm, shot.contrast, "lux", shot.lux)?)?;
+        let words = match shot.tones {
+            Some(words) => words.to_vec(),
+            None => global_tone(&by_contrast(gtm, shot.contrast, "lux", shot.lux)?)?,
+        };
         blocks.push(Block::new(0x8009).longs(words).finish(520));
     }
 
@@ -77,7 +80,7 @@ pub fn ife(tree: &Tree, shot: &Shot, alone: bool, readout: (u32, u32)) -> Result
     let mut matrix = [128, 0, 0, 0, 128, 0, 0, 0, 128];
     let gamma: [Vec<u16>; 3];
     if alone {
-        let ccm = cc13(tree.get("cc13")?, cct, shot.lux, gain)?;
+        let ccm = colour_matrix(tree, shot)?;
         matrix = std::array::from_fn(|i| ccm[i] as i32);
         // Three curves with four times as many points, green, blue, red.
         let tones = gamma15(tree.get("gamma15")?, cct, shot.lux, gain)?;
@@ -362,6 +365,8 @@ mod tests {
             contrast: input[3],
             digital_gain: input[4],
             white_balance: [input[6], input[7], input[8]],
+            matrix: None,
+            tones: None,
         };
         super::ife(tree, &shot, input[9] == 1.0, (input[10] as u32, input[11] as u32))
     }

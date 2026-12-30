@@ -2,7 +2,7 @@
 //! and shifts of single hues, each for the light of the scene.
 
 use super::maths::{blend, pair_of, region_pair, require, Pair};
-use super::{Refused, Result, Tree};
+use super::{Refused, Result, Shot, Tree};
 
 /// To the nearest whole number, halves away from zero.
 pub(super) fn round_i32(v: f32) -> Result<i32> {
@@ -95,16 +95,27 @@ pub fn cc13(entry: &Tree, cct: f64, lux: f64, gain: f64) -> Result<[u32; 12]> {
     let offsets: [f64; 3] = exactly(values("offsets_rgb")?, "CC: a wrong number of offsets")?;
     // The control that takes the result has no place for another scale.
     require(entry.get("reserve_q_factor")?.number()? as i32 == 0, "CC: the scale is not supported")?;
+    coefficients(matrix.map(|v| v as f32), offsets)
+}
 
+fn coefficients(matrix: [f32; 9], offsets: [f64; 3]) -> Result<[u32; 12]> {
     let signed = |v: f32, bits: u32| Ok((round_i32(v)? << (32 - bits) >> (32 - bits)) as u32);
     let mut out = [0; 12];
     for (out, v) in out.iter_mut().zip(matrix) {
-        *out = signed(v as f32 * 128.0, 12)?;
+        *out = signed(v * 128.0, 12)?;
     }
     for (out, v) in out[9..].iter_mut().zip(offsets) {
         *out = signed(v as f32, 11)?;
     }
     Ok(out)
+}
+
+/// The same with the matrix that came with the light, if there is one.
+pub fn colour_matrix(tree: &Tree, shot: &Shot) -> Result<[u32; 12]> {
+    match shot.matrix {
+        Some(matrix) => coefficients(matrix, [0.0; 3]),
+        None => cc13(tree.get("cc13")?, shot.temperature_k, shot.lux, shot.gain),
+    }
 }
 
 /// The conversion to brightness and colour: 3 weights of brightness in 1/256 and its offset, 8

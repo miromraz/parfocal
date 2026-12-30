@@ -107,7 +107,16 @@ mod tests {
         check("still", || {
             |tree, input| {
                 let [gain, lux, temperature_k, contrast, width, height, whole] = input.try_into().unwrap();
-                let shot = Shot { gain, lux, temperature_k, contrast, digital_gain: 1.0, white_balance: [1.0; 3] };
+                let shot = Shot {
+                    gain,
+                    lux,
+                    temperature_k,
+                    contrast,
+                    digital_gain: 1.0,
+                    white_balance: [1.0; 3],
+                    matrix: None,
+                    tones: None,
+                };
                 let picture = Picture { width: width as u32, height: height as u32, passes: 4 };
                 let mut results = vec![];
                 for (id, data) in still(tree, &shot, picture)? {
@@ -133,7 +142,16 @@ mod tests {
         stock("still", || {
             |tree, input| {
                 let [gain, lux, temperature_k, contrast, width, height, request] = input.try_into().unwrap();
-                let shot = Shot { gain, lux, temperature_k, contrast, digital_gain: 1.0, white_balance: [1.0; 3] };
+                let shot = Shot {
+                    gain,
+                    lux,
+                    temperature_k,
+                    contrast,
+                    digital_gain: 1.0,
+                    white_balance: [1.0; 3],
+                    matrix: None,
+                    tones: None,
+                };
                 let picture = Picture { width: width as u32, height: height as u32, passes: 4 };
                 still_of(tree, &shot, picture, request as u32)
             }
@@ -149,6 +167,8 @@ mod tests {
             contrast: 1.0,
             digital_gain: 1.0,
             white_balance: [1.0; 3],
+            matrix: None,
+            tones: None,
         };
         let picture = Picture { width: 4624, height: 3468, passes: 4 };
         assert!(still(&Tree::Nothing, &shot, picture).is_err());

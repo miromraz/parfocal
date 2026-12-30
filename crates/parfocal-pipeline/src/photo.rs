@@ -225,7 +225,16 @@ pub(crate) fn processors(
 /// caller still has another way.
 pub(crate) fn rehearse(tree: &Tree, picture: Picture) -> Result<()> {
     let white_balance = [2.0, 1.0, 2.0];
-    let shot = Shot { gain: 1.0, lux: 200.0, temperature_k: 5000.0, contrast: 1.0, digital_gain: 1.0, white_balance };
+    let shot = Shot {
+        gain: 1.0,
+        lux: 200.0,
+        temperature_k: 5000.0,
+        contrast: 1.0,
+        digital_gain: 1.0,
+        white_balance,
+        matrix: None,
+        tones: None,
+    };
     bps(tree, &shot)?;
     still(tree, &shot, picture)?;
     Ok(())
