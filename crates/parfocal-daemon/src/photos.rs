@@ -334,15 +334,15 @@ impl Raw {
             let Rect { left, top, width, height } = shown;
             shown = Rect { left: 2 * left, top: 2 * top, width: 2 * width, height: 2 * height };
         }
-        let picture = developer.make(&raws, &plan).map_err(io::Error::other)?;
+        let made = developer.make(&raws, &plan).map_err(io::Error::other)?;
         Ok(Photo {
-            picture: copy(&picture, format)?,
+            picture: copy(&made.picture, format)?,
             format: output_format(format.width, format.height, format.fourcc)?,
             shown,
             exposure_us: f64::from(used.exposure.lines) * line_ns / 1000.0,
             gain: used.exposure.gain * used.digital_gain,
-            frames: frames.len() as u32,
-            kind: plan.kind,
+            frames: made.frames as u32,
+            kind: made.kind,
             enlarged: enlarge,
             timestamp_ns: frame.timestamp_ns,
         })

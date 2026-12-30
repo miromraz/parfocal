@@ -328,7 +328,8 @@ fn photos_from_raw_frames() {
                 .collect();
             let (kind, count) = (plan.kind, chosen.len());
             let start = Instant::now();
-            let photo = developer.make(&chosen, &plan).unwrap();
+            let made = developer.make(&chosen, &plan).unwrap();
+            let photo = made.picture;
             let ms = start.elapsed().as_millis();
             let shown = brightness(&photo, &pixels, pixels.width as usize);
             let (mean, noise) = (shown.iter().sum::<f64>() / shown.len() as f64, noise(&photo, &pixels));
@@ -336,8 +337,9 @@ fn photos_from_raw_frames() {
             // Lens shading and tones differ, so roughly. Upside down, it shows something else.
             let (same, other) = (correlation(&light, &shown), correlation(&turned, &shown));
             println!(
-                "{name} {kind:?} {count}: {ms} ms, brightness {mean:.1}, noise {noise:.3}, \
-                 white {clipped:.2} %, alike {same:.3}, turned {other:.3}"
+                "{name} {kind:?} {count}, made {:?} {}: {ms} ms, brightness {mean:.1}, noise {noise:.3}, \
+                 white {clipped:.2} %, alike {same:.3}, turned {other:.3}",
+                made.kind, made.frames
             );
             let better = match kind {
                 Kind::Merged => noise < fewer,

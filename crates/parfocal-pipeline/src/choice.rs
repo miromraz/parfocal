@@ -88,6 +88,9 @@ pub struct Choice {
     /// cells at a brightness of 120 and of 150. The last row is for the dark.
     limits: Vec<[f32; 4]>,
     pictures: Vec<(u32, Pictures)>,
+    /// What the original calls the zoom when it shows all that the camera sees. It counts that
+    /// of an ultra-wide camera from 0.5.
+    whole: f32,
     /// The scene has more range than one exposure.
     wide: bool,
     night_mode: bool,
@@ -120,8 +123,10 @@ impl Choice {
             let kind = node.item(0)?.number()? as u32;
             Ok((kind, node.item(1)?.items().iter().map(picture).collect::<Result<_>>()?))
         };
+        let frames: Vec<Row> = rows("frames")?;
         Ok(Self {
-            frames: rows("frames")?,
+            whole: frames.iter().map(|row| row.zoom[0]).min().unwrap_or(100) as f32 / 100.0,
+            frames,
             hdr: rows("hdr")?,
             always_hdr: tree.get("always_hdr")?.number()? != 0.0,
             night: rows("night")?,
@@ -135,8 +140,9 @@ impl Choice {
     /// The photo that the original would take after this frame. The same frame again with
     /// another wish does no harm.
     pub fn frame(&mut self, scene: &Scene, wish: Wish) -> Plan {
-        let kind = self.kind(scene, wish).unwrap_or(0);
-        self.plan(kind, scene)
+        let scene = Scene { zoom: scene.zoom * self.whole, ..*scene };
+        let kind = self.kind(&scene, wish).unwrap_or(0);
+        self.plan(kind, &scene)
     }
 }
 
@@ -239,6 +245,7 @@ mod tests {
             night: vec![row([350.0, 900.0], all, 0xbc)],
             limits: vec![[300.0, 1.5, 60.0, 20.0], [900.0, 2.5, 60.0, 20.0]],
             pictures: vec![(0x63, vec![(Some(0.0), 1), (Some(-2.0), 1), (Some(0.0), 3)])],
+            whole: 1.0,
             wide: false,
             night_mode: false,
         }
@@ -260,6 +267,17 @@ mod tests {
         let hdr = plan(200.0, 1.0, Wish::HighDynamicRange);
         assert_eq!((hdr.kind, hdr.order()), (Kind::Hdr, vec![0, 2, 1]));
         assert_eq!(hdr.exposures(), [0.0, 0.0, 0.0, 0.0, -2.0].map(Some));
+    }
+
+    #[test]
+    fn an_ultra_wide_camera_counts_from_half() {
+        let frames = vec![Row { by_gain: false, range: [0.0, 900.0], zoom: [50, 100], kind: 0x55 }];
+        let mut choice = Choice { frames, whole: 0.5, ..choice() };
+        let mut merges = |zoom| {
+            let scene = Scene { lux: 500.0, gain: 1.0, contrast: 1.0, bright: None, zoom };
+            choice.frame(&scene, Wish::Plain).kind == Kind::Merged
+        };
+        assert!(merges(1.0) && merges(1.9) && !merges(2.0));
     }
 
     #[test]
