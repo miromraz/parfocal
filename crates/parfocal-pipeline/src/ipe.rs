@@ -121,9 +121,9 @@ impl Ipe {
     /// Returns the format of the output, too.
     pub fn open(program: Program, tree: Tree) -> Result<(Self, PixelFormat)> {
         let settings = Video::new(tree, program.size)?;
-        let (processor, [input, output]) = converter(PROCESSOR, program.size, FourCc(0))?;
+        let (processor, [input, output]) = converter(PROCESSOR, program.size, FourCc(0), 0)?;
         let compared = program.copies[program.compared.0];
-        let (estimator, [pair, vectors]) = converter(ESTIMATOR, program.compared.1, FourCc(0))?;
+        let (estimator, [pair, vectors]) = converter(ESTIMATOR, program.compared.1, FourCc(0), 0)?;
         let sizes = [program.picture(), program.copies[0], program.copies[1]];
         let fits = (input.width, input.height) == program.size
             && input.sizes == sizes
@@ -291,10 +291,16 @@ impl Ipe {
     }
 }
 
-/// Open the converter with this name for an input of this size and format.
-pub(crate) fn converter(name: &str, size: (u32, u32), fourcc: FourCc) -> Result<(Converter, [Planes; 2])> {
+/// Open the converter with this name for an input of this size and format. A stride of 0
+/// leaves that to the driver.
+pub(crate) fn converter(
+    name: &str,
+    (width, height): (u32, u32),
+    fourcc: FourCc,
+    stride: u32,
+) -> Result<(Converter, [Planes; 2])> {
     let path = node(name).ok_or_else(|| Error::Unsupported(format!("no video node is called {name}")))?;
-    Ok(Converter::open(&path, Some((size.0, size.1, fourcc)))?)
+    Ok(Converter::open(&path, Some(PixelFormat { width, height, fourcc, stride, size: 0 }))?)
 }
 
 /// The device file of a video node.

@@ -191,8 +191,8 @@ impl Photo {
 /// picture and its small copies, and the format of the photo, too.
 pub(crate) fn processors(raw: PixelFormat) -> Result<(Converter, Converter, Vec<u32>, PixelFormat)> {
     let size = (raw.width, raw.height);
-    let (developer, [input, developed]) = converter(DEVELOPER, size, raw.fourcc)?;
-    let (finisher, [pyramid, output]) = converter(FINISHER, size, PYRAMID)?;
+    let (developer, [input, developed]) = converter(DEVELOPER, size, raw.fourcc, 0)?;
+    let (finisher, [pyramid, output]) = converter(FINISHER, size, PYRAMID, 0)?;
     let same = |planes: &Planes, fourcc| (planes.width, planes.height, planes.fourcc) == (size.0, size.1, fourcc);
     let fits = same(&input, raw.fourcc)
         && input.stride == raw.stride

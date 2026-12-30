@@ -1,4 +1,4 @@
-use crate::{abi, ioctl, open_rw, subdev::control_error, DmaBuf, Error, FourCc, Result};
+use crate::{abi, ioctl, open_rw, subdev::control_error, DmaBuf, Error, FourCc, PixelFormat, Result};
 use std::{
     fs::File,
     os::fd::{AsFd, AsRawFd, BorrowedFd},
@@ -12,6 +12,8 @@ pub struct Converter {
     file: File,
     /// Memory planes of an input and an output buffer.
     planes: [usize; 2],
+    /// Buffer types of both. Some drivers only know pictures in one plane.
+    sides: [u32; 2],
     busy: bool,
 }
 
@@ -27,27 +29,52 @@ pub struct Planes {
 }
 
 const SIDES: [u32; 2] = [abi::V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, abi::V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE];
+const ONE_PLANE: [u32; 2] = [abi::V4L2_BUF_TYPE_VIDEO_OUTPUT, abi::V4L2_BUF_TYPE_VIDEO_CAPTURE];
 
 impl Converter {
-    /// `input` asks for a width, height and format. `None` keeps what the driver starts with,
-    /// and `FourCc(0)` leaves the format to it. Returns the formats of the input and the
-    /// output, too.
-    pub fn open(path: &Path, input: Option<(u32, u32, FourCc)>) -> Result<(Self, [Planes; 2])> {
+    /// `input` asks for a format, except for its size in bytes. `None` keeps what the driver
+    /// starts with, and `FourCc(0)` and a stride of 0 leave those to it. Returns the formats
+    /// of the input and the output, too.
+    pub fn open(path: &Path, input: Option<PixelFormat>) -> Result<(Self, [Planes; 2])> {
         let file = open_rw(path)?;
-        let format = |side: u32, wanted: Option<(u32, u32, FourCc)>| -> Result<Planes> {
+        let mut caps = abi::v4l2_capability::default();
+        // SAFETY: the request takes a v4l2_capability, which holds no pointers.
+        unsafe { ioctl!(&file, IO_VIDIOC_QUERYCAP, &mut caps)? };
+        let single = caps.device_caps & abi::V4L2_CAP_VIDEO_M2M != 0;
+        let sides = if single { ONE_PLANE } else { SIDES };
+        let format = |side: u32, wanted: Option<PixelFormat>| -> Result<Planes> {
             let mut f = abi::v4l2_format { type_: side, ..Default::default() };
-            // SAFETY: the requests take a v4l2_format, and both buffer types select the
-            // multiplane member, which holds plain integers.
-            let p = unsafe {
-                if let Some((width, height, fourcc)) = wanted {
-                    f.fmt.pix_mp =
-                        abi::v4l2_pix_format_mplane { width, height, pixelformat: fourcc.0, ..Default::default() };
+            if let Some(PixelFormat { width, height, fourcc: FourCc(pixelformat), stride, .. }) = wanted {
+                if single {
+                    let bytesperline = stride;
+                    f.fmt.pix = abi::v4l2_pix_format { width, height, pixelformat, bytesperline, ..Default::default() };
+                } else {
+                    let mut p = abi::v4l2_pix_format_mplane { width, height, pixelformat, ..Default::default() };
+                    p.plane_fmt[0].bytesperline = stride;
+                    f.fmt.pix_mp = p;
+                }
+            }
+            // SAFETY: the requests take a v4l2_format.
+            unsafe {
+                if wanted.is_some() {
                     ioctl!(&file, IO_VIDIOC_S_FMT, &mut f)?;
                 } else {
                     ioctl!(&file, IO_VIDIOC_G_FMT, &mut f)?;
                 }
-                f.fmt.pix_mp
-            };
+            }
+            if single {
+                // SAFETY: the buffer type selects this member, which holds plain integers.
+                let p = unsafe { f.fmt.pix };
+                return Ok(Planes {
+                    width: p.width,
+                    height: p.height,
+                    fourcc: FourCc(p.pixelformat),
+                    stride: p.bytesperline,
+                    sizes: vec![p.sizeimage],
+                });
+            }
+            // SAFETY: as above.
+            let p = unsafe { f.fmt.pix_mp };
             let planes = p.plane_fmt;
             let Some(used) = planes.get(..p.num_planes.into()).filter(|used| !used.is_empty()) else {
                 return Err(Error::invalid("converter format", "wrong number of planes"));
@@ -61,14 +88,14 @@ impl Converter {
             })
         };
         // The size of the input decides that of the output.
-        let formats = [format(SIDES[0], input)?, format(SIDES[1], None)?];
+        let formats = [format(sides[0], input)?, format(sides[1], None)?];
         let planes = [formats[0].sizes.len(), formats[1].sizes.len()];
-        Ok((Self { file, planes, busy: false }, formats))
+        Ok((Self { file, planes, sides, busy: false }, formats))
     }
 
     /// Get ready for jobs with up to `inputs` and `outputs` different buffers.
     pub fn start(&mut self, inputs: u32, outputs: u32) -> Result<()> {
-        for (side, count) in SIDES.into_iter().zip([inputs, outputs]) {
+        for (side, count) in self.sides.into_iter().zip([inputs, outputs]) {
             let mut r =
                 abi::v4l2_requestbuffers { count, type_: side, memory: abi::V4L2_MEMORY_DMABUF, ..Default::default() };
             // SAFETY: the request takes a v4l2_requestbuffers, which holds no pointers.
@@ -81,7 +108,7 @@ impl Converter {
     }
 
     fn stream(&self, on: bool) -> Result<()> {
-        for mut side in SIDES {
+        for mut side in self.sides {
             // SAFETY: both requests read one int, the buffer type.
             unsafe {
                 if on {
@@ -146,7 +173,7 @@ impl Converter {
             b.index = index;
             b.timestamp.tv_sec = timestamp_ns / 1_000_000_000;
             b.timestamp.tv_usec = timestamp_ns % 1_000_000_000 / 1000;
-            // SAFETY: `planes` has `length` entries and outlives the call.
+            // SAFETY: `planes` outlives the call, and has `length` entries if the driver reads it.
             unsafe { ioctl!(&self.file, IO_VIDIOC_QBUF, &mut b) }
         };
         // The driver starts with the second one.
@@ -188,13 +215,20 @@ impl Converter {
 
     fn buffer(&self, side: usize, planes: &mut [abi::v4l2_plane]) -> abi::v4l2_buffer {
         let mut b = abi::v4l2_buffer {
-            type_: SIDES[side],
+            type_: self.sides[side],
             memory: abi::V4L2_MEMORY_DMABUF,
             field: abi::V4L2_FIELD_NONE,
             length: planes.len() as u32,
             ..Default::default()
         };
-        b.m.planes = planes.as_mut_ptr();
+        if self.sides == ONE_PLANE {
+            let plane = &planes[0];
+            (b.bytesused, b.length) = (plane.bytesused, plane.length);
+            // SAFETY: `run` filled in a file descriptor, and 0 is a valid number for it as well.
+            b.m.fd = unsafe { plane.m.fd };
+        } else {
+            b.m.planes = planes.as_mut_ptr();
+        }
         b
     }
 }
