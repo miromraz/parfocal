@@ -34,7 +34,7 @@ const HELD: usize = 5;
 /// After this time a photo gets made from the frames that are there.
 const PATIENCE: Duration = Duration::from_secs(10);
 /// The original takes every third frame for a burst.
-const EVERY: u32 = 3;
+const EVERY: i32 = 3;
 /// Photos of a burst in the works at once. While the hardware finishes one, it develops the next.
 const WORKERS: usize = 4;
 /// How many photos of a burst can wait for their frames.
@@ -303,7 +303,9 @@ impl Photos {
             });
         }
         let newest = self.held.back().map(|(frame, _)| frame.sequence).filter(|_| self.workers.len() < WORKERS);
-        if newest.is_some_and(|n| self.burst_frame.is_none_or(|last| n.wrapping_sub(last) >= EVERY)) {
+        // Without a new frame since the last photo, the newest one is older than that.
+        let later = |n: u32| self.burst_frame.is_none_or(|last| n.wrapping_sub(last) as i32 >= EVERY);
+        if newest.is_some_and(later) {
             if let Some(reply) = self.burst.pop_front() {
                 self.burst_frame = newest;
                 let frames = self.held.pop_back().into_iter().collect();

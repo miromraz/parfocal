@@ -1739,17 +1739,22 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let buffer = |_| DmaBuf::from_fd(fs::File::open("/proc/self/exe").unwrap().into()).unwrap();
         parts(&mut r).capture.raws = (0..RAWS).map(buffer).collect();
+        for frame in 0..2 {
+            parts(&mut r).capture.raws_ready.push_back(frame);
+            r.advance(None, &mut vec![]).unwrap();
+        }
         for _ in 0..3 {
             let tx = tx.clone();
             r.photos.ask_burst(Box::new(move |photo| tx.send(photo.is_err()).unwrap()));
         }
         // The photos fail without tuning. Their frames come back, and those that wait stay.
-        for frame in 0..9 {
+        for frame in 2..11 {
             parts(&mut r).capture.raws_ready.push_back(frame);
             r.advance(None, &mut vec![]).unwrap();
-            if frame % 3 == 0 {
+            if frame % 3 == 2 {
                 assert!(rx.recv().unwrap());
             }
+            r.advance(None, &mut vec![]).unwrap();
             assert!(rx.try_recv().is_err(), "a photo of frame {frame}");
         }
         while r.photos.busy() {
@@ -1757,7 +1762,7 @@ mod tests {
         }
         let mut given = parts(&mut r).capture.raws_given.clone();
         given.sort();
-        assert_eq!(given[..4], [0, 1, 3, 6]);
+        assert!([2, 5, 8].iter().all(|frame| given.contains(frame)), "{given:?}");
     }
 
     #[test]
