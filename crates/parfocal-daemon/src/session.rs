@@ -3,6 +3,7 @@
 use crate::{
     focus_service::{FocusService, Shot},
     service::{ExposureService, PhotoExposure, Wishes},
+    shading_service::{Cells, ShadingService},
     SAME_APP,
 };
 use parfocal_3a::{ControlLoop, Decision, FocusState};
@@ -10,6 +11,7 @@ use parfocal_discovery::ControlService;
 use parfocal_pipeline::{FocusWindows, HardwareIspBackend, RawStatistics};
 use parfocal_v4l2::Rect;
 use std::{
+    collections::VecDeque,
     io,
     path::Path,
     sync::{Arc, Mutex, PoisonError},
@@ -31,7 +33,15 @@ pub(crate) struct Session {
     unsharp: Option<RawStatistics>,
     /// Frames since the last phase image.
     blind: u32,
+    shading: Option<ShadingService>,
+    /// What the newest frames show, for the lens shading.
+    cells: VecDeque<(u32, Cells)>,
+    /// Corrected lens shading with the frames that it comes from, newest last.
+    gains: VecDeque<(u32, Vec<f32>)>,
 }
+
+/// More frames than a decision needs to show.
+const RECENT: usize = 8;
 
 /// After this many frames, focus without phase images. Until then they may only be late.
 const BLIND: u32 = 10;
@@ -56,6 +66,7 @@ impl Session {
         line_ns: f64,
         video: bool,
         control: &mut ControlLoop,
+        shading_light: Option<(f32, f32)>,
     ) -> Option<Self> {
         let service = services.iter().find(|s| s.readout == readout)?;
         let path = service.exposure_video.as_ref().filter(|_| video).unwrap_or(&service.exposure);
@@ -81,6 +92,12 @@ impl Session {
                 focus = Some(connected);
             }
         }
+        let shading = service.shading.as_ref().zip(shading_light).and_then(|(path, light)| {
+            let failed = |e: &io::Error| eprintln!("{name}: {}: {e}, using the tuning's lens shading", path.display());
+            let connected = ShadingService::connect(path, readout, light).inspect_err(failed).ok()?;
+            eprintln!("{name}: {} corrects the lens shading", path.display());
+            Some(connected)
+        });
         Some(Self {
             name: name.into(),
             exposure,
@@ -91,6 +108,9 @@ impl Session {
             windows: None,
             unsharp: None,
             blind: 0,
+            shading,
+            cells: VecDeque::new(),
+            gains: VecDeque::new(),
         })
     }
 
@@ -118,11 +138,18 @@ impl Session {
         while let Some(decision) = self.exposure.receive()? {
             self.decision = decision;
             control.follow(decision);
+            self.shade(&decision, capture);
         }
         while let Some(statistics) = capture.take_raw_statistics() {
             if control.processing(statistics.sequence).series.is_some() {
                 // It would follow an exposure that it did not choose.
                 continue;
+            }
+            if let Some(cells) = self.shading.as_ref().and_then(|_| Cells::of(&statistics.data)) {
+                self.cells.push_back((statistics.sequence, cells));
+                if self.cells.len() > RECENT {
+                    self.cells.pop_front();
+                }
             }
             let used = control.applied(statistics.sequence);
             let (lines, gain_code) = (used.exposure_lines as u32, used.gain_code as u32);
@@ -130,12 +157,44 @@ impl Session {
             self.unsharp = Some(statistics);
             self.blind += 1;
         }
+        if let Err(e) = self.take_shading() {
+            eprintln!("{}: the lens shading service failed: {e}, using the tuning's", self.name);
+            self.shading = None;
+            self.gains.clear();
+        }
         if let Err(e) = self.sharpen(control, capture, (shown, meter)) {
             eprintln!("{}: the focus service failed: {e}, using our own focus", self.name);
             (self.focus, self.windows) = (None, None);
             control.unfollow_focus();
         }
         Ok(())
+    }
+
+    /// Correct the lens shading for a decision with the frame that it was made from.
+    fn shade(&mut self, decision: &Decision, capture: &impl HardwareIspBackend) {
+        let Some(service) = self.shading.as_mut().filter(|s| !s.busy()) else { return };
+        let Some((frame, cells)) = self.cells.iter().find(|(frame, _)| *frame == decision.sequence) else { return };
+        let light = decision.light;
+        if let Some(mesh) = capture.shading_mesh(light.lux, light.temperature_k) {
+            service.submit(*frame, light.lux, cells, &mesh);
+        }
+    }
+
+    fn take_shading(&mut self) -> io::Result<()> {
+        let Some(service) = &mut self.shading else { return Ok(()) };
+        while let Some(corrected) = service.receive()? {
+            self.gains.push_back(corrected);
+            if self.gains.len() > RECENT {
+                self.gains.pop_front();
+            }
+        }
+        Ok(())
+    }
+
+    /// The lens shading for a decision that was made from this frame. The service can have left
+    /// out some frames.
+    pub fn shading_gains(&self, frame: u32) -> Option<&[f32]> {
+        self.gains.iter().rev().find(|(from, _)| *from <= frame).map(|(_, gains)| &gains[..])
     }
 
     fn sharpen(

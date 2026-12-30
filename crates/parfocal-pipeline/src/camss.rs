@@ -10,7 +10,7 @@ use crate::{
     stock::Tree,
     titan170::{self, Stock, Titan170, Windows},
     ControlTiming, Error, FrameControls, HardwareIspBackend, IspSettings, PhaseFrame, PipelineBackend, RawStatistics,
-    Result, SensorMode, SensorState, StreamConfig, StreamUse,
+    Result, SensorMode, SensorState, ShadingMesh, StreamConfig, StreamUse,
 };
 use parfocal_3a::FrameStats;
 use parfocal_discovery::{Camera, MediaGraph};
@@ -607,8 +607,9 @@ impl PipelineBackend for CamssBackend {
             isp.start()?;
         }
         let active = self.active.as_mut().ok_or_else(not_ready)?;
-        active.raws.as_mut().map_or(Ok(()), Raws::start)?;
+        // In this order. The driver of the Galaxy A52 refuses phase images after raw frames.
         active.phase.as_mut().map_or(Ok(()), Phase::start)?;
+        active.raws.as_mut().map_or(Ok(()), Raws::start)?;
         let pool = active.pool.as_mut().ok_or_else(not_ready)?;
         if active.ipe.is_some() || active.photo.is_some() {
             (0..pool.buffers().len() as u32).try_for_each(|index| pool.queue(index, None))?;
@@ -725,6 +726,10 @@ impl HardwareIspBackend for CamssBackend {
         };
         let unused = photo.apply(settings).inspect_err(|_| self.ipe_failed = true)?;
         Ok(unused.zip(pool.as_ref()).map_or(Ok(()), |(frame, pool)| pool.queue(frame.index, None))?)
+    }
+
+    fn shading_mesh(&self, lux: f32, temperature_k: f32) -> Option<ShadingMesh> {
+        self.active.as_ref()?.isp.as_ref()?.shading_mesh(lux, temperature_k)
     }
 
     fn locate(&mut self, sequence: u32, part: Rect) -> Result<Rect> {

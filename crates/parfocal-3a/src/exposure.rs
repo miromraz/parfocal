@@ -64,6 +64,8 @@ pub struct MeanLumaExposure {
     compensation: f32,
     /// With the time of a line in nanoseconds.
     plan: Option<(ExposurePlan, f64)>,
+    /// Lines in one flash of the lamps.
+    flash: Option<f64>,
 }
 
 impl MeanLumaExposure {
@@ -84,7 +86,7 @@ impl MeanLumaExposure {
             && max_gain.is_finite()
             && target > 0.0
             && target < 1.0;
-        valid.then_some(Self { limits, target, compensation: 1.0, plan: None })
+        valid.then_some(Self { limits, target, compensation: 1.0, plan: None, flash: None })
     }
 
     pub(crate) fn limits(&self) -> ExposureLimits {
@@ -94,6 +96,11 @@ impl MeanLumaExposure {
     /// Take the target and the way to it from `plan`.
     pub(crate) fn follow(&mut self, plan: ExposurePlan, line_ns: f64) {
         self.plan = Some((plan, line_ns));
+    }
+
+    /// Lamps flash twice in a period of the mains. An exposure of whole flashes shows no bands.
+    pub(crate) fn avoid_bands(&mut self, mains_hz: u32, line_ns: f64) {
+        self.flash = Some(1e9 / f64::from(2 * mains_hz) / line_ns);
     }
 
     /// Make the picture brighter by this factor.
@@ -109,6 +116,24 @@ impl MeanLumaExposure {
 
     /// Time and gain that together collect `total`.
     pub(crate) fn split(&self, total: f64) -> Exposure {
+        let e = self.split_with_bands(total);
+        let (Some(flash), l) = (self.flash, &self.limits) else { return e };
+        // The nearest number of flashes and the gain that goes with it, like stock Android on
+        // the Galaxy A52. The rest is ours: the next lower number if the nearest one does not
+        // fit, and no slower frames only for this.
+        let longest = if e.lines <= l.fast_lines { l.fast_lines } else { l.max_lines };
+        let flashes = f64::from(e.lines) / flash;
+        let whole = [flashes.round(), flashes.floor()].map(|n| {
+            let lines = (n * flash).round() as u32;
+            Exposure { lines, gain: (total / f64::from(lines)) as f32 }
+        });
+        let fits =
+            |e: &Exposure| (l.min_lines..=longest).contains(&e.lines) && (l.min_gain..=l.max_gain).contains(&e.gain);
+        // In bright light the time is shorter than a flash, and bands stay.
+        whole.into_iter().find(fits).unwrap_or(e)
+    }
+
+    fn split_with_bands(&self, total: f64) -> Exposure {
         let l = &self.limits;
         let Some((plan, line_ns)) = &self.plan else { return l.split(total) };
         let steps = plan.steps.iter().map(|&(gain, us)| (f64::from(gain), f64::from(us) * 1000.0 / line_ns));
@@ -261,6 +286,71 @@ mod tests {
         assert_eq!([0.0, 200.0, 250.0, 300.0, 999.0].map(|i| plan.brightness_at(i)), [0.2, 0.2, 0.15, 0.1, 0.1]);
         // Twice the exposure is half the light.
         assert!((light_index(2e7, 3.0) - light_index(1e7, 3.0) - 23.45).abs() < 0.01);
+    }
+
+    #[test]
+    fn lamps_make_no_bands() {
+        let mut ae = MeanLumaExposure::new(LIMITS, TARGET).unwrap();
+        // With lines of 10 us, a flash takes 1000 of them.
+        ae.avoid_bands(50, 10_000.0);
+        let split = |ae: &MeanLumaExposure, total| {
+            let e = ae.split(total);
+            (e.lines, (e.gain * 100.0).round() / 100.0)
+        };
+        for (total, wanted) in [
+            (900.0, (900, 1.0)),
+            (1400.0, (1000, 1.4)),
+            // Two flashes would be too bright.
+            (1700.0, (1000, 1.7)),
+            (2900.0, (2000, 1.45)),
+            (9000.0, (3000, 3.0)),
+            (18_000.0, (5000, 3.6)),
+            // More light is not possible, and it matters more than bands.
+            (48_000.0, (6000, 8.0)),
+        ] {
+            assert_eq!(split(&ae, total), wanted, "{total}");
+        }
+        // With another gain it would be too bright or too dark.
+        assert_eq!(split(&ae.holding(None, Some(2.0)), 2900.0), (1450, 2.0));
+        assert_eq!(split(&ae.holding(Some(700), None), 2800.0), (700, 4.0));
+        ae.avoid_bands(60, 10_000.0);
+        assert_eq!(split(&ae, 9000.0), (2500, 3.6));
+    }
+
+    /// PARFOCAL_TUNING is a tuning file with stock's table, PARFOCAL_EXPOSURES a text file with
+    /// what stock's library made of it with the main camera of the Galaxy A52: lowest frame
+    /// rate, mains frequency or 0, exposure in nanoseconds and gain.
+    #[test]
+    #[ignore = "needs stock's exposures"]
+    fn time_and_gain_as_stock() {
+        let text = |name: &str| std::fs::read_to_string(std::env::var(name).unwrap()).unwrap();
+        let plan = crate::Tuning::parse(&text("PARFOCAL_TUNING")).unwrap().exposure.unwrap();
+        let line_ns = 13_672.0 / 1.441_922_401;
+        let (mut seen, mut wrong) = (0, vec![]);
+        for exposure in text("PARFOCAL_EXPOSURES").lines() {
+            let v: Vec<f64> = exposure.split_whitespace().map(|v| v.parse().unwrap()).collect();
+            let [fps, mains, ns, gain] = v[..] else { panic!("{exposure}") };
+            let lines = |ns: f64| (ns / line_ns).ceil() as u32;
+            let (fast_lines, max_lines) = (lines(1e9 / 30.0), lines(1e9 / fps));
+            // More than in the table, because rounding down takes more gain.
+            let max_gain = 200.0;
+            let limits =
+                ExposureLimits { min_lines: 1, fast_lines, max_lines, min_gain: 1.0, fast_gain: 4.0, max_gain };
+            let mut ae = MeanLumaExposure::new(limits, TARGET).unwrap();
+            ae.follow(plan.clone(), line_ns);
+            if mains > 0.0 {
+                ae.avoid_bands(mains as u32, line_ns);
+            }
+            let e = ae.split(ns * gain / line_ns);
+            let off = (f64::from(e.lines) - ns / line_ns).abs();
+            // Stock counts in nanoseconds, we in whole lines.
+            if off > 1.01 || (f64::from(e.gain) / gain - 1.0).abs() > 1.2 * line_ns / ns {
+                wrong.push(format!("{exposure}: {e:?}"));
+            }
+            seen += 1;
+        }
+        println!("{} of {seen} exposures as stock, not {wrong:#?}", seen - wrong.len());
+        assert!(seen > 0 && wrong.is_empty());
     }
 
     #[test]

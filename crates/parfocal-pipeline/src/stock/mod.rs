@@ -13,7 +13,8 @@
 //! tuning, which are not free, so they do not run by default.
 //!
 //! One part of the original is missing here: it corrects the lens shading of red and blue by the
-//! colours of the scene.
+//! colours of the scene. For the viewfinder a service can do it, see `shading_gains` in
+//! `IspSettings`. Photos go without.
 //!
 //! The names of the parts (ANR, TF, LTM, ...) are Qualcomm's.
 

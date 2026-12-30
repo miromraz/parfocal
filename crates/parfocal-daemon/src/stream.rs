@@ -162,6 +162,8 @@ pub struct SoftIspCamera {
     pub stock: StockTuning,
     /// Programs that decide the exposure instead of our own control.
     pub services: Vec<ControlService>,
+    /// Our own control makes exposures without bands from lamps at this mains frequency.
+    pub mains_hz: Option<u32>,
     /// The last exposure was a choice of an app or the user.
     manual_exposure: bool,
     /// A focus request that came while no control loop was there.
@@ -262,6 +264,7 @@ impl SoftIspCamera {
             processor: true,
             stock: StockTuning::default(),
             services: vec![],
+            mains_hz: Some(50),
             manual_exposure: false,
             focus_wanted: false,
             photos_wanted: false,
@@ -553,6 +556,7 @@ impl SoftIspCamera {
             stock,
             raws: self.raws(),
             services: self.services.clone(),
+            mains_hz: self.mains_hz,
             kept: self.device.kept.borrow().clone(),
             cancelled,
         }
@@ -597,6 +601,7 @@ struct Job {
     /// Buffers for raw frames beside the pictures.
     raws: u32,
     services: Vec<ControlService>,
+    mains_hz: Option<u32>,
     kept: Kept,
     cancelled: Arc<AtomicBool>,
 }
@@ -783,6 +788,9 @@ fn ready(backend: &mut CamssBackend, job: &Job, stream: StreamUse, filtered: boo
     };
     let mut control = ControlLoop::new(range, tuning.as_ref(), (frame_ns, slowest), start)
         .ok_or_else(|| io::Error::other("the sensor's control ranges make no sense"))?;
+    if let Some(hz) = job.mains_hz {
+        control.avoid_bands(hz);
+    }
     control.set_manual(job.manual);
     let digital_gain = state.digital_gain.map(|g| g.default);
     Ok(Ready { config, raw, range, control, digital_gain })
@@ -804,7 +812,8 @@ fn capture(
     let session = if matches!(hardware, Some(StreamUse::Processed { .. })) {
         drop(session::take(&job.kept));
         let Ready { raw, range, control, .. } = &mut ready;
-        Session::open(&job.camera.id, &job.services, *raw, range.line_ns, size == VIDEO, control)
+        let light = job.tuning.as_ref().and_then(|t| t.shading_light);
+        Session::open(&job.camera.id, &job.services, *raw, range.line_ns, size == VIDEO, control, light)
     } else {
         ready.expose_like_viewfinder(job);
         None
@@ -866,6 +875,7 @@ pub(crate) fn isp_settings<'a>(
         light: used.light,
         colour_matrix: used.colour_matrix,
         lens_shading: tuning.and_then(|t| t.lens_shading.as_ref()),
+        shading_gains: None,
         crop,
         meter,
         focus: None,
@@ -1045,7 +1055,9 @@ impl<C: HardwareIspBackend, I: SoftIsp<Error = io::Error> + Send + 'static> Runn
             // Both the sensor and the image processor show new settings in the second frame.
             let used = started.control.processing(newest + 2);
             let focus = session.as_ref().and_then(Session::windows);
-            let settings = IspSettings { focus, ..isp_settings(tuning, &used, started.line_ns, started.aim) };
+            let shading_gains = session.as_ref().zip(used.decided_from).and_then(|(s, frame)| s.shading_gains(frame));
+            let settings =
+                IspSettings { focus, shading_gains, ..isp_settings(tuning, &used, started.line_ns, started.aim) };
             capture.set_isp(&settings).map_err(io::Error::other)?;
         }
         let (line_ns, shown) = (started.line_ns, started.aim.0);

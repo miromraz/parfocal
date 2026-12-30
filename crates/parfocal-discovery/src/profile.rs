@@ -92,6 +92,8 @@ pub struct ControlService {
     /// Used for recordings instead.
     pub exposure_video: Option<PathBuf>,
     pub focus: Option<FocusSocket>,
+    /// A program that corrects the lens shading. It needs `shading_light` in the tuning.
+    pub shading: Option<PathBuf>,
 }
 
 /// A program that moves the lens. It works with the decisions of the one for exposure.

@@ -31,6 +31,9 @@ pub struct Tuning {
     #[serde(default)]
     pub colour_matrix: Vec<ColourMatrix>,
     pub lens_shading: Option<LensShading>,
+    /// For a service that corrects the lens shading: up to the first light index it counts nearly
+    /// all of the picture, and from the second one only what is not too dark.
+    pub shading_light: Option<(f32, f32)>,
     /// How to expose when something after the sensor removes noise well. Without it, time
     /// comes before gain.
     pub exposure: Option<ExposurePlan>,

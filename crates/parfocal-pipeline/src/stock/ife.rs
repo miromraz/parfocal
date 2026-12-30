@@ -3,11 +3,12 @@
 
 use super::{
     block::Block,
-    bps::Grid,
+    bps::{shading_gain, Grid},
     colour::{colour_matrix, gamma15},
     maths::{blend, blend_rows, pair_of, require},
     Refused, Result, Shot, Tree,
 };
+use crate::ShadingMesh;
 
 /// The processor works with 14 bits.
 const WHITE: f32 = 16383.0;
@@ -40,16 +41,10 @@ pub fn ife(tree: &Tree, shot: &Shot, alone: bool, readout: (u32, u32)) -> Result
     let level = if by_lux { blend_rows(levels, "lux", shot.lux) } else { blend_rows(levels, "gain", gain) }?;
     let (black, black_block) = black_level(&level)?;
 
-    if ife.member("lsc").is_some() {
-        let [width, height] = [readout.0, readout.1].map(i64::from);
-        let whole = ife.get("size")?;
-        let whole = [whole.item(0)?.number()? as i64, whole.item(1)?.number()? as i64];
-        let grid = Grid::of([width, height])?;
-        // The sensor can also join pixels in place of reading fewer.
-        let gains = grid.shading(ife, shot.lux, cct, whole, if whole[0] >= 2 * width { 2 } else { 1 })?;
+    if let Some((grid, gains)) = lens_shading(ife, shot.lux, cct, readout)? {
         let place = [grid.part, grid.start].concat().into_iter().map(|v| v as u16);
         let block = Block::new(LENS_SHADING).words(place).words([grid.level as u16, 0, 0, 0]);
-        blocks.push(block.words(gains.into_iter().map(|v| v as u16)).finish(1792));
+        blocks.push(block.words(gains.into_iter().map(|v| shading_gain(v) as u16)).finish(1792));
     }
 
     let radii = ife.member("anchors").map_or(Ok(vec![0.0, 0.4, 0.6, 0.8, 1.0]), Tree::numbers)?;
@@ -105,6 +100,41 @@ pub fn ife(tree: &Tree, shot: &Shot, alone: bool, readout: (u32, u32)) -> Result
     }
     blocks.push(Block::new(9).longs(steps).finish(776));
     Ok(blocks)
+}
+
+/// The mesh for a readout and its gains, or `None` if the tuning has no lens shading.
+fn lens_shading(ife: &Tree, lux: f64, cct: f64, readout: (u32, u32)) -> Result<Option<(Grid, Vec<f32>)>> {
+    if ife.member("lsc").is_none() {
+        return Ok(None);
+    }
+    let [width, height] = [readout.0, readout.1].map(i64::from);
+    let whole = ife.get("size")?;
+    let whole = [whole.item(0)?.number()? as i64, whole.item(1)?.number()? as i64];
+    let grid = Grid::of([width, height])?;
+    // The sensor can also join pixels in place of reading fewer.
+    let gains = grid.mesh(ife, lux, cct, whole, if whole[0] >= 2 * width { 2 } else { 1 })?;
+    Ok(Some((grid, gains)))
+}
+
+/// The lens shading that `ife` uses for this light.
+pub fn shading_mesh(tree: &Tree, lux: f64, cct: f64, readout: (u32, u32)) -> Result<Option<ShadingMesh>> {
+    let found = lens_shading(tree.get("ife")?, lux, cct, readout)?;
+    // The hardware counts pixels of one colour.
+    let pixels = |lengths: [i64; 2]| lengths.map(|v| 2 * v as u32);
+    Ok(found.map(|(grid, gains)| ShadingMesh {
+        cell: pixels(grid.part),
+        cells: 1 << grid.level,
+        outside: pixels(grid.start),
+        gains,
+    }))
+}
+
+/// Put other gains in the block of `ife` for lens shading.
+pub fn change_shading(block: &mut [u8], gains: &[f32]) {
+    const START: usize = 24;
+    for (word, gain) in block[START..].chunks_exact_mut(2).zip(gains) {
+        word.copy_from_slice(&(shading_gain(*gain) as u16).to_le_bytes());
+    }
 }
 
 /// Values that depend on how much the shadows are lifted, and on one more number.
