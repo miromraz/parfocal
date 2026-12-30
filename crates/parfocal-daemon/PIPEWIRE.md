@@ -88,6 +88,11 @@ and skips busy slots. This depends on clients respecting SPA_META_Busy.
 The metadata cannot fence an arbitrary client that keeps reading after
 returning a buffer.
 
+NV12 has two blocks where the client maps the memory, one for each plane. A
+client that negotiates the DMA_DRM format gets both planes in one block, with
+the usual offset between them. GStreamer's `v4l2h264enc` hands each memory to
+the driver as it is, and encoders such as Venus take a single one.
+
 Any frame can be a new client's first. GStreamer's `pipewiresrc` passes the
 header PTS to `GstBaseSrc`, which schedules later frames relative to that
 first timestamp. If capture backs up during startup, this can leave the client

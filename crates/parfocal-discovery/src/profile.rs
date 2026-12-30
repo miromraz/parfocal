@@ -88,9 +88,15 @@ pub struct ModuleRule {
 pub struct ControlService {
     /// Width and height that the service was made for.
     pub readout: (u32, u32),
+    /// Only for streams with this many frames per second. Without it, for those up to 30.
+    pub fps: Option<u32>,
+    /// Without it, our own control decides.
+    #[serde(default)]
     pub exposure: PathBuf,
     /// Used for recordings instead.
     pub exposure_video: Option<PathBuf>,
+    /// Used for recordings that are enlarged to more columns than the readout has.
+    pub exposure_uhd: Option<PathBuf>,
     pub focus: Option<FocusSocket>,
     /// A program that corrects the lens shading. It needs `shading_light` in the tuning.
     pub shading: Option<PathBuf>,

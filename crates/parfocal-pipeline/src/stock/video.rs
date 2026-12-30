@@ -62,7 +62,7 @@ pub struct Video {
     gamma: Vec<f64>,
     frames: u32,
     /// The tone mapping starts without a past for this many frames, until the first measured
-    /// light. It is one more at 60 frames per second, which we do not offer.
+    /// light.
     no_past: u32,
     /// What `held` was calculated for, and whether that had a frame to compare with.
     held_for: Option<([f32; 4], Option<[f32; 9]>, bool)>,
@@ -75,13 +75,13 @@ pub struct Video {
 impl Video {
     /// `width` and `height` are the size of the processor's input. `passes` is 1 for a
     /// program that filters only that, and else `PASSES`.
-    pub fn new(tree: Tree, (width, height): (u32, u32), passes: usize) -> Result<Self> {
+    pub fn new(tree: Tree, (width, height): (u32, u32), passes: usize, fps: u32) -> Result<Self> {
         Ok(Self {
             gamma: tree.get("ltm_gamma")?.numbers()?,
             tree,
             picture: Picture { width, height, passes },
             frames: 0,
-            no_past: 4,
+            no_past: if fps > 30 { 5 } else { 4 },
             held_for: None,
             held: vec![],
             lux: 0.0,
@@ -247,6 +247,13 @@ pub(super) fn coloured_edges(tree: &Tree, gain: f64, controls: &mut Controls, st
     Ok(())
 }
 
+/// Turn the stage for grain off.
+pub fn without_grain(controls: &mut Controls) {
+    for (_, stages) in controls.iter_mut().filter(|(id, _)| *id == STAGES) {
+        stages[1] &= !(GRAIN >> 8) as u8;
+    }
+}
+
 /// A control that the tuning has as it is, in `N` numbers.
 fn given<const N: usize>(tree: &Tree, name: &str) -> Result<Vec<u8>> {
     let numbers: [f64; N] = exactly(tree.get(name)?.numbers()?, "a fixed control has a wrong size")?;
@@ -261,11 +268,60 @@ pub(super) fn bytes(numbers: &[u32]) -> Vec<u8> {
 mod tests {
     use super::{
         super::{
+            ife::ife,
             motion::IDENTITY,
             recorded::{check, stock},
         },
         *,
     };
+
+    #[test]
+    fn grain_is_the_only_stage_that_goes() {
+        let mut controls = vec![(GRA, vec![7; 4]), (STAGES, bytes(&[ALL_STAGES | GRAIN | EDGES]))];
+        without_grain(&mut controls);
+        assert_eq!(controls, [(GRA, vec![7; 4]), (STAGES, bytes(&[ALL_STAGES | EDGES]))]);
+    }
+
+    /// `PARFOCAL_TREES` is a directory with the `.tree` files of streams.
+    #[test]
+    #[ignore = "needs the manufacturer's tuning"]
+    fn accepts_every_light() {
+        let mut refused = std::collections::BTreeMap::new();
+        for file in std::fs::read_dir(std::env::var_os("PARFOCAL_TREES").unwrap()).unwrap() {
+            let path = file.unwrap().path();
+            let tree = Tree::parse(&std::fs::read(&path).unwrap()).unwrap();
+            for step in 0..60 * 4 * 2 * 2 {
+                let gain = 1.1f64.powi(step % 60);
+                let lux = f64::from(step / 60 % 4) * 150.0;
+                let temperature_k = 2500.0 + 4000.0 * f64::from(step / 240 % 2);
+                let contrast = 1.0 + f64::from(step / 480);
+                let white_balance = [2.0, 1.0, 2.0];
+                let light = Shot {
+                    gain,
+                    lux,
+                    temperature_k,
+                    contrast,
+                    digital_gain: 1.0,
+                    white_balance,
+                    matrix: None,
+                    tones: None,
+                };
+                let mut stream = Video::new(tree.clone(), (1920, 1088), PASSES, 30).unwrap();
+                let settings = [
+                    stream.controls(1, &light, None).map(drop),
+                    ife(&tree, &light, false, (2000, 1128)).map(drop),
+                    ife(&tree, &light, true, (2000, 1128)).map(drop),
+                ];
+                for (made, by) in settings.into_iter().zip(["ipe", "ife", "ife alone"]) {
+                    if let Err(why) = made {
+                        let seen = refused.entry((path.clone(), by, why.0)).or_insert((0, gain, lux, temperature_k));
+                        seen.0 += 1;
+                    }
+                }
+            }
+        }
+        assert!(refused.is_empty(), "{refused:#?}");
+    }
 
     #[test]
     #[ignore = "needs recordings, see the module stock"]
@@ -288,7 +344,7 @@ mod tests {
                 };
                 let stream = match &mut stream {
                     Some(stream) => stream,
-                    none => none.insert(Video::new(tree.clone(), (width as u32, height as u32), PASSES)?),
+                    none => none.insert(Video::new(tree.clone(), (width as u32, height as u32), PASSES, 30)?),
                 };
                 stream.frames += 1;
                 stream.no_past = no_past as u32;
@@ -324,7 +380,7 @@ mod tests {
                 };
                 assert!(gain > 0.0 && share > 0.0);
                 if id == 1.0 {
-                    stream = Some(Video::new(tree.clone(), (width as u32, height as u32), PASSES)?);
+                    stream = Some(Video::new(tree.clone(), (width as u32, height as u32), PASSES, 30)?);
                 }
                 let vectors: Vec<u8> = vectors.iter().flat_map(|v| (*v as i16).to_le_bytes()).collect();
                 let vectors = Some(&vectors[..]).filter(|v| !v.is_empty());

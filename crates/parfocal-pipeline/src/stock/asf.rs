@@ -202,8 +202,9 @@ fn expand(curve: &[f64], quantize: impl Fn(f32) -> u32) -> Result<Vec<u32>> {
 }
 
 fn tables(values: &Values) -> Result<[Vec<u32>; 9]> {
-    // Gains, activity, soft threshold, gain weight, weight modulation, and the rest.
-    let ranges = [(0..256, 64.0), (256..384, 1.0), (384..640, 1024.0), (640..CONTRAST, 1.0), (CONTRAST..SCALARS, 1.0)];
+    // Gains and activity, soft threshold and gain weight, weight modulation, and the rest. Samsung's
+    // tuning has shares above 1, which count as 1 below.
+    let ranges = [(0..384, 64.0), (384..640, 1024.0), (640..CONTRAST, 64.0), (CONTRAST..SCALARS, 1.0)];
     for (range, max) in ranges {
         values.0[range].iter().try_for_each(|v| bounded(*v, 0.0, max).map(drop))?;
     }

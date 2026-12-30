@@ -122,7 +122,8 @@ fn find_cameras(profiles: &Profiles, mains_hz: Option<u32>, devices: &mut Device
                     continue;
                 }
             };
-            let modes = output_modes(&sizes);
+            let stock = resolved.tuning.map_or_else(StockTuning::default, |t| StockTuning::beside(&t.path));
+            let modes = [output_modes(&sizes), stock.output_modes(&sizes, &resolved.services)].concat();
             let Some(area) = largest(&sizes).filter(|_| !modes.is_empty()) else {
                 scan.messages.push(format!("{}: no usable raw mode", camera.id));
                 continue;
@@ -143,7 +144,7 @@ fn find_cameras(profiles: &Profiles, mains_hz: Option<u32>, devices: &mut Device
             let nodes = parts.map(|id| (id, graph.entities.get(&id).and_then(|e| e.devnode.clone()))).collect();
             let new = Published { description, hardware: (path.clone(), camera.clone(), nodes) };
             let mut camera = SoftIspCamera::new(device.clone(), graph.clone(), camera, tuning, area);
-            camera.stock = resolved.tuning.map_or_else(StockTuning::default, |t| StockTuning::beside(&t.path));
+            camera.stock = stock;
             camera.services = resolved.services;
             camera.mains_hz = mains_hz;
             scan.found.push((new, camera));

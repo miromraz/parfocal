@@ -111,6 +111,9 @@ pub struct ControlLoop {
     view: u32,
     /// Frames for which the exposure has been right.
     steady: u32,
+    /// One of so many measured frames counts.
+    every: u32,
+    measured: u32,
     /// Keep the request separate so a driver adjustment does not cause a retry.
     requested: Option<Settings>,
     /// Oldest first.
@@ -232,6 +235,8 @@ impl ControlLoop {
             whole: gains.is_some(),
             view: 0,
             steady: 0,
+            every: ((1e9 / 30.0 / frame_ns.0).round() as u32).max(1),
+            measured: 0,
             requested: None,
             written: VecDeque::new(),
             coming: VecDeque::new(),
@@ -578,6 +583,11 @@ impl ControlLoop {
             return;
         };
         if used.view != self.view || used.series.is_some() {
+            return;
+        }
+        // The lens and the steps of the exposure need as much time as at 30 frames per second.
+        self.measured = self.measured.wrapping_add(1);
+        if self.measured % self.every != 0 {
             return;
         }
         if self.outside().is_none() {

@@ -7,7 +7,7 @@
 use crate::{
     stock::{
         motion::smaller,
-        video::{Video, PASSES, TF_RESET},
+        video::{without_grain, Video, PASSES, TF_RESET},
         Shot, Tree,
     },
     Error, Result,
@@ -32,8 +32,11 @@ const NV12: FourCc = FourCc(u32::from_le_bytes(*b"NV12"));
 /// image processor stores behind the picture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Program {
-    /// Of its input. The output can have a few more lines, without meaning.
+    /// Of its input.
     pub size: (u32, u32),
+    /// Of its output, which can have a few more lines, without meaning. If it is wider than
+    /// the input, the processor cuts the input to its shape and enlarges that.
+    pub output: (u32, u32),
     /// Bytes of a line to ask for, or 0 to leave it to the driver.
     stride: u32,
     /// Bytes of the copies with a quarter and a sixteenth of the width. Without them the
@@ -43,10 +46,11 @@ pub(crate) struct Program {
     compared: (usize, (u32, u32)),
 }
 
-const PREVIEW: Program =
-    Program { size: (1440, 1080), stride: 0, copies: [1536 * 136, 384 * 36], compared: (0, (360, 270)) };
-const VIDEO: Program =
-    Program { size: (1920, 1088), stride: 0, copies: [1920 * 136, 576 * 36], compared: (1, (120, 68)) };
+const PREVIEW: Program = Program { compared: (0, (360, 270)), ..Program::copied((1440, 1080), (1440, 1080)) };
+const VIDEO: Program = Program::copied((1920, 1088), (1920, 1088));
+const UHD: Program = Program::copied((3840, 2176), (3840, 2176));
+/// For sensors with too few columns, like the original.
+const UHD_ENLARGED: Program = Program::copied((3264, 2160), (3840, 2176));
 /// What the Pixel 4a's driver has programs for, and whether those use the smaller copies.
 const WHOLE: [((u32, u32), bool); 7] = [
     ((1440, 1080), false),
@@ -59,9 +63,21 @@ const WHOLE: [((u32, u32), bool); 7] = [
 ];
 
 impl Program {
-    /// The smallest that needs no enlarging.
-    pub fn covering(size: (u32, u32)) -> Option<Self> {
-        [PREVIEW, VIDEO].into_iter().find(|p| p.size.0 >= size.0 && p.size.1 >= size.1)
+    /// One that compares pictures by the smallest copy, with the driver's usual stride.
+    const fn copied(size: (u32, u32), output: (u32, u32)) -> Self {
+        let quarter = smaller(size);
+        let sixteenth = smaller(quarter);
+        // Four bytes for each column hold two lines.
+        const fn bytes((width, height): (u32, u32)) -> u32 {
+            (4 * width).next_multiple_of(192) * (height / 2).next_multiple_of(4)
+        }
+        Self { size, output, stride: 0, copies: [bytes(quarter), bytes(sixteenth)], compared: (1, sixteenth) }
+    }
+
+    /// The smallest that needs no enlarging after it, for a sensor with so many columns.
+    pub fn covering(size: (u32, u32), columns: u32) -> Option<Self> {
+        let fits = |p: &Self| p.output.0 >= size.0 && p.output.1 >= size.1 && p.size.0 <= columns;
+        [PREVIEW, VIDEO, UHD, UHD_ENLARGED].into_iter().find(fits)
     }
 
     /// The same for an image processor that can only shrink its whole readout.
@@ -70,12 +86,8 @@ impl Program {
             own.0 * readout.1 == own.1 * readout.0 && own.0 <= readout.0 && own.0 >= size.0 && own.1 >= size.1
         };
         let (size, copied) = WHOLE.into_iter().find(|(own, _)| fits(*own))?;
-        let quarter = smaller(size);
-        let sixteenth = smaller(quarter);
-        // Four bytes for each column hold two lines.
-        let bytes = |(width, height): (u32, u32)| (4 * width).next_multiple_of(192) * (height / 2).next_multiple_of(4);
-        let copies = if copied { [bytes(quarter), bytes(sixteenth)] } else { [0; 2] };
-        Some(Self { size, stride: size.0, copies, compared: (1, sixteenth) })
+        let program = Self { stride: size.0, ..Self::copied(size, size) };
+        Some(if copied { program } else { Self { copies: [0; 2], ..program } })
     }
 
     fn picture(&self) -> u32 {
@@ -163,15 +175,15 @@ impl Ipe {
     }
 
     /// Returns the format of the output, too.
-    pub fn open(program: Program, tree: Tree) -> Result<(Self, PixelFormat)> {
-        let settings = Video::new(tree, program.size, if program.simple() { 1 } else { PASSES })?;
+    pub fn open(program: Program, tree: Tree, fps: u32) -> Result<(Self, PixelFormat)> {
+        let settings = Video::new(tree, program.size, if program.simple() { 1 } else { PASSES }, fps)?;
         let name = if program.simple() { SIMPLE } else { PROCESSOR };
         let (processor, [input, output]) = converter(name, program.size, FourCc(0), program.stride)?;
         let sizes = [program.picture(), program.copies[0], program.copies[1]];
         let fits = (input.width, input.height) == program.size
             && input.sizes == sizes[..if program.simple() { 1 } else { 3 }]
-            && output.width == program.size.0
-            && output.height >= program.size.1
+            && output.width == program.output.0
+            && output.height >= program.output.1
             && output.sizes == [output.stride * output.height * 3 / 2];
         if !fits {
             return Err(Error::Unsupported(format!("unknown formats {input:?} {output:?}")));
@@ -334,6 +346,11 @@ impl Ipe {
         if vectors.is_none() {
             controls.push((TF_RESET, vec![0; 4]));
         }
+        if !self.program.simple() {
+            // The driver refuses frames with grain in these programs. Stock has some in the
+            // videos of the Galaxy A52's ultra-wide camera.
+            without_grain(&mut controls);
+        }
         let controls: Vec<_> = controls.iter().map(|(id, data)| (*id, &data[..])).collect();
         self.processor.set_controls(&controls)?;
         let (picture, copies) = &self.inputs[frame.index as usize];
@@ -380,13 +397,23 @@ mod tests {
 
     #[test]
     fn programs_cover_the_usual_sizes() {
-        let chosen = |w, h| Program::covering((w, h)).map(|p| p.size);
+        let chosen = |w, h| Program::covering((w, h), 4624).map(|p| p.size);
         assert_eq!(chosen(640, 480), Some((1440, 1080)));
         assert_eq!(chosen(1440, 1080), Some((1440, 1080)));
         assert_eq!(chosen(1920, 1080), Some((1920, 1088)));
-        assert_eq!((chosen(1600, 1200), chosen(4096, 3072)), (None, None));
+        assert_eq!((chosen(3840, 2176), chosen(4096, 3072)), (Some((3840, 2176)), None));
+        let narrow = |columns| Program::covering((3840, 2176), columns).map(|p| (p.size, p.output));
+        assert_eq!((narrow(3264), narrow(2576)), (Some(((3264, 2160), (3840, 2176))), None));
         // What the driver of the image processor wants for a picture with its copies.
         assert_eq!((PREVIEW.room(), VIDEO.room()), (2_557_440, 3_416_320));
+    }
+
+    #[test]
+    fn copies_have_the_sizes_of_the_driver() {
+        assert_eq!((PREVIEW.copies, VIDEO.copies), ([1536 * 136, 384 * 36], [1920 * 136, 576 * 36]));
+        assert_eq!((UHD.copies, UHD.compared), ([3840 * 272, 960 * 68], (1, (240, 136))));
+        assert_eq!((UHD_ENLARGED.copies, UHD_ENLARGED.compared), ([3264 * 272, 960 * 68], (1, (204, 136))));
+        assert_eq!((UHD.offsets(), UHD_ENLARGED.offsets()), ([12_533_760, 13_578_240], [10_575_872, 11_464_704]));
     }
 
     #[test]

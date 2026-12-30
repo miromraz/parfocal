@@ -35,11 +35,27 @@ impl Choice {
         }
     }
 
+    fn nv12(self) -> bool {
+        self.pixel().ok() == Some(SPA_VIDEO_FORMAT_NV12)
+    }
+
+    /// Blocks of a buffer. Clients that map it get one for each plane. Those that hand the DMA
+    /// buffer on get both planes in one, because hardware video encoders take only that.
     pub fn planes(self) -> u32 {
-        if self.pixel().ok() == Some(SPA_VIDEO_FORMAT_NV12) {
+        if self.nv12() && !self.dma {
             2
         } else {
             1
+        }
+    }
+
+    /// Offset and bytes of block `i`.
+    pub fn block(self, i: u32) -> (u32, u32) {
+        let y = self.mode.format.stride * self.mode.format.height;
+        match (self.nv12(), self.dma, i) {
+            (true, true, _) => (0, y + y / 2),
+            (_, _, 0) => (0, y),
+            _ => (y, y / 2),
         }
     }
 
@@ -220,7 +236,13 @@ pub(super) mod tests {
             for (&pod, dma) in pair.iter().zip([true, false]) {
                 let choice = parse(&camera, pod).unwrap();
                 assert_eq!(choice, Choice { mode: camera.modes[i], dma });
-                assert_eq!(choice.planes(), if i == 1 { 2 } else { 1 });
+                assert_eq!(choice.planes(), if i == 1 && !dma { 2 } else { 1 });
+                let blocks: Vec<_> = (0..choice.planes()).map(|b| choice.block(b)).collect();
+                match (i, dma) {
+                    (1, true) => assert_eq!(blocks, [(0, 15360)]),
+                    (1, false) => assert_eq!(blocks, [(0, 10240), (10240, 5120)]),
+                    _ => assert_eq!(blocks, [(0, camera.modes[i].format.size)]),
+                }
                 let mut info = VideoInfoRaw::new();
                 info.parse(pod).unwrap();
                 if i < 2 {

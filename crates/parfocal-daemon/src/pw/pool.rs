@@ -9,9 +9,13 @@ use std::{
     os::fd::{AsFd, AsRawFd},
     ptr,
     sync::atomic::{AtomicU32, Ordering},
+    thread,
     time::{Duration, Instant},
 };
 
+/// PipeWire wakes a client for each picture. If it has not looked yet when the next one comes, it
+/// sees only that. Slow motion has 4.2 ms from one to the next.
+const APART: Duration = Duration::from_micros(2500);
 const SUSPEND_AFTER: Duration = Duration::from_millis(500);
 
 struct Slot {
@@ -74,13 +78,8 @@ impl Pool {
                 data.mapoffset = 0;
                 data.maxsize = f.size;
                 data.data = ptr::null_mut();
-                let y = f.stride * f.height;
-                *data.chunk = spa_chunk {
-                    offset: if i == 0 { 0 } else { y },
-                    size: if i == 0 { y } else { y / 2 },
-                    stride: f.stride as i32,
-                    flags: 0,
-                };
+                let (offset, size) = self.choice.block(i);
+                *data.chunk = spa_chunk { offset, size, stride: f.stride as i32, flags: 0 };
             }
         }
         slot.raw = raw;
@@ -150,6 +149,8 @@ impl Pool {
 
     /// False if the caller can immediately reuse the slot.
     pub fn send(&mut self, stream: &Stream, index: u32, sequence: u32, pts: i64, rotation: u32) -> io::Result<bool> {
+        // ponytail: this holds up the main loop, a timer would not.
+        thread::sleep(APART.saturating_sub(self.last_frame.elapsed()));
         let slot = self.slots.get_mut(index as usize).ok_or_else(invalid)?;
         if slot.sent.is_some() {
             return Err(io::ErrorKind::ResourceBusy.into());

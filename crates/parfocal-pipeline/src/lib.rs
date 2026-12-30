@@ -273,8 +273,9 @@ pub trait HardwareIspBackend: PipelineBackend {
     fn take_raw_statistics(&mut self) -> Option<RawStatistics>;
 
     /// Make processed pictures only from readouts of these sizes, if the sensor has one of them,
-    /// and capture phase images beside them if it can. Call it before `configure_streams`.
-    fn set_readouts(&mut self, sizes: Vec<(u32, u32)>, phase: bool);
+    /// and capture phase images beside them if it can. `fps` is the frame rate that the stream
+    /// will get. Call it before `configure_streams`.
+    fn set_readouts(&mut self, sizes: Vec<(u32, u32)>, fps: u32, phase: bool);
 
     /// The phase image of this frame. It can come later than the statistics.
     fn take_phase(&mut self, sequence: u32) -> Result<Option<PhaseFrame>>;

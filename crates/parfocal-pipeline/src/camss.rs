@@ -227,6 +227,7 @@ pub struct CamssBackend {
     keep_raw: u32,
     /// Sizes to choose from for processed pictures.
     readouts: Vec<(u32, u32)>,
+    fps: u32,
     /// Capture phase images, too.
     phase: bool,
 }
@@ -238,7 +239,16 @@ const PHOTOS: u32 = 3;
 
 impl CamssBackend {
     pub fn new(device: Arc<CamssDevice>) -> Self {
-        Self { device, active: None, tuning: None, ipe_failed: false, keep_raw: 0, readouts: vec![], phase: false }
+        Self {
+            device,
+            active: None,
+            tuning: None,
+            ipe_failed: false,
+            keep_raw: 0,
+            readouts: vec![],
+            fps: 30,
+            phase: false,
+        }
     }
 
     /// The caller cleans up through `teardown`, also after an error.
@@ -247,10 +257,14 @@ impl CamssBackend {
         let (mut stream, mut program) = (stream, None);
         // This driver delivers the whole readout. Others cut out the shape of the program.
         let whole_readout = graph.bridge.compatible().iter().any(|c| c == "qcom,sm7150-camss");
-        let ready = self.tuning.is_some() && !self.ipe_failed && Ipe::exists();
+        // Slow motion does without the second processor. Samsung has other noise settings for that,
+        // which nobody can export yet.
+        let ready = self.tuning.is_some() && !self.ipe_failed && self.fps <= 60 && Ipe::exists();
         let output = if let StreamUse::Processed { size } = &mut stream {
             if !whole_readout {
-                program = Program::covering(*size).filter(|_| ready);
+                let modes = sensor_modes(&open_sensor(&graph, camera)?)?.into_iter().map(|m| m.0);
+                let columns = modes.filter(|m| titan170::accepts(*m)).map(|m| m.width).max().unwrap_or(0);
+                program = Program::covering(*size, columns).filter(|_| ready);
                 // The picture is cut and shrunk to the wanted size later.
                 *size = program.map_or(*size, |p| p.size);
             }
@@ -352,6 +366,9 @@ impl CamssBackend {
         if chosen != format {
             return Err(Error::Unsupported(format!("sensor offered {format} and set {chosen}")));
         }
+        if self.fps > 30 && output == Output::Processed {
+            speed_up(&sensor, format, self.fps)?;
+        }
         let last = delivered(format);
         propagate(&stages, Which::Active, format, last)?;
 
@@ -384,12 +401,14 @@ impl CamssBackend {
             let nodes = (open("params")?, open("stats")?);
             let stock = self.tuning.clone().map(|tree| Stock { tree, alone: program.is_none() });
             let readout = (format.width, format.height);
-            active.isp = Some(Titan170::open(nodes, readout, (width, height), whole_readout, view, stock)?);
+            let picture = program.map_or((width, height), |p| p.output);
+            active.isp = Some(Titan170::open(nodes, readout, (width, height), picture, whole_readout, view, stock)?);
             let mut pixels = node.set_format(width, height, NV12)?;
             check_layout(&pixels, (width, height), NV12, width, 3)?;
             if let (Some(program), Some(tree)) = (program, &self.tuning) {
                 node.set_layout(PixelFormat { size: program.room(), ..pixels })?;
-                let (ipe, processed) = Ipe::open(program, Tree::clone(tree)).inspect_err(|_| self.ipe_failed = true)?;
+                let (ipe, processed) =
+                    Ipe::open(program, Tree::clone(tree), self.fps).inspect_err(|_| self.ipe_failed = true)?;
                 active.ipe = Some(ipe);
                 pixels = processed;
             }
@@ -457,6 +476,26 @@ fn not_ready() -> Error {
 const NV12: FourCc = FourCc(u32::from_le_bytes(*b"NV12"));
 /// `MEDIA_BUS_FMT_YUYV8_1_5X8`, the bus code for NV12 between the pixel path and its node.
 const YUYV8_1_5X8: u32 = 0x2004;
+
+/// Choose another link frequency if the sensor does not reach `fps` with the usual one. The
+/// driver takes only those that `format` has a mode for.
+fn speed_up(sensor: &Subdev, format: MbusFormat, fps: u32) -> Result<()> {
+    let reaches = || -> Result<bool> {
+        let (blank, least) = (sensor.control(control::HBLANK)?.value, sensor.control(control::VBLANK)?.min);
+        let frame = (i64::from(format.width) + i64::from(blank)) * (i64::from(format.height) + i64::from(least));
+        Ok(sensor.pixel_rate()? >= frame * i64::from(fps) / 100 * 99)
+    };
+    if reaches()? {
+        return Ok(());
+    }
+    let menu = sensor.control(control::LINK_FREQ)?;
+    for index in menu.min..=menu.max {
+        if sensor.set_controls(&[(control::LINK_FREQ, index)], None).is_ok() && reaches()? {
+            return Ok(());
+        }
+    }
+    Err(Error::Unsupported(format!("the sensor has no {fps} frames per second in {format}")))
+}
 
 /// The smallest rectangle around both.
 fn around(a: Rect, b: Rect) -> Rect {
@@ -752,8 +791,8 @@ impl HardwareIspBackend for CamssBackend {
         self.active.as_mut()?.isp.as_mut()?.take_raw_statistics()
     }
 
-    fn set_readouts(&mut self, sizes: Vec<(u32, u32)>, phase: bool) {
-        (self.readouts, self.phase) = (sizes, phase);
+    fn set_readouts(&mut self, sizes: Vec<(u32, u32)>, fps: u32, phase: bool) {
+        (self.readouts, self.fps, self.phase) = (sizes, fps, phase);
     }
 
     fn take_phase(&mut self, sequence: u32) -> Result<Option<PhaseFrame>> {

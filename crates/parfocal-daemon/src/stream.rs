@@ -34,13 +34,24 @@ use std::{
 };
 
 const CAPTURE_BUFFERS: u32 = 4;
+/// For slow motion. At 240 frames per second they last 67 ms.
+const SLOW_BUFFERS: u32 = 16;
 /// Two in the ISP, one on screen, and the rest for apps that hold on to frames.
 const OUTPUT_BUFFERS: u32 = 8;
+/// The encoder of the Galaxy A52 holds more pictures in 4K, and at high frame rates they do not
+/// last long.
+const MORE_BUFFERS: u32 = 16;
 /// In the dark, frames may take this long.
 const SLOW_FRAME_NS: f64 = 1e9 / 15.0;
 /// 1080p in the steps of 16 lines that video encoders work in. Recorders ask for it, and
 /// they need a steady frame rate.
 const VIDEO: (u32, u32) = (1920, 1088);
+/// The same for 2160p.
+const UHD: (u32, u32) = (3840, 2176);
+/// The same for 720p, in slow motion.
+const SLOW: (u32, u32) = (1280, 736);
+/// The image processors can enlarge a picture with fewer columns to that, but not from less.
+const UHD_COLUMNS: u32 = 3264;
 /// The ISP cannot measure less than this.
 const METER: (u32, u32) = (32, 32);
 /// Without a good frame for this long, the stream is restarted.
@@ -86,6 +97,9 @@ impl SharedDevice {
 pub struct StockTuning {
     pictures: Option<Arc<[u8]>>,
     video: Option<Arc<[u8]>>,
+    uhd: Option<Arc<[u8]>>,
+    fast: Option<Arc<[u8]>>,
+    slow: Option<Arc<[u8]>>,
     photos: Option<Arc<[u8]>>,
     merged: Option<Arc<[u8]>>,
     all_pixels: Option<Arc<[u8]>>,
@@ -93,7 +107,8 @@ pub struct StockTuning {
 
 impl StockTuning {
     /// They lie beside our tuning file: `NAME.tree`, `NAME-video.tree` for recordings,
-    /// `NAME-photo.tree`, `NAME-photo-merged.tree` for photos of several frames, and
+    /// `NAME-video4k.tree` if those are others in 4K, `NAME-video60.tree` for 60 frames per
+    /// second, `NAME-slow.tree` for slow motion, `NAME-photo.tree`, `NAME-photo-merged.tree` for photos of several frames, and
     /// `NAME-photo-full.tree` for those with all pixels of a sensor that has four of them for
     /// each colour filter.
     pub fn beside(tuning: &Path) -> Self {
@@ -102,6 +117,9 @@ impl StockTuning {
         Self {
             pictures: read(""),
             video: read("-video"),
+            uhd: read("-video4k"),
+            fast: read("-video60"),
+            slow: read("-slow"),
             photos: read("-photo"),
             merged: read("-photo-merged"),
             all_pixels: read("-photo-full"),
@@ -111,10 +129,18 @@ impl StockTuning {
     /// How the hardware makes pictures of this size, if it can, and the settings for that.
     fn plan(&self, mode: Mode) -> (Option<StreamUse>, Option<Arc<[u8]>>) {
         let size = (mode.format.width, mode.format.height);
+        if let Some(video) = self.video.as_ref().filter(|_| size == UHD) {
+            return (Some(StreamUse::Processed { size }), Some(self.uhd.as_ref().unwrap_or(video).clone()));
+        }
         if let Some(photos) = self.photos.as_ref().filter(|_| size.0 > VIDEO.0) {
             return (Some(StreamUse::Photo { size }), Some(photos.clone()));
         }
-        let video = self.video.as_ref().filter(|_| size == VIDEO);
+        let video = match mode.fps.0 / mode.fps.1 {
+            0..=30 => &self.video,
+            31..=60 => &self.fast,
+            _ => &self.slow,
+        };
+        let video = video.as_ref().filter(|_| size == VIDEO || fast(mode));
         (hardware_fits(mode).then_some(StreamUse::Processed { size }), video.or(self.pictures.as_ref()).cloned())
     }
 }
@@ -194,6 +220,8 @@ struct Running<C = CamssBackend, I = VulkanIsp> {
     outputs: Vec<DmaBuf>,
     /// Output buffers that neither the ISP nor a client uses.
     free: VecDeque<u32>,
+    /// Frames that no ISP had time for yet. Only slow motion waits, a viewfinder skips them.
+    waiting: VecDeque<Frame>,
     /// Frames in the ISP, oldest first.
     processing: VecDeque<Submitted>,
     photos: Photos,
@@ -360,18 +388,18 @@ impl SoftIspCamera {
         self.photos_wanted = true;
         self.expires = None;
         // While a start goes on, `process` does this after it.
-        if self.running.as_ref().is_some_and(|r| r.parts.is_some() && r.raws != self.raws()) {
+        if self.running.as_ref().is_some_and(|r| r.parts.is_some() && r.raws != self.raws(r.mode)) {
             self.restart()?;
         }
         Ok(())
     }
 
     /// How many buffers for raw frames the stream should have.
-    fn raws(&self) -> u32 {
+    fn raws(&self, mode: Mode) -> u32 {
         // The stream goes on with five while a program has the others.
         let lending = if self.lending > 0 { self.lending + 5 } else { 0 };
         match self.photo_mode {
-            _ if !self.photos_wanted => 0,
+            _ if !self.photos_wanted || fast(mode) => 0,
             _ if self.stock.photos.is_none() => lending,
             Wish::Night if self.stock.merged.is_some() => NIGHT_RAWS.max(lending),
             _ => RAWS.max(lending),
@@ -392,7 +420,7 @@ impl SoftIspCamera {
         let no = |why: &str| Err(io::Error::new(io::ErrorKind::Unsupported, why));
         let Some(r) = &mut self.running else { return reply(no("no stream runs")) };
         let hardware = self.stock.plan(r.mode).0.filter(|_| self.processor);
-        if self.stock.photos.is_none() || !matches!(hardware, Some(StreamUse::Processed { .. })) {
+        if self.stock.photos.is_none() || fast(r.mode) || !matches!(hardware, Some(StreamUse::Processed { .. })) {
             return reply(no("this stream has no photos beside it"));
         }
         let burst = order == Order::Burst;
@@ -565,8 +593,8 @@ impl SoftIspCamera {
             mode,
             hardware: hardware.filter(|_| self.processor),
             stock,
-            raws: self.raws(),
-            services: self.services.clone(),
+            raws: self.raws(mode),
+            services: self.services.iter().filter(|s| s.fps == fast(mode).then_some(mode.fps.0)).cloned().collect(),
             mains_hz: self.mains_hz,
             kept: self.device.kept.borrow().clone(),
             cancelled,
@@ -623,7 +651,9 @@ impl Job {
             eprintln!("{}: {e}, going on without it", self.camera.id);
         }
         backend.keep_raw(self.raws);
-        backend.set_readouts(session::readouts(&self.services), session::focuses(&self.services));
+        // The sensors have phase images only at their usual rate.
+        let phase = session::focuses(&self.services) && !fast(self.mode);
+        backend.set_readouts(session::readouts(&self.services), self.mode.fps.0 / self.mode.fps.1, phase);
         let deadline = Instant::now() + CLOSING;
         let mut retried = false;
         let mut hardware = self.hardware;
@@ -742,6 +772,21 @@ fn all_pixels(job: &Job, backend: &mut CamssBackend, faces: Vec<Part>) -> io::Re
     })
 }
 
+/// Recorders ask for these sizes.
+fn records(mode: Mode) -> bool {
+    [VIDEO, UHD].contains(&(mode.format.width, mode.format.height)) || fast(mode)
+}
+
+/// More frames than a sensor makes from its whole view.
+fn fast(mode: Mode) -> bool {
+    mode.fps.0 > 30 * mode.fps.1
+}
+
+/// Too fast for a display. Every frame counts.
+fn slow(mode: Mode) -> bool {
+    mode.fps.0 > 60 * mode.fps.1
+}
+
 /// Whether an image processor can deliver pictures of this size. Titan 170's lines have
 /// at most 4096 pixels.
 fn hardware_fits(mode: Mode) -> bool {
@@ -803,11 +848,7 @@ fn ready(backend: &mut CamssBackend, job: &Job, stream: StreamUse, filtered: boo
     });
     let tuning = job.tuning.clone().map(|t| Tuning { exposure: t.exposure.filter(|_| filtered), ..t });
     let longest = tuning.as_ref().and_then(|t| t.exposure.as_ref()?.steps.last()).map_or(0.0, |s| f64::from(s.1) * 1e3);
-    let slowest = if (mode.format.width, mode.format.height) == VIDEO {
-        frame_ns
-    } else {
-        SLOW_FRAME_NS.max(frame_ns).max(longest)
-    };
+    let slowest = if records(mode) { frame_ns } else { SLOW_FRAME_NS.max(frame_ns).max(longest) };
     let mut control = ControlLoop::new(range, tuning.as_ref(), (frame_ns, slowest), start)
         .ok_or_else(|| io::Error::other("the sensor's control ranges make no sense"))?;
     if let Some(hz) = job.mains_hz {
@@ -835,7 +876,7 @@ fn capture(
         drop(session::take(&job.kept));
         let Ready { raw, range, control, .. } = &mut ready;
         let light = job.tuning.as_ref().and_then(|t| t.shading_light);
-        Session::open(&job.camera.id, &job.services, *raw, range.line_ns, size == VIDEO, control, light)
+        Session::open(&job.camera.id, &job.services, *raw, range.line_ns, records(mode).then_some(size), control, light)
     } else {
         ready.expose_like_viewfinder(job);
         None
@@ -843,7 +884,8 @@ fn capture(
     ready.write(backend)?;
     let Ready { config, raw, range, control, .. } = ready;
     let aim = aim(job.controls, job.area, raw, mode);
-    let buffers = backend.allocate_dmabufs(CAPTURE_BUFFERS).map_err(io::Error::other)?;
+    let count = if slow(mode) { SLOW_BUFFERS } else { CAPTURE_BUFFERS };
+    let buffers = backend.allocate_dmabufs(count).map_err(io::Error::other)?;
     let count = buffers.len() as u32;
     let frame = config.format.stride * config.format.height;
     let bytes = if let Some(bayer) = config.bayer {
@@ -952,6 +994,25 @@ pub fn largest(raw: &[(u32, u32)]) -> Option<(u32, u32)> {
     // Larger readouts only add noise and take a third of a second in the ISP.
     const MAX_PIXELS: u32 = 20_000_000;
     raw.iter().copied().filter(|r| (1..=MAX_PIXELS).contains(&r.0.saturating_mul(r.1))).max_by_key(|r| r.0 * r.1)
+}
+
+impl StockTuning {
+    /// Sizes that only the image processors can deliver at their rate, for a sensor with these
+    /// raw sizes and services.
+    pub fn output_modes(&self, raw: &[(u32, u32)], services: &[ControlService]) -> Vec<Mode> {
+        let uhd = self.video.is_some() && raw.iter().any(|r| r.0 >= UHD_COLUMNS);
+        let fast = services.iter().filter(|s| raw.contains(&s.readout)).filter_map(|s| match s.fps? {
+            60 => self.fast.as_ref().map(|_| (VIDEO, 60)),
+            fps => self.slow.as_ref().map(|_| (SLOW, fps)),
+        });
+        uhd.then_some((UHD, 30))
+            .into_iter()
+            .chain(fast)
+            .filter_map(|((width, height), fps)| {
+                Some(Mode { format: output_format(width, height, NV12).ok()?, fps: (fps, 1) })
+            })
+            .collect()
+    }
 }
 
 /// Picture sizes to offer for a sensor with these raw sizes, the usual ones first.
@@ -1134,12 +1195,14 @@ impl<C: HardwareIspBackend, I: SoftIsp<Error = io::Error> + Send + 'static> Runn
         let (hidden, good): (Vec<_>, Vec<_>) =
             good.into_iter().partition(|f| started.control.processing(f.sequence).series.is_some());
         // Skip the oldest frames while the GPU is behind or clients hold every buffer.
+        self.waiting.extend(good);
         let room = (PROCESSING - self.processing.len()).min(self.free.len());
-        let skip = good.len().saturating_sub(room);
-        for frame in bad.iter().chain(&hidden).chain(&good[..skip]) {
-            requeue(capture, frame)?;
+        let patience = if slow(self.mode) { SLOW_BUFFERS as usize / 2 } else { 0 };
+        let skip = self.waiting.len().saturating_sub(room + patience);
+        for frame in bad.into_iter().chain(hidden).chain(self.waiting.drain(..skip)) {
+            requeue(capture, &frame)?;
         }
-        for &frame in &good[skip..] {
+        for frame in self.waiting.drain(..room.min(self.waiting.len())) {
             let output = self.free[0];
             let used = started.control.processing(frame.sequence);
             if started.processed {
@@ -1185,6 +1248,7 @@ impl<C: HardwareIspBackend, I: SoftIsp<Error = io::Error> + Send + 'static> Runn
 
     /// Wait for the ISP and drop its results.
     fn drain(&mut self) -> io::Result<()> {
+        self.waiting.clear();
         let Some(parts) = &mut self.parts else { return Ok(()) };
         let deadline = Instant::now() + Duration::from_secs(1);
         while !self.processing.is_empty() {
@@ -1230,7 +1294,8 @@ impl CameraStream for SoftIspCamera {
             self.lending = 0;
         }
         let mut isp = VulkanIsp::new()?;
-        let outputs = isp.allocate_output(OUTPUT_BUFFERS, mode.format)?;
+        let count = if mode.format.width == UHD.0 || fast(mode) { MORE_BUFFERS } else { OUTPUT_BUFFERS };
+        let outputs = isp.allocate_output(count, mode.format)?;
         let cancelled = Arc::<AtomicBool>::default();
         let (backend, job) = (CamssBackend::new(self.device.get()?), self.job(mode, cancelled.clone()));
         let raws = job.raws;
@@ -1248,6 +1313,7 @@ impl CameraStream for SoftIspCamera {
             cancelled,
             free: (0..outputs.len() as u32).collect(),
             outputs,
+            waiting: VecDeque::new(),
             processing: VecDeque::new(),
             photos: Photos::new(&self.stock.photos, &self.stock.merged, self.photo_mode, self.lending),
             all_pixels: None,
@@ -1348,6 +1414,9 @@ mod tests {
         let all = StockTuning {
             pictures: tree("pictures"),
             video: tree("video"),
+            uhd: tree("uhd"),
+            fast: tree("fast"),
+            slow: tree("slow"),
             photos: tree("photos"),
             merged: None,
             all_pixels: None,
@@ -1357,6 +1426,12 @@ mod tests {
         let size = (1440, 1080);
         assert_eq!(plan(&all, 1440, 1080), (Some(StreamUse::Processed { size }), all.pictures.clone()));
         assert_eq!(plan(&all, VIDEO.0, VIDEO.1), (Some(StreamUse::Processed { size: VIDEO }), all.video.clone()));
+        assert_eq!(plan(&all, UHD.0, UHD.1), (Some(StreamUse::Processed { size: UHD }), all.uhd.clone()));
+        assert_eq!(plan(&StockTuning { uhd: None, ..all.clone() }, UHD.0, UHD.1).1, all.video);
+        let sixty = Mode { format: output_format(VIDEO.0, VIDEO.1, NV12).unwrap(), fps: (60, 1) };
+        assert_eq!(all.plan(sixty), (Some(StreamUse::Processed { size: VIDEO }), all.fast.clone()));
+        let slow = Mode { format: output_format(SLOW.0, SLOW.1, NV12).unwrap(), fps: (240, 1) };
+        assert_eq!(all.plan(slow), (Some(StreamUse::Processed { size: SLOW }), all.slow.clone()));
         let size = (4608, 3456);
         assert_eq!(plan(&all, 4608, 3456), (Some(StreamUse::Photo { size }), all.photos.clone()));
         // Too large for the image processor, so the GPU has to do it.
@@ -1595,7 +1670,7 @@ mod tests {
         fn take_raw_statistics(&mut self) -> Option<RawStatistics> {
             None
         }
-        fn set_readouts(&mut self, _: Vec<(u32, u32)>, _: bool) {
+        fn set_readouts(&mut self, _: Vec<(u32, u32)>, _: u32, _: bool) {
             unreachable!()
         }
         fn take_phase(&mut self, _: u32) -> parfocal_pipeline::Result<Option<PhaseFrame>> {
@@ -1673,6 +1748,7 @@ mod tests {
             cancelled: Arc::default(),
             outputs: vec![],
             free: (0..OUTPUT_BUFFERS).collect(),
+            waiting: VecDeque::new(),
             processing: VecDeque::new(),
             photos: Photos::default(),
             all_pixels: None,
@@ -1816,6 +1892,19 @@ mod tests {
         r.advance(None, &mut finished).unwrap();
         assert_eq!(parts(&mut r).capture.writes.len(), 1);
         assert_eq!(finished.iter().map(|f| f.sequence).collect::<Vec<_>>(), [0, 3, 4]);
+        assert_eq!(parts(&mut r).capture.queued.len(), 5, "every raw buffer went back");
+    }
+
+    #[test]
+    fn slow_motion_keeps_a_backlog() {
+        let mut r = running();
+        let mut finished = vec![];
+        r.mode.fps = (240, 1);
+        parts(&mut r).capture.ready.extend(0..5);
+        for _ in 0..3 {
+            r.advance(None, &mut finished).unwrap();
+        }
+        assert_eq!(finished.iter().map(|f| f.sequence).collect::<Vec<_>>(), [0, 1, 2, 3, 4]);
         assert_eq!(parts(&mut r).capture.queued.len(), 5, "every raw buffer went back");
     }
 }
