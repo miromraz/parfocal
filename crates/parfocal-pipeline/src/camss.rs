@@ -322,6 +322,11 @@ impl CamssBackend {
             if modes.iter().any(|(format, _)| chosen(format)) {
                 modes.retain(|(format, _)| chosen(format));
             }
+            // Photos want the pixels that the sensor would join.
+            if beside.is_some() {
+                let widest = modes.iter().map(|(format, _)| format.width).max();
+                modes.retain(|(format, _)| Some(format.width) == widest);
+            }
         }
         let of_whole = |format: MbusFormat, size| {
             Program::of_whole((format.width, format.height), size).filter(|_| whole_readout && ready)
