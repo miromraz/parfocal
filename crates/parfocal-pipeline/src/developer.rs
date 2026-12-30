@@ -4,7 +4,7 @@
 
 use crate::{
     photo::{check, processors, rehearse, send, DEVELOPER, FINISHER},
-    stock::{bps::bps, still::still, video::Controls, Picture, Tree},
+    stock::{bps::bps, still::still, video::Controls, Tree},
     titan170::shot,
     Error, IspSettings, Result,
 };
@@ -27,7 +27,6 @@ const PATIENCE: Duration = Duration::from_secs(3);
 pub struct Developer {
     tree: Tree,
     raw: PixelFormat,
-    picture: Picture,
 }
 
 impl Developer {
@@ -35,10 +34,9 @@ impl Developer {
     /// the format of the photos, too.
     pub fn open(tuning: &[u8], raw: PixelFormat) -> Result<(Self, PixelFormat)> {
         let tree = Tree::parse(tuning)?;
-        let (_, _, developed, format) = processors(raw)?;
-        let picture = Picture { width: raw.width, height: raw.height, passes: developed.len() };
+        let (_, _, _, picture, format) = processors(raw)?;
         rehearse(&tree, picture)?;
-        Ok((Self { tree, raw, picture }, format))
+        Ok((Self { tree, raw }, format))
     }
 
     /// Make a photo from raw frames, oldest first, each with the settings that it was taken
@@ -51,13 +49,13 @@ impl Developer {
 
     fn single(&self, raw: &DmaBuf, settings: &IspSettings) -> Result<DmaBuf> {
         let shot = shot(settings);
-        let (developer, finisher, developed, format) = processors(self.raw)?;
+        let (developer, finisher, developed, picture, format) = processors(self.raw)?;
         let developed = allocate(&developed)?;
         let photo = allocate(&[format.size])?;
         let raw = [(raw, self.raw.stride * self.raw.height)];
         Step::new(developer, DEVELOPER)?.run(&bps(&self.tree, &shot)?, &raw, &parts(&developed))?;
-        let controls = still(&self.tree, &shot, self.picture)?;
-        Step::new(finisher, FINISHER)?.run(&controls, &parts(&developed), &parts(&photo))?;
+        let controls = still(&self.tree, &shot, picture)?;
+        Step::new(finisher, FINISHER)?.run(&controls, &parts(&developed)[..picture.passes], &parts(&photo))?;
         Ok(photo.into_iter().next().expect("one was allocated").0)
     }
 }

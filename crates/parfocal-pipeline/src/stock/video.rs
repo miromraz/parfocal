@@ -169,12 +169,7 @@ impl Video {
                 }
             }
         }
-        if let Some(edges) = tree.member("cac22") {
-            match cac22(edges, gain)? {
-                Some(values) => controls.push((CAC, bytes(&values))),
-                None => stages &= !EDGES,
-            }
-        }
+        coloured_edges(tree, gain, &mut controls, &mut stages)?;
         controls.push((STAGES, bytes(&[stages])));
         controls.sort_by_key(|control| control.0);
         Ok(controls)
@@ -239,6 +234,17 @@ pub(super) fn common(
         controls.splice(at..at, smaller);
     }
     Ok(controls)
+}
+
+/// Take off coloured edges, unless the tuning does not or the gain is too high for that.
+pub(super) fn coloured_edges(tree: &Tree, gain: f64, controls: &mut Controls, stages: &mut u32) -> Result<()> {
+    if let Some(edges) = tree.member("cac22") {
+        match cac22(edges, gain)? {
+            Some(values) => controls.push((CAC, bytes(&values))),
+            None => *stages &= !EDGES,
+        }
+    }
+    Ok(())
 }
 
 /// A control that the tuning has as it is, in `N` numbers.

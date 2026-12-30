@@ -29,8 +29,9 @@ const GIC_SCALE: u32 = BLOCKS + 15;
 const GIC_RADIUS: u32 = BLOCKS + 16;
 const MODULES_OFF: u32 = BLOCKS + 17;
 
-/// In `BLOCKS` a bit stands for the control with the next number. These have settings here:
-const ALL_BLOCKS: u32 = 0x7fff;
+/// In `BLOCKS` a bit stands for the control with the next number. Every driver has these:
+const COMMON_BLOCKS: u32 = 0x3fff;
+const GIC_SCALE_BLOCK: u32 = 1 << 14;
 const GIC_RADIUS_BLOCK: u32 = 1 << 15;
 /// In `MODULES_OFF`: the noise filter that is part of the green balance.
 const GIC_NOISE: u32 = 1 << 14;
@@ -80,14 +81,18 @@ fn bps_of(tree: &Tree, shot: &Shot, exposures: f64) -> Result<Controls> {
         }
         Ok(region)
     })?;
-    let scale: [f64; 4] = find(tree.get("gic_scale")?, &by_gain, mixed)?;
-    let [noise_on]: [f64; 1] = find(tree.get("gic_noise")?, &by_gain, mixed)?;
+    // Older drivers have no control for these two and use what the original has.
+    let scale: Option<[f64; 4]> = tree.member("gic_scale").map(|scale| find(scale, &by_gain, mixed)).transpose()?;
+    let noise_on: Option<[f64; 1]> = tree.member("gic_noise").map(|on| find(on, &by_gain, mixed)).transpose()?;
     let radius = tree.member("gic_radius").map(|_| fixed_bytes::<60>(tree, "gic_radius")).transpose()?;
     let off = tree.member("off").map_or(Ok(0.0), Tree::number)? as u32;
-    let blocks = (ALL_BLOCKS | if radius.is_some() { GIC_RADIUS_BLOCK } else { 0 }) & !off;
+    let blocks = COMMON_BLOCKS
+        | if scale.is_some() { GIC_SCALE_BLOCK } else { 0 }
+        | if radius.is_some() { GIC_RADIUS_BLOCK } else { 0 };
 
-    let mut controls = vec![
-        (MODULES_OFF, longs([if noise_on as i64 == 0 { GIC_NOISE } else { 0 }])),
+    let off_by_gain = noise_on.map(|[on]| (MODULES_OFF, longs([if on as i64 == 0 { GIC_NOISE } else { 0 }])));
+    let mut controls: Controls = off_by_gain.into_iter().collect();
+    controls.extend([
         (WB, white_balance(shot)?),
         (DEMUX, stretch(digital_gain as f32, &curves, &numbers(tree, "reserve")?, black)?),
         (DEMOSAIC, fixed_bytes::<12>(tree, "demosaic")?),
@@ -102,10 +107,10 @@ fn bps_of(tree: &Tree, shot: &Shot, exposures: f64) -> Result<Controls> {
         (PDPC, broken_pixels(&find(tree.get("pdpc")?, &by_contrast, mixed)?, shot.white_balance, exposures)),
         (GIC, green_balance(&find(tree.get("gic")?, &by_gain, mixed)?)),
         (HNR, colour_noise(tree, &by_contrast, size)?),
-        (GIC_SCALE, words(scale.map(|v| scaled(v, 64.0, 1023)))),
-    ];
+    ]);
+    controls.extend(scale.map(|scale| (GIC_SCALE, words(scale.map(|v| scaled(v, 64.0, 1023))))));
     controls.extend(radius.map(|bytes| (GIC_RADIUS, bytes)));
-    controls.push((BLOCKS, longs([blocks])));
+    controls.push((BLOCKS, longs([blocks & !off])));
     Ok(controls)
 }
 

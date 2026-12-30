@@ -4,7 +4,7 @@ use super::{
     ltm::Ltm13,
     maths::{blend_rows, require},
     tf::{tf10, TfJob},
-    video::{bytes, common, Controls, INPUT_ICA, STAGES},
+    video::{bytes, coloured_edges, common, Controls, INPUT_ICA, STAGES},
     Picture, Refused, Result, Shot, Tree,
 };
 
@@ -12,13 +12,13 @@ use super::{
 /// Samsung's app always have the same.
 const REQUEST: u32 = 1;
 
-/// `picture` is the processor's input, which has all four sizes.
+/// `picture` is the processor's input: all four sizes, or only the full one for the Pixel 4a.
 pub fn still(tree: &Tree, shot: &Shot, picture: Picture) -> Result<Controls> {
     still_of(tree, shot, picture, REQUEST)
 }
 
 fn still_of(tree: &Tree, shot: &Shot, picture: Picture, request: u32) -> Result<Controls> {
-    require(picture.passes == 4, "a photo needs four sizes")?;
+    require(matches!(picture.passes, 1 | 4), "a photo needs one size or four")?;
     let tree = tree.get("still")?;
     let Shot { gain, lux, contrast, .. } = *shot;
 
@@ -32,8 +32,10 @@ fn still_of(tree: &Tree, shot: &Shot, picture: Picture, request: u32) -> Result<
 
     let mut controls = common(tree, shot, picture, request, grain(tree.get("gra")?, gain, request)?, &time, &tones)?;
     controls.push((INPUT_ICA, bytes(&input_filter())));
+    let mut stages = tree.get("stages")?.number()? as u32;
+    coloured_edges(tree, gain, &mut controls, &mut stages)?;
     // The switches come last, when everything that they turn on is there.
-    controls.push((STAGES, bytes(&[tree.get("stages")?.number()? as u32])));
+    controls.push((STAGES, bytes(&[stages])));
     Ok(controls)
 }
 

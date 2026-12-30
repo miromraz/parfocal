@@ -23,7 +23,7 @@ use std::{
 /// Names of the video nodes.
 const PROCESSOR: &str = "qcom-icp-ipe-video";
 /// The same processor for sizes that it filters without smaller copies.
-const SIMPLE: &str = "qcom-icp-ipe";
+pub(crate) const SIMPLE: &str = "qcom-icp-ipe";
 const ESTIMATOR: &str = "qcom-lrme";
 const PAGE: u32 = 4096;
 const NV12: FourCc = FourCc(u32::from_le_bytes(*b"NV12"));
