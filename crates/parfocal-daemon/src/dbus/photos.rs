@@ -1,5 +1,5 @@
 use super::{Command, Requests};
-use crate::{Part, Photo, RawFrame, RawFrames, Size};
+use crate::{Order, Part, Photo, RawFrame, RawFrames};
 use parfocal_pipeline::{choice::Wish, developer::Kind};
 use std::{collections::HashMap, io};
 use zbus::{
@@ -59,17 +59,24 @@ impl Photos {
     /// sensor that has four of them for each colour filter, and the stream pauses. In little
     /// light it is a normal photo that was enlarged, and the fact `Enlarged` is true. The fact
     /// `Faces` has left, top, width and height of each, as fractions of the photo.
+    ///
+    /// With the option `Burst` (a boolean), it is one frame, at least three after that of the
+    /// call before. Up to 16 calls can wait for their frames while others are in the works.
+    /// To end a burst, stop calling and drop the photos with a later `Timestamp`.
+    /// These have no `Faces`.
     async fn take(&self, options: HashMap<String, Value<'_>>) -> fdo::Result<(Fd<'static>, Facts)> {
-        let mut size = Size::Normal;
+        let mut order = Order::Normal;
         for (name, value) in &options {
             match (&name[..], value) {
-                ("Full", Value::Bool(full)) => size = if *full { Size::Full } else { Size::Normal },
+                ("Full" | "Burst", Value::Bool(false)) => {}
+                ("Full", Value::Bool(true)) if order == Order::Normal => order = Order::Full,
+                ("Burst", Value::Bool(true)) if order == Order::Normal => order = Order::Burst,
                 _ => return Err(fdo::Error::InvalidArgs(format!("unknown option {name}: {value}"))),
             }
         }
         let (tx, rx) = async_channel::bounded(1);
         let reply = Box::new(move |photo| drop(tx.try_send(photo)));
-        self.requests.send(Command::Photo(self.id.clone(), self.incarnation, size, reply))?;
+        self.requests.send(Command::Photo(self.id.clone(), self.incarnation, order, reply))?;
         let photo = rx.recv().await.unwrap_or_else(|_| Err(gone()));
         let Photo { picture, format, shown, exposure_us, gain, frames, kind, enlarged, faces, timestamp_ns } =
             photo.map_err(failure)?;

@@ -33,6 +33,12 @@ const CAPTURING: usize = 3;
 const HELD: usize = 5;
 /// After this time a photo gets made from the frames that are there.
 const PATIENCE: Duration = Duration::from_secs(10);
+/// The original takes every third frame for a burst.
+const EVERY: u32 = 3;
+/// Photos of a burst in the works at once. While the hardware finishes one, it develops the next.
+const WORKERS: usize = 4;
+/// How many photos of a burst can wait for their frames.
+const WAITING: usize = 16;
 /// How many frames later than asked an exposure can show.
 const LATE: u32 = 6;
 
@@ -84,14 +90,16 @@ pub type RawReply = Box<dyn FnOnce(io::Result<RawFrames>) + Send>;
 /// Gets the photo, or why there is none. It runs in some thread and must not wait.
 pub type Reply = Box<dyn FnOnce(io::Result<Photo>) + Send>;
 
-/// The number of pixels that somebody wants.
+/// What somebody wants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Size {
+pub enum Order {
     #[default]
     Normal,
     /// All pixels of a sensor that has four of them for each colour filter. The stream stops for
     /// it. In little light a normal photo is better, and gets enlarged.
     Full,
+    /// One frame, at least `EVERY` after that of the last order like this. Several can wait.
+    Burst,
 }
 
 /// A photo that somebody waits for.
@@ -132,15 +140,17 @@ pub(crate) struct Photos {
     alone: Arc<()>,
     /// Oldest first.
     held: VecDeque<(Frame, Processing)>,
-    /// The raw frames that the thread reads.
-    lent: Vec<u32>,
+    /// Photos of a burst that wait for their frames, and the frame of the last one.
+    burst: VecDeque<Reply>,
+    burst_frame: Option<u32>,
     /// How many raw frames another program wants to get at once.
     pub hold: usize,
     /// One that waits for them, and for how many.
     borrower: Option<(usize, RawReply)>,
     /// Raw frames that other programs have, until they close the other end.
     away: Vec<(UnixStream, Vec<u32>)>,
-    worker: Option<JoinHandle<()>>,
+    /// Photos in the works, and the raw frames that these threads read.
+    workers: Vec<(JoinHandle<()>, Vec<u32>)>,
 }
 
 /// What a stream knows about its frames.
@@ -160,13 +170,27 @@ impl Photos {
     }
 
     pub fn busy(&self) -> bool {
-        let waits = self.wanted.is_some() || self.series.is_some();
-        waits || self.worker.is_some() || Arc::strong_count(&self.alone) > 1
+        self.collects() || !self.burst.is_empty() || !self.workers.is_empty()
+    }
+
+    /// Somebody else needs the raw frames or the memory.
+    fn collects(&self) -> bool {
+        self.wanted.is_some() || self.series.is_some() || Arc::strong_count(&self.alone) > 1
     }
 
     /// `enlarge`: with twice the width and height. The caller checks `busy`.
     pub fn ask(&mut self, reply: Reply, enlarge: bool, faces: Vec<Part>) {
         self.wanted = Some(Wanted { reply, enlarge, faces });
+    }
+
+    /// Whether one more photo of a burst can wait now.
+    pub fn burst_fits(&self) -> bool {
+        !self.collects() && self.burst.len() < WAITING
+    }
+
+    /// The caller checks `burst_fits`.
+    pub fn ask_burst(&mut self, reply: Reply) {
+        self.burst.push_back(reply);
     }
 
     /// Lend the newest raw frames to another program.
@@ -182,7 +206,8 @@ impl Photos {
     /// The stream starts over with other buffers. A photo in the thread still gets finished.
     pub fn forget_frames(&mut self) {
         self.held.clear();
-        self.lent.clear();
+        self.workers.iter_mut().for_each(|(_, lent)| lent.clear());
+        self.burst_frame = None;
         self.away.clear();
         if let Some(series) = self.series.take() {
             self.wanted = Some(series.wanted);
@@ -204,10 +229,10 @@ impl Photos {
         taken: Taken,
         expose: impl FnOnce(&[f32]) -> io::Result<Vec<Decision>>,
     ) -> io::Result<()> {
-        if self.worker.take_if(|w| w.is_finished()).is_some() {
-            for index in self.lent.drain(..) {
-                capture.give_raw(index).map_err(io::Error::other)?;
-            }
+        let (finished, others) = mem::take(&mut self.workers).into_iter().partition(|(thread, _)| thread.is_finished());
+        self.workers = others;
+        for index in Vec::into_iter(finished).flat_map(|(_, lent)| lent) {
+            capture.give_raw(index).map_err(io::Error::other)?;
         }
         for (mut lease, indices) in mem::take(&mut self.away) {
             if matches!(lease.read(&mut [0]), Ok(0)) {
@@ -223,14 +248,16 @@ impl Photos {
             if let Some((_, reply)) = self.borrower.take() {
                 reply(Err(io::Error::new(io::ErrorKind::Unsupported, "no raw frames beside this stream")));
             }
-            if let Some(Wanted { reply, .. }) = self.wanted.take() {
+            let wanted = self.wanted.take().map(|wanted| wanted.reply);
+            for reply in wanted.into_iter().chain(self.burst.drain(..)) {
                 reply(Err(io::Error::new(io::ErrorKind::Unsupported, "no raw frames beside this stream")));
             }
             return Ok(());
         };
         let buffers = buffers.iter().map(DmaBuf::try_clone).collect::<Result<Vec<_>, _>>().map_err(io::Error::other)?;
+        let lent: usize = self.workers.iter().map(|(_, lent)| lent.len()).sum();
         if let Some(wanted) = self.wanted.take() {
-            let room = buffers.len().saturating_sub(CAPTURING + self.lent.len() + away);
+            let room = buffers.len().saturating_sub(CAPTURING + lent + away);
             self.begin(wanted, room, control, expose);
         }
         while let Some(frame) = capture.take_raw().map_err(io::Error::other)? {
@@ -245,7 +272,7 @@ impl Photos {
                 None => {}
             }
             let collected = self.series.as_ref().map_or(0, |series| series.frames.len());
-            let others = CAPTURING + self.lent.len() + away + collected;
+            let others = CAPTURING + lent + away + collected;
             while self.held.len() > HELD.max(self.hold).min(buffers.len().saturating_sub(others)) {
                 let oldest = self.held.pop_front().map(|(frame, _)| frame.index);
                 oldest.map_or(Ok(()), |index| capture.give_raw(index)).map_err(io::Error::other)?;
@@ -275,30 +302,59 @@ impl Photos {
                 false => Ok(RawFrames { frames, lease: theirs.into() }),
             });
         }
+        let newest = self.held.back().map(|(frame, _)| frame.sequence).filter(|_| self.workers.len() < WORKERS);
+        if newest.is_some_and(|n| self.burst_frame.is_none_or(|last| n.wrapping_sub(last) >= EVERY)) {
+            if let Some(reply) = self.burst.pop_front() {
+                self.burst_frame = newest;
+                let frames = self.held.pop_back().into_iter().collect();
+                return self.develop(
+                    Wanted { reply, enlarge: false, faces: vec![] },
+                    Plan::single(),
+                    frames,
+                    &buffers,
+                    raw,
+                    &taken,
+                );
+            }
+        }
         let Some(mut series) = self.series.take_if(|s| s.missing.is_empty() || s.late()) else { return Ok(()) };
-        self.lent = series.frames.iter().map(|(frame, _)| frame.index).collect();
         if !series.missing.is_empty() {
             control.series([]);
             series.shorten();
         }
-        let Series { wanted: Wanted { reply, enlarge, faces }, plan, frames, .. } = series;
-        let mut buffers: Vec<_> = buffers.into_iter().map(Some).collect();
+        let Series { wanted, plan, frames, .. } = series;
+        self.develop(wanted, plan, frames, &buffers, raw, &taken)
+    }
+
+    /// Make a photo of these frames in a thread.
+    fn develop(
+        &mut self,
+        Wanted { reply, enlarge, faces }: Wanted,
+        plan: Plan,
+        frames: Vec<(Frame, Processing)>,
+        buffers: &[DmaBuf],
+        format: PixelFormat,
+        taken: &Taken,
+    ) -> io::Result<()> {
+        let lent = frames.iter().map(|(frame, _)| frame.index).collect();
+        let own = |(frame, used): (Frame, Processing)| Ok((frame, buffers[frame.index as usize].try_clone()?, used));
         let photo = Raw {
             frames: frames
                 .into_iter()
-                .filter_map(|(f, used)| Some((f, buffers[f.index as usize].take()?, used)))
-                .collect(),
+                .map(own)
+                .collect::<Result<_, parfocal_v4l2::Error>>()
+                .map_err(io::Error::other)?,
             plan,
-            format: raw,
+            format,
             tuning: taken.tuning.cloned(),
             line_ns: taken.line_ns,
             shown: taken.shown,
-            shading: taken.shading,
+            shading: taken.shading.clone(),
             faces,
         };
         let (data, merged) = (self.tuning.clone().unwrap_or_default(), self.merged.clone());
         let develop = move || reply(photo.develop(&data, merged.as_deref(), enlarge));
-        self.worker = Some(thread::Builder::new().name("parfocal-photo".into()).spawn(develop)?);
+        self.workers.push((thread::Builder::new().name("parfocal-photo".into()).spawn(develop)?, lent));
         Ok(())
     }
 

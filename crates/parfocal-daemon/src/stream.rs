@@ -2,7 +2,7 @@
 //! develops raw frames, or only converts what a hardware image processor made of them.
 
 use crate::{
-    photos::{self, Photos, Raw, RawReply, Size, Taken, NIGHT_RAWS, RAWS},
+    photos::{self, Order, Photos, Raw, RawReply, Taken, NIGHT_RAWS, RAWS},
     session::{self, Kept, Session},
     CameraStream, Controls, Mode, Part, Reply, SAME_APP,
 };
@@ -388,17 +388,18 @@ impl SoftIspCamera {
     }
 
     /// Take a photo of this moment. The stream goes on, or for all pixels pauses for two seconds.
-    pub fn take_photo(&mut self, size: Size, reply: Reply) {
+    pub fn take_photo(&mut self, order: Order, reply: Reply) {
         let no = |why: &str| Err(io::Error::new(io::ErrorKind::Unsupported, why));
         let Some(r) = &mut self.running else { return reply(no("no stream runs")) };
         let hardware = self.stock.plan(r.mode).0.filter(|_| self.processor);
         if self.stock.photos.is_none() || !matches!(hardware, Some(StreamUse::Processed { .. })) {
             return reply(no("this stream has no photos beside it"));
         }
-        if r.photos.busy() || r.all_pixels.is_some() {
+        let burst = order == Order::Burst;
+        if r.all_pixels.is_some() || if burst { !r.photos.burst_fits() } else { r.photos.busy() } {
             return reply(Err(io::Error::new(io::ErrorKind::ResourceBusy, "another photo is not finished")));
         }
-        if size == Size::Full {
+        if order == Order::Full {
             if self.stock.all_pixels.is_none() {
                 return reply(no("no tuning for photos with all pixels"));
             }
@@ -406,7 +407,11 @@ impl SoftIspCamera {
             r.all_pixels = Some(reply);
             return;
         }
-        r.photos.ask(reply, false, r.faces());
+        if burst {
+            r.photos.ask_burst(reply);
+        } else {
+            r.photos.ask(reply, false, r.faces());
+        }
         // Without the frames, this photo comes after a restart.
         if let Err(e) = self.keep_raws() {
             eprintln!("{}: {e}", self.camera.id);
@@ -1726,6 +1731,33 @@ mod tests {
         drop(raws.lease);
         r.advance(None, &mut vec![]).unwrap();
         assert_eq!(parts(&mut r).capture.raws_given, [0, 1, 2, 3, 4, 5, 6, 7, 8]);
+    }
+
+    #[test]
+    fn a_burst_takes_every_third_frame() {
+        let mut r = running();
+        let (tx, rx) = mpsc::channel();
+        let buffer = |_| DmaBuf::from_fd(fs::File::open("/proc/self/exe").unwrap().into()).unwrap();
+        parts(&mut r).capture.raws = (0..RAWS).map(buffer).collect();
+        for _ in 0..3 {
+            let tx = tx.clone();
+            r.photos.ask_burst(Box::new(move |photo| tx.send(photo.is_err()).unwrap()));
+        }
+        // The photos fail without tuning. Their frames come back, and those that wait stay.
+        for frame in 0..9 {
+            parts(&mut r).capture.raws_ready.push_back(frame);
+            r.advance(None, &mut vec![]).unwrap();
+            if frame % 3 == 0 {
+                assert!(rx.recv().unwrap());
+            }
+            assert!(rx.try_recv().is_err(), "a photo of frame {frame}");
+        }
+        while r.photos.busy() {
+            r.advance(None, &mut vec![]).unwrap();
+        }
+        let mut given = parts(&mut r).capture.raws_given.clone();
+        given.sort();
+        assert_eq!(given[..4], [0, 1, 3, 6]);
     }
 
     #[test]

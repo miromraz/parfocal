@@ -6,7 +6,7 @@
 
 use parfocal_3a::Tuning;
 use parfocal_daemon::{
-    largest, output_modes, CameraStream, Controls, Mode, SharedDevice, Size, SoftIspCamera, StockTuning,
+    largest, output_modes, CameraStream, Controls, Mode, Order, SharedDevice, SoftIspCamera, StockTuning,
 };
 use parfocal_discovery::{MediaGraph, Profiles, Roots};
 use parfocal_pipeline::{camss, choice::Wish};
@@ -351,7 +351,7 @@ fn photos_beside_a_stream() {
             camera.control(Controls { crop: Some([start, start, part, part]), ..Default::default() }, false);
         }
         let mut last = None;
-        let size = if std::env::var_os("PARFOCAL_FULL").is_some() { Size::Full } else { Size::Normal };
+        let order = if std::env::var_os("PARFOCAL_FULL").is_some() { Order::Full } else { Order::Normal };
         match std::env::var("PARFOCAL_MODE").as_deref() {
             Ok("hdr") => camera.prepare_photos(Wish::HighDynamicRange, 0).unwrap(),
             Ok("plain") => camera.prepare_photos(Wish::Plain, 0).unwrap(),
@@ -387,7 +387,7 @@ fn photos_beside_a_stream() {
                     seen += 1;
                     if seen == 30 {
                         let tx = tx.clone();
-                        camera.take_photo(size, Box::new(move |photo| tx.send(photo).unwrap()));
+                        camera.take_photo(order, Box::new(move |photo| tx.send(photo).unwrap()));
                         asked = Some((Instant::now(), f.timestamp_ns));
                     }
                 }
