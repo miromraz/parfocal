@@ -77,6 +77,32 @@ pub struct ModuleRule {
     pub rotation: Option<u32>,
     /// File name below `tuning/`.
     pub tuning: Option<String>,
+    #[serde(default)]
+    pub service: Vec<ControlService>,
+}
+
+/// Sockets of programs that decide exposure and white balance for one readout of a sensor, see
+/// `docs/control-service.md`. Without them, or when one fails, our own control does it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ControlService {
+    /// Width and height that the service was made for.
+    pub readout: (u32, u32),
+    pub exposure: PathBuf,
+    /// Used for recordings instead.
+    pub exposure_video: Option<PathBuf>,
+    pub focus: Option<FocusSocket>,
+}
+
+/// A program that moves the lens. It works with the decisions of the one for exposure.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FocusSocket {
+    pub socket: PathBuf,
+    /// Used for recordings instead.
+    pub video: Option<PathBuf>,
+    /// The program's lens position at the start, and the code for the lens driver there.
+    pub start: (i32, i32),
 }
 
 /// How specific a matching rule is. Earlier variants win.
@@ -113,6 +139,7 @@ pub struct ResolvedCamera {
     pub rotation: Option<u32>,
     /// `None` selects the built-in generic Bayer settings.
     pub tuning: Option<TuningFile>,
+    pub services: Vec<ControlService>,
 }
 
 #[derive(Debug, Default)]
@@ -231,6 +258,7 @@ impl Profiles {
             tuning: rules.iter().find_map(|((tier, ..), m)| {
                 Some(TuningFile { path: self.tuning_dir.join(m.tuning.as_ref()?), tier: *tier })
             }),
+            services: rules.iter().find(|(_, m)| !m.service.is_empty()).map_or(vec![], |(_, m)| m.service.clone()),
         }
     }
 }

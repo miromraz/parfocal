@@ -1,0 +1,252 @@
+//! Connects the control loop of one stream with the services that the phone's profile names.
+
+use crate::{
+    focus_service::{FocusService, Shot},
+    service::{ExposureService, PhotoExposure, Wishes},
+    SAME_APP,
+};
+use parfocal_3a::{ControlLoop, Decision, FocusState};
+use parfocal_discovery::ControlService;
+use parfocal_pipeline::{FocusWindows, HardwareIspBackend, RawStatistics};
+use parfocal_v4l2::Rect;
+use std::{
+    io,
+    path::Path,
+    sync::{Arc, Mutex, PoisonError},
+    thread,
+};
+
+pub(crate) struct Session {
+    /// Of the camera, for messages.
+    name: String,
+    exposure: ExposureService,
+    /// The newest one.
+    decision: Decision,
+    line_ns: f64,
+    readout: (u32, u32),
+    focus: Option<FocusService>,
+    /// Where the focus service wants to measure.
+    windows: Option<FocusWindows>,
+    /// Statistics for the focus, until the phase image of their frame is there.
+    unsharp: Option<RawStatistics>,
+    /// Frames since the last phase image.
+    blind: u32,
+}
+
+/// After this many frames, focus without phase images. Until then they may only be late.
+const BLIND: u32 = 10;
+
+/// Services for readouts that they know. One of them has to be there now.
+pub(crate) fn readouts(services: &[ControlService]) -> Vec<(u32, u32)> {
+    services.iter().filter(|s| s.exposure.exists()).map(|s| s.readout).collect()
+}
+
+/// Whether one of them moves the lens.
+pub(crate) fn focuses(services: &[ControlService]) -> bool {
+    services.iter().filter_map(|s| s.focus.as_ref()).any(|f| f.socket.exists())
+}
+
+impl Session {
+    /// Connect with the services for a readout and give them `control`, before the stream
+    /// starts. `None` means that our own control has to do it.
+    pub fn open(
+        name: &str,
+        services: &[ControlService],
+        readout: (u32, u32),
+        line_ns: f64,
+        video: bool,
+        control: &mut ControlLoop,
+    ) -> Option<Self> {
+        let service = services.iter().find(|s| s.readout == readout)?;
+        let path = service.exposure_video.as_ref().filter(|_| video).unwrap_or(&service.exposure);
+        let own = |path: &Path, e: &io::Error| eprintln!("{name}: {}: {e}, using our own control", path.display());
+        let exposure = ExposureService::connect(path).inspect_err(|e| own(path, e)).ok()?;
+        eprintln!("{name}: {} decides the exposure", path.display());
+        let decision = exposure.first;
+        control.follow(decision);
+        let mut focus = None;
+        if let (Some(service), Some((min, max, _))) = (&service.focus, control.lens_range()) {
+            let path = service.video.as_ref().filter(|_| video).unwrap_or(&service.socket);
+            let connected = FocusService::connect(path, (min, max), service.start).inspect_err(|e| own(path, e));
+            if let Ok(mut connected) = connected {
+                eprintln!("{name}: {} moves the lens", path.display());
+                control.follow_focus(Some(service.start.1), FocusState::Scanning);
+                if control.manual().focus_once {
+                    // The app has not seen any result yet.
+                    connected.set_once(true);
+                    connected.trigger();
+                }
+                focus = Some(connected);
+            }
+        }
+        Some(Self {
+            name: name.into(),
+            exposure,
+            decision,
+            line_ns,
+            readout,
+            focus,
+            windows: None,
+            unsharp: None,
+            blind: 0,
+        })
+    }
+
+    /// Where to measure contrast.
+    pub fn windows(&self) -> Option<&FocusWindows> {
+        self.windows.as_ref()
+    }
+
+    /// Search the focus again.
+    pub fn trigger_focus(&mut self) {
+        if let Some(focus) = &mut self.focus {
+            focus.trigger();
+        }
+    }
+
+    /// Exchange measurements and decisions with the services. `shown` and `meter` are the
+    /// parts of the readout to show and to measure. After an error the session is over.
+    pub fn advance(
+        &mut self,
+        control: &mut ControlLoop,
+        capture: &mut impl HardwareIspBackend,
+        (shown, meter): (Rect, Option<Rect>),
+    ) -> io::Result<()> {
+        self.wish(control, meter);
+        while let Some(decision) = self.exposure.receive()? {
+            self.decision = decision;
+            control.follow(decision);
+        }
+        while let Some(statistics) = capture.take_raw_statistics() {
+            if control.processing(statistics.sequence).series.is_some() {
+                // It would follow an exposure that it did not choose.
+                continue;
+            }
+            let used = control.applied(statistics.sequence);
+            let (lines, gain_code) = (used.exposure_lines as u32, used.gain_code as u32);
+            self.exposure.submit(statistics.sequence, lines, gain_code, &statistics.data)?;
+            self.unsharp = Some(statistics);
+            self.blind += 1;
+        }
+        if let Err(e) = self.sharpen(control, capture, (shown, meter)) {
+            eprintln!("{}: the focus service failed: {e}, using our own focus", self.name);
+            (self.focus, self.windows) = (None, None);
+            control.unfollow_focus();
+        }
+        Ok(())
+    }
+
+    fn sharpen(
+        &mut self,
+        control: &mut ControlLoop,
+        capture: &mut impl HardwareIspBackend,
+        (shown, meter): (Rect, Option<Rect>),
+    ) -> io::Result<()> {
+        let Some(focus) = &mut self.focus else { return Ok(()) };
+        let whole = Rect { left: 0, top: 0, width: self.readout.0, height: self.readout.1 };
+        // The shape of the picture is not a zoom.
+        let zoomed = shown.width < whole.width && shown.height < whole.height;
+        focus.look(if zoomed { shown } else { whole }, meter);
+        focus.set_once(control.manual().focus_once);
+        if let Some(moved) = focus.receive()? {
+            control.follow_focus(moved.lens, moved.state);
+            self.windows = Some(moved.windows);
+        }
+        if control.manual().focus.is_some() || focus.busy() {
+            return Ok(());
+        }
+        let Some(statistics) = self.unsharp.take() else { return Ok(()) };
+        let phase = capture.take_phase(statistics.sequence).map_err(io::Error::other)?;
+        if phase.is_some() {
+            self.blind = 0;
+        } else if capture.has_phase() && self.blind < BLIND {
+            // It is still on the way.
+            self.unsharp = Some(statistics);
+            return Ok(());
+        }
+        let lines = control.applied(statistics.sequence).vblank as f64 + f64::from(self.readout.1);
+        let shot = Shot { decision: self.decision, frame_ns: lines * self.line_ns, height: self.readout.1 };
+        focus.submit(&shot, &statistics.data, phase)
+    }
+
+    fn wish(&mut self, control: &ControlLoop, meter: Option<Rect>) {
+        let (width, height) = (self.readout.0 as f32, self.readout.1 as f32);
+        let part =
+            |r: Rect| [r.left as f32 / width, r.top as f32 / height, r.width as f32 / width, r.height as f32 / height];
+        let manual = control.manual();
+        self.exposure.wish(Wishes {
+            compensation: manual.exposure_compensation,
+            // It would run away from an exposure that it did not choose.
+            lock: manual.lock_time || manual.lock_gain || manual.exposure_us.is_some() || manual.gain.is_some(),
+            touch: meter.map(part),
+        });
+    }
+
+    /// End it, and let our own control go on.
+    pub fn fail(self, control: &mut ControlLoop, error: &io::Error) {
+        eprintln!("{}: the control service failed: {error}, using our own control", self.name);
+        control.unfollow();
+        control.unfollow_focus();
+    }
+
+    /// Expose a photo as the service wants it, with a sensor mode of this line time. The
+    /// light is that of the viewfinder's last frame.
+    pub fn photo(&mut self, line_ns: f64) -> io::Result<Decision> {
+        let photos = self.photos(&[None])?;
+        Ok(taken_with(self.decision, photos[0], self.line_ns / line_ns))
+    }
+
+    /// The same for frames of this stream, each with a brightness correction in stops.
+    pub fn series(&mut self, stops: &[f32]) -> io::Result<Vec<Decision>> {
+        let photos = self.photos(&stops.iter().copied().map(Some).collect::<Vec<_>>())?;
+        Ok(photos.into_iter().map(|p| taken_with(self.decision, p, 1.0)).collect())
+    }
+
+    fn photos(&mut self, stops: &[Option<f32>]) -> io::Result<Vec<PhotoExposure>> {
+        let photos: Option<Vec<_>> = self.exposure.photos(stops)?.into_iter().collect();
+        photos.ok_or_else(|| io::Error::other("no exposure for a photo"))
+    }
+
+    /// The newest decision, which describes the scene.
+    pub fn decision(&self) -> &Decision {
+        &self.decision
+    }
+
+    /// Keep the session for the photo that may follow a viewfinder.
+    pub fn keep(self) -> Kept {
+        let kept = Arc::new(Mutex::new(Some(self)));
+        let slot = kept.clone();
+        let wait = move || {
+            thread::sleep(SAME_APP);
+            take(&slot);
+        };
+        // Without a thread, it ends with the camera's next start.
+        let _ = thread::Builder::new().name("parfocal-session".into()).spawn(wait);
+        kept
+    }
+}
+
+/// A session that ends by itself.
+pub(crate) type Kept = Arc<Mutex<Option<Session>>>;
+
+pub(crate) fn take(kept: &Kept) -> Option<Session> {
+    kept.lock().unwrap_or_else(PoisonError::into_inner).take()
+}
+
+/// A decision with the exposure of a photo. `scale` is the ratio of the line times.
+fn taken_with(last: Decision, p: PhotoExposure, scale: f64) -> Decision {
+    let scaled = |lines: u32| (f64::from(lines) * scale).round().max(1.0) as u32;
+    let mut light = last.light;
+    (light.gain, light.contrast) = (p.safe_gain, p.contrast.max(1.0));
+    Decision {
+        frame_lines: scaled(p.frame_lines),
+        exposure_lines: scaled(p.exposure_lines),
+        gain_code: p.gain_code,
+        digital_gain_code: p.digital_gain_code,
+        gain: p.gain,
+        isp_gain: p.isp_gain,
+        predictive: 1.0,
+        light,
+        ..last
+    }
+}

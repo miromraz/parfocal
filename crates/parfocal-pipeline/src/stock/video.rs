@@ -25,9 +25,9 @@ const ANR_PARAMS: u32 = BASE + 8;
 const ANR_REGS: u32 = BASE + 9;
 const LTM_PARAMS: u32 = BASE + 10;
 const LTM_LUTS: u32 = BASE + 11;
-const TF_PARAMS: u32 = BASE + 12;
-const TF_REGS: u32 = BASE + 13;
-const TF_REFINEMENT: u32 = BASE + 14;
+pub(super) const TF_PARAMS: u32 = BASE + 12;
+pub(super) const TF_REGS: u32 = BASE + 13;
+pub(super) const TF_REFINEMENT: u32 = BASE + 14;
 pub const TF_RESET: u32 = BASE + 15;
 const TF_ICA: u32 = BASE + 16;
 pub(super) const INPUT_ICA: u32 = BASE + 17;
@@ -260,7 +260,10 @@ pub(super) fn bytes(numbers: &[u32]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::{
-        super::recorded::{check, stock},
+        super::{
+            motion::IDENTITY,
+            recorded::{check, stock},
+        },
         *,
     };
 

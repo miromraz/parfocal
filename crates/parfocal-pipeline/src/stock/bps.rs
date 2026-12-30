@@ -49,7 +49,7 @@ pub fn bps(tree: &Tree, shot: &Shot) -> Result<Controls> {
 
 /// `exposures`: how much more light the longest exposure gets than the shortest. The contrast is
 /// close to it, but not the same.
-fn bps_of(tree: &Tree, shot: &Shot, exposures: f64) -> Result<Controls> {
+pub(super) fn bps_of(tree: &Tree, shot: &Shot, exposures: f64) -> Result<Controls> {
     let tree = tree.get("bps")?;
     let [red, green, blue] = shot.white_balance;
     let Shot { gain, lux, temperature_k: cct, contrast, digital_gain, .. } = *shot;
@@ -57,7 +57,7 @@ fn bps_of(tree: &Tree, shot: &Shot, exposures: f64) -> Result<Controls> {
     require(light.iter().all(|v| *v > 0.0 && *v <= 65535.0), "a photo without a measured light")?;
     require((1.0..=511.875).contains(&gain) && cct >= 1.0, "gain or colour temperature")?;
     let size: [f64; 2] = exactly(tree.get("size")?.numbers()?, "size of the picture")?;
-    require(size.iter().all(|v| (64.0..=8192.0).contains(v)), "size of the picture")?;
+    require(size.iter().all(|v| (64.0..=16384.0).contains(v)), "size of the picture")?;
     let size = size.map(|v| v as i64);
 
     let by_gain = [("gain", gain)];
@@ -65,9 +65,12 @@ fn bps_of(tree: &Tree, shot: &Shot, exposures: f64) -> Result<Controls> {
     let curves = find(tree.get("lin")?, &[("gain", gain), ("cct", cct)], |a, b, ratio| {
         exactly(blend_curves(a, b, ratio)?, "linearization")
     })?;
+    // Some cameras' tuning has the light index in place of the gain here.
+    let brightness = |regions: &Tree| -> Result<_> {
+        Ok(if regions.item(0)?.member("lux").is_some() { ("lux", lux) } else { ("gain", gain) })
+    };
     let levels = tree.get("bls")?;
-    let brightness = if levels.item(0)?.member("lux").is_some() { ("lux", lux) } else { ("gain", gain) };
-    let [level, thresholds @ ..]: [f64; 5] = find(levels, &[brightness, ("cct", cct)], mixed)?;
+    let [level, thresholds @ ..]: [f64; 5] = find(levels, &[brightness(levels)?, ("cct", cct)], mixed)?;
     let (black, black_scale) = black_offset(level);
     let black_level =
         [words([black.into(), 0]), longs([black_scale]), words(thresholds.map(|v| (v as i64).min(16383)))];
@@ -83,7 +86,18 @@ fn bps_of(tree: &Tree, shot: &Shot, exposures: f64) -> Result<Controls> {
     })?;
     // Older drivers have no control for these two and use what the original has.
     let scale: Option<[f64; 4]> = tree.member("gic_scale").map(|scale| find(scale, &by_gain, mixed)).transpose()?;
-    let noise_on: Option<[f64; 1]> = tree.member("gic_noise").map(|on| find(on, &by_gain, mixed)).transpose()?;
+    // Switches stay as they are until the next region starts.
+    let switched = |a: &[f64; 1], b: &[f64; 1], ratio| Ok(if ratio == 1.0 { *b } else { *a });
+    let noise_on = tree.member("gic_noise").map(|on| find(on, &by_gain, switched)).transpose()?;
+    let dots = tree.get("pdpc")?;
+    let light = [("drc", contrast), brightness(dots.item(0)?.get("v")?)?];
+    let dots = find(dots, &light, |a, b, ratio| {
+        let mut region = mixed(a, b, ratio)?;
+        if ratio != 1.0 {
+            region[9..11].copy_from_slice(&a[9..11]);
+        }
+        Ok(region)
+    })?;
     let radius = tree.member("gic_radius").map(|_| fixed_bytes::<60>(tree, "gic_radius")).transpose()?;
     let off = tree.member("off").map_or(Ok(0.0), Tree::number)? as u32;
     let blocks = COMMON_BLOCKS
@@ -104,7 +118,7 @@ fn bps_of(tree: &Tree, shot: &Shot, exposures: f64) -> Result<Controls> {
         (BLS, black_level.concat()),
         (GTM, longs(global_tone(&tones[15..81])?)),
         (ABF, noise(&raw_noise, &numbers(tree, "abf_anchors")?, shot.white_balance, size)),
-        (PDPC, broken_pixels(&find(tree.get("pdpc")?, &by_contrast, mixed)?, shot.white_balance, exposures)),
+        (PDPC, broken_pixels(&dots, shot.white_balance, exposures)),
         (GIC, green_balance(&find(tree.get("gic")?, &by_gain, mixed)?)),
         (HNR, colour_noise(tree, &by_contrast, size)?),
     ]);
@@ -477,7 +491,7 @@ fn broken_pixels(region: &[f64; 12], [r, g, b]: [f64; 3], exposures: f64) -> Vec
     let limits = [(0, 255), (1, 255), (4, 16383), (5, 16383), (6, 16383), (7, 16383), (8, 16383), (11, 16383)];
     let thresholds = limits.map(|(i, high)| rounded(region[i], high));
     let ratios = [r / g, b / g, g / r, g / b].map(|v| ((v * 4096.0 + 0.5).min(131_071.0) as u32).max(128));
-    let switches = [region[10] as i64, 0];
+    let switches = [region[10] as i64, region[9] as i64];
     [words(thresholds.into_iter().chain(switches).chain(ratio)), longs(ratios)].concat()
 }
 

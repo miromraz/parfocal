@@ -25,6 +25,7 @@ was tested in daylight yet. No package exists. AI assistants wrote most of the c
 | Its noise and sharpening processor (IPE), with the motion estimator (LRME) | Works for preview and video up to 1920x1088 on all five cameras of the Galaxy A52, at 30 frames per second. Needs drivers that are not in mainline yet and the phone's own tuning, see [stock tuning](#stock-tuning) |
 | The two photo processors (BPS and IPE) | Work for full-size photos of a single frame on all five cameras of the Galaxy A52, about 7 per second at 16 megapixels. Same drivers and tuning needed |
 | Photos beside a running stream | Work on the Galaxy A52 with these processors, over D-Bus. 0.15 to 0.3 seconds from the request to the picture, and the stream goes on |
+| Photos with 64 and 32 megapixels | Work on the main and front cameras of the Galaxy A52, over D-Bus, with 1 to 1.7 seconds from the request to the picture. In little light they are normal photos that the image processor enlarges, as in Android, after 0.3 to 0.45 seconds. Not compared with Android's yet |
 
 ## Try it
 
@@ -126,14 +127,15 @@ a wrong value.
 
 Android's camera software computes the settings of the Titan 170 image processors from tables
 that the manufacturer made for each camera. `parfocal-pipeline/src/stock` does the same
-calculation. It gives the same values as libcamera's port of it in a private fork, bit for bit,
-in all 29,600 recorded cases. That port was checked against recordings of the original.
+calculation. In 555 cases recorded on Android on this phone, it gives the same values, bit for
+bit. About 32,000 more cases come from a port in a private fork of libcamera, which was corrected
+where the original's code does something else.
 
 The tables belong to the manufacturer and are not in this repository. Owners can export them
 from their own phone into a `.tree` file. parfocal looks for it next to the sensor's tuning file:
 `samsung,s5kgw1p.tree`, `samsung,s5kgw1p-video.tree` for recordings and
-`samsung,s5kgw1p-photo.tree` for photos. The tool for the export
-is not published yet. Without the file, parfocal sets up the first processor (IFE) itself and
+`samsung,s5kgw1p-photo.tree` for photos, and `samsung,s5kgw1p-photo-full.tree` for those with
+all pixels. The tool for the export is not published yet. Without the file, parfocal sets up the first processor (IFE) itself and
 leaves out the second (IPE).
 
 A tuning file can also have an `[exposure]` plan: how time and gain take turns, and how bright

@@ -351,16 +351,19 @@ impl Ipe {
     }
 }
 
+/// A format that leaves all else to the driver.
+pub(crate) fn unpadded((width, height): (u32, u32), fourcc: FourCc) -> PixelFormat {
+    PixelFormat { width, height, fourcc, stride: 0, size: 0 }
+}
+
 /// Open the converter with this name for an input of this size and format. A stride of 0
 /// leaves that to the driver.
-pub(crate) fn converter(
-    name: &str,
-    (width, height): (u32, u32),
-    fourcc: FourCc,
-    stride: u32,
-) -> Result<(Converter, [Planes; 2])> {
-    let path = node(name).ok_or_else(|| Error::Unsupported(format!("no video node is called {name}")))?;
-    Ok(Converter::open(&path, Some(PixelFormat { width, height, fourcc, stride, size: 0 }))?)
+pub(crate) fn converter(name: &str, size: (u32, u32), fourcc: FourCc, stride: u32) -> Result<(Converter, [Planes; 2])> {
+    Ok(Converter::open(&existing(name)?, Some(PixelFormat { stride, ..unpadded(size, fourcc) }), None)?)
+}
+
+pub(crate) fn existing(name: &str) -> Result<PathBuf> {
+    node(name).ok_or_else(|| Error::Unsupported(format!("no video node is called {name}")))
 }
 
 /// The device file of a video node.

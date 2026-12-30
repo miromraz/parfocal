@@ -10,7 +10,7 @@ use crate::{
         ife::{ife, LENS_SHADING},
         temperature, Shot, Tree,
     },
-    Error, IspSettings, Result,
+    Error, FocusWindows, IspSettings, RawStatistics, Result,
 };
 use parfocal_3a::{light_index, FrameStats, LensShading};
 use parfocal_v4l2::{BayerOrder, FourCc, MbusFormat, MetaQueue, Rect};
@@ -73,6 +73,8 @@ pub(crate) struct Titan170 {
     /// Updates with the first frame that has them, oldest first.
     applied: VecDeque<(u32, (Windows, Shot))>,
     stock: Option<Stock>,
+    /// Statistics as they came, oldest first.
+    raw: VecDeque<RawStatistics>,
 }
 
 /// The manufacturer's tuning, and who applies the colours in it.
@@ -103,6 +105,7 @@ impl Titan170 {
             wanted: None,
             applied: VecDeque::new(),
             stock,
+            raw: VecDeque::new(),
         })
     }
 
@@ -135,7 +138,7 @@ impl Titan170 {
             let filters = self.stock.as_ref().and_then(|stock| stock.tree.member("ife")?.member("focus"));
             filters.map(|filters| focus(filters, windows.focus, self.readout)).transpose()?.into_iter().collect()
         } else {
-            common(&windows)
+            common(&windows, settings.focus, self.readout)
         };
         blocks.extend(match &self.stock {
             Some(stock) => ife(&stock.tree, &shot, stock.alone, self.readout)?,
@@ -187,18 +190,30 @@ impl Titan170 {
     /// Measurements of a frame, or `None` when there are none yet. Frames that were
     /// measured in another place than the last settings ask for are left out.
     pub fn take_statistics(&mut self) -> Result<Option<FrameStats>> {
-        while let Some((sequence, data)) = self.statistics.receive(|sequence, data| (sequence, data.to_vec()))? {
+        let read = |sequence, data: &[u8]| RawStatistics { sequence, data: data.to_vec() };
+        while let Some(raw) = self.statistics.receive(read)? {
+            let sequence = raw.sequence;
             self.statistics.offer()?;
             // The driver marks a frame without measurements as damaged.
-            let Some((windows, _)) = self.update_of(sequence)?.filter(|_| !data.is_empty()) else { continue };
+            if raw.data.is_empty() {
+                continue;
+            }
+            // Nobody may want them.
+            self.raw.truncate(1);
+            self.raw.push_front(raw);
+            let Some((windows, _)) = self.update_of(sequence)? else { continue };
             let current = self.wanted.is_some_and(|w| (w.meter, w.focus) == (windows.meter, windows.focus));
-            let stats = decode(&data, sequence, windows.meter, self.whole)
+            let stats = decode(&self.raw[0].data, sequence, windows.meter, self.whole)
                 .ok_or_else(|| Error::Unsupported("the driver sends unknown statistics".into()))?;
             if current {
                 return Ok(Some(stats));
             }
         }
         Ok(None)
+    }
+
+    pub fn take_raw_statistics(&mut self) -> Option<RawStatistics> {
+        self.raw.pop_back()
     }
 }
 
@@ -289,6 +304,16 @@ fn container(blocks: &[&Vec<u8>]) -> Vec<u8> {
 /// The light that these settings are for.
 pub(crate) fn shot(s: &IspSettings) -> Shot {
     let white_balance = s.white_balance.map(f64::from);
+    if let Some(light) = s.light {
+        return Shot {
+            gain: light.gain.into(),
+            lux: light.lux.into(),
+            temperature_k: light.temperature_k.into(),
+            contrast: light.contrast.into(),
+            digital_gain: s.digital_gain.into(),
+            white_balance,
+        };
+    }
     Shot {
         gain: f64::from(s.gain).max(1.0),
         lux: light_index(s.exposure_ns, s.gain.into()),
@@ -301,17 +326,26 @@ pub(crate) fn shot(s: &IspSettings) -> Shot {
 }
 
 /// What to show and to measure.
-fn common(windows: &Windows) -> Vec<Vec<u8>> {
+fn common(windows: &Windows, focus: Option<&FocusWindows>, readout: (u32, u32)) -> Vec<Vec<u8>> {
     let rect = |r: Rect| [r.left as u16, r.top as u16, r.width as u16, r.height as u16];
     let cell = (windows.focus.width / FOCUS_GRID, windows.focus.height / FOCUS_GRID);
-    let cells = (0..FOCUS_GRID * FOCUS_GRID).flat_map(|i| {
-        let (column, row) = ((i % FOCUS_GRID) as i32, (i / FOCUS_GRID) as i32);
-        let (left, top) = (windows.focus.left + column * cell.0 as i32, windows.focus.top + row * cell.1 as i32);
-        rect(Rect { left, top, width: cell.0, height: cell.1 })
-    });
+    let own = || {
+        let cells = std::array::from_fn(|i| {
+            let (column, row) = (i as i32 % FOCUS_GRID as i32, i as i32 / FOCUS_GRID as i32);
+            let (left, top) = (windows.focus.left + column * cell.0 as i32, windows.focus.top + row * cell.1 as i32);
+            rect(Rect { left, top, width: cell.0, height: cell.1 })
+        });
+        FocusWindows { cells, filter: FOCUS_FILTER }
+    };
+    // The driver refuses windows outside the readout, and with them all other settings.
+    let inside = |f: &&FocusWindows| {
+        let fits = |start: u16, length: u16, all: u32| u32::from(start) + u32::from(length) <= all;
+        f.cells.iter().all(|c| fits(c[0], c[2], readout.0) && fits(c[1], c[3], readout.1))
+    };
+    let focus = focus.filter(inside).copied().unwrap_or_else(own);
     vec![
         Block::new(0x800b).words(rect(windows.crop)).finish(16),
-        Block::new(0x800a).words(cells).longs(FOCUS_FILTER).finish(256),
+        Block::new(0x800a).words(focus.cells.into_iter().flatten()).longs(focus.filter).finish(256),
     ]
 }
 
@@ -550,6 +584,8 @@ mod tests {
             gain: 2.0,
             digital_gain: 1.0,
             white_balance: [2.0, 1.0, 1.5],
+            light: None,
+            focus: None,
             colour_matrix: [[1.5, -0.25, -0.25], [-0.5, 2.0, -0.5], [0.0, -1.0, 2.0]],
             lens_shading: None,
             crop,
@@ -564,7 +600,7 @@ mod tests {
     }
 
     fn blocks(s: &IspSettings) -> Vec<Vec<u8>> {
-        [common(&windows(s, WIDE, HD)), encode(s)].concat()
+        [common(&windows(s, WIDE, HD), s.focus, WIDE), encode(s)].concat()
     }
 
     fn words(block: &[u8], from: usize, count: usize) -> Vec<u16> {

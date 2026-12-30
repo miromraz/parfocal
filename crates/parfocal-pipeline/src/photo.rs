@@ -3,7 +3,7 @@
 //! in mainline yet.
 
 use crate::{
-    ipe::{converter, SIMPLE},
+    ipe::{converter, existing, unpadded, SIMPLE},
     stock::{bps::bps, still::still, Picture, Shot, Tree},
     titan170::shot,
     Error, IspSettings, Result,
@@ -21,8 +21,8 @@ pub(crate) const DEVELOPER: &str = "qcom-icp-bps";
 pub(crate) const FINISHER: &str = "qcom-icp-ipe-still";
 /// The picture with a quarter, a sixteenth and a 64th of the width as well, in formats that
 /// only the two processors know.
-const PYRAMID: FourCc = FourCc(u32::from_le_bytes(*b"QBPY"));
-const NV12: FourCc = FourCc(u32::from_le_bytes(*b"NV12"));
+pub(crate) const PYRAMID: FourCc = FourCc(u32::from_le_bytes(*b"QBPY"));
+pub(crate) const NV12: FourCc = FourCc(u32::from_le_bytes(*b"NV12"));
 
 pub(crate) struct Photo {
     developer: Converter,
@@ -54,7 +54,7 @@ pub(crate) struct Photo {
 impl Photo {
     /// `raw` and `order` describe the frames. Returns the format of the photos, too.
     pub fn open(tree: Arc<Tree>, raw: PixelFormat, order: BayerOrder) -> Result<(Self, PixelFormat)> {
-        let (developer, finisher, developed, picture, format) = processors(raw)?;
+        let (developer, finisher, developed, picture, format) = processors(raw, 1)?;
         let memory = |bytes: u32| Ok((DmaBuf::allocate(bytes as usize)?, bytes));
         let photo = Self {
             developer,
@@ -190,12 +190,17 @@ impl Photo {
 
 /// Opens both processors for raw frames of this format. Returns the bytes of the developed
 /// picture and its small copies, what the second one gets of them, and the format of the photo.
-pub(crate) fn processors(raw: PixelFormat) -> Result<(Converter, Converter, Vec<u32>, Picture, PixelFormat)> {
+pub(crate) fn processors(
+    raw: PixelFormat,
+    scale: u32,
+) -> Result<(Converter, Converter, Vec<u32>, Picture, PixelFormat)> {
     let size = (raw.width, raw.height);
+    let large = (scale * size.0, scale * size.1);
     let (developer, [input, developed]) = converter(DEVELOPER, size, raw.fourcc, 0)?;
     // The Pixel 4a's driver has no program for all sizes, only that of the streams for the full one.
-    let (finisher, [pyramid, output]) =
-        converter(FINISHER, size, PYRAMID, 0).or_else(|_| converter(SIMPLE, size, NV12, size.0))?;
+    let (finisher, [pyramid, output]) = existing(FINISHER)
+        .and_then(|node| Ok(Converter::open(&node, Some(unpadded(size, PYRAMID)), Some(unpadded(large, NV12)))?))
+        .or_else(|_| converter(SIMPLE, size, NV12, size.0))?;
     let same = |planes: &Planes, fourcc| (planes.width, planes.height, planes.fourcc) == (size.0, size.1, fourcc);
     let fits = same(&input, raw.fourcc)
         && input.stride == raw.stride
@@ -205,13 +210,13 @@ pub(crate) fn processors(raw: PixelFormat) -> Result<(Converter, Converter, Vec<
         && developed.sizes.starts_with(&pyramid.sizes)
         && matches!(pyramid.sizes.len(), 1 | 4)
         && same(&pyramid, if pyramid.sizes.len() == 1 { NV12 } else { PYRAMID })
-        && same(&output, NV12)
+        && ((output.width, output.height), output.fourcc) == (large, NV12)
         && output.sizes == [output.stride * output.height * 3 / 2];
     if !fits {
         return Err(Error::Unsupported(format!("no photos of {raw:?}: {input:?} {developed:?} {output:?}")));
     }
     let format =
-        PixelFormat { width: size.0, height: size.1, fourcc: NV12, stride: output.stride, size: output.sizes[0] };
+        PixelFormat { width: large.0, height: large.1, fourcc: NV12, stride: output.stride, size: output.sizes[0] };
     let picture = Picture { width: size.0, height: size.1, passes: pyramid.sizes.len() };
     Ok((developer, finisher, developed.sizes, picture, format))
 }

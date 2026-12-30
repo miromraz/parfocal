@@ -3,14 +3,16 @@
 use super::{
     ltm::Ltm13,
     maths::{blend_rows, require},
-    tf::{tf10, TfJob},
-    video::{bytes, coloured_edges, common, Controls, INPUT_ICA, STAGES},
+    tf::{tf10, TfJob, ON},
+    video::{bytes, coloured_edges, common, Controls, INPUT_ICA, STAGES, TF_PARAMS, TF_REFINEMENT, TF_REGS},
     Picture, Refused, Result, Shot, Tree,
 };
 
 /// The original varies the noise that it adds with the number of the request. The photos of
 /// Samsung's app always have the same.
 const REQUEST: u32 = 1;
+/// In `STAGES`.
+const TF_STAGE: u32 = 1 << 7;
 
 /// `picture` is the processor's input: all four sizes, or only the full one for the Pixel 4a.
 pub fn still(tree: &Tree, shot: &Shot, picture: Picture) -> Result<Controls> {
@@ -34,6 +36,11 @@ fn still_of(tree: &Tree, shot: &Shot, picture: Picture, request: u32) -> Result<
     controls.push((INPUT_ICA, bytes(&input_filter())));
     let mut stages = tree.get("stages")?.number()? as u32;
     coloured_edges(tree, gain, &mut controls, &mut stages)?;
+    // Without any strength the filter turns itself off, and then the driver wants no settings.
+    if time.iq[ON] == 0 {
+        controls.retain(|(id, _)| ![TF_PARAMS, TF_REGS, TF_REFINEMENT].contains(id));
+        stages &= !TF_STAGE;
+    }
     // The switches come last, when everything that they turn on is there.
     controls.push((STAGES, bytes(&[stages])));
     Ok(controls)

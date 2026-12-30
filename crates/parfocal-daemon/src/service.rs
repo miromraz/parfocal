@@ -1,0 +1,485 @@
+//! A client for services that decide exposure, white balance and focus instead of our own
+//! control, for example with the phone manufacturer's libraries. The messages are described
+//! in `docs/control-service.md`.
+
+use parfocal_3a::{Decision, Light};
+use std::{
+    io::{self, ErrorKind, Read, Write},
+    net::Shutdown,
+    os::unix::net::UnixStream,
+    path::Path,
+    sync::mpsc::{self, Receiver, Sender, TryRecvError},
+    thread,
+    time::Duration,
+};
+
+/// A service that takes longer is broken. The first answer can take a third of a second.
+const TIMEOUT: Duration = Duration::from_secs(2);
+/// Bytes of the statistics that a service takes, all blocks up to this type.
+const STATISTICS: usize = 302_216;
+const LAST_BLOCK: u16 = 0x8004;
+/// Bytes of a decision, and of the greeting that has the first one in it.
+const DECISION: usize = 84;
+const GREETING: usize = 12 + DECISION;
+/// Of three more numbers about bright parts of the picture.
+const BRIGHT: usize = 12;
+/// Most exposures that one request for photos can ask for.
+pub const PHOTOS: usize = 4;
+/// Statistics that may wait for an answer. More would only make the answers late.
+const WAITING: usize = 2;
+
+/// Writes requests and reads the answers in a thread, so that frames never wait for a
+/// service.
+pub(crate) struct Wire {
+    socket: UnixStream,
+    requests: Sender<Job>,
+    answers: Receiver<io::Result<Vec<u8>>>,
+    /// Requests without an answer yet.
+    pub waiting: usize,
+}
+
+pub(crate) struct Job {
+    /// Slow work that comes first.
+    pub before: Option<Box<dyn FnOnce() -> io::Result<()> + Send>>,
+    pub request: Vec<u8>,
+    /// Length of the answer.
+    pub answer: usize,
+}
+
+impl Wire {
+    pub fn new(mut socket: UnixStream) -> io::Result<Self> {
+        let (requests, jobs) = mpsc::channel::<Job>();
+        let (results, answers) = mpsc::channel();
+        let own = socket.try_clone()?;
+        thread::Builder::new().name("parfocal-control".into()).spawn(move || {
+            for Job { before, request, answer: length } in jobs {
+                let mut answer = vec![0; length];
+                let ready = before.map_or(Ok(()), |work| work());
+                let sent = ready.and_then(|()| socket.write_all(&request));
+                let result = sent.and_then(|()| socket.read_exact(&mut answer));
+                let failed = result.is_err();
+                // Messages without an answer only report failures.
+                if failed || length > 0 {
+                    let _ = results.send(result.map(|()| answer));
+                }
+                if failed {
+                    return;
+                }
+            }
+        })?;
+        Ok(Self { socket: own, requests, answers, waiting: 0 })
+    }
+
+    /// Errors come with the next answer.
+    pub fn send(&mut self, request: Vec<u8>, answer: usize) {
+        self.run(Job { before: None, request, answer });
+    }
+
+    pub fn run(&mut self, job: Job) {
+        self.waiting += usize::from(job.answer > 0);
+        let _ = self.requests.send(job);
+    }
+
+    pub fn receive(&mut self) -> io::Result<Option<Vec<u8>>> {
+        let answer = match self.answers.try_recv() {
+            Err(TryRecvError::Empty) => return Ok(None),
+            Err(TryRecvError::Disconnected) => return Err(ErrorKind::BrokenPipe.into()),
+            Ok(answer) => answer?,
+        };
+        self.waiting -= 1;
+        Ok(Some(answer))
+    }
+
+    /// Send a request, wait for its answer and drop the answers before it.
+    fn ask(&mut self, request: Vec<u8>, answer: usize) -> io::Result<Vec<u8>> {
+        self.send(request, answer);
+        loop {
+            // The thread gives up by itself.
+            let answer = self.answers.recv().map_err(|_| ErrorKind::BrokenPipe)??;
+            self.waiting -= 1;
+            if self.waiting == 0 {
+                return Ok(answer);
+            }
+        }
+    }
+}
+
+impl Drop for Wire {
+    fn drop(&mut self) {
+        // A service has one client at a time, so the next one must not wait for this thread.
+        let _ = self.socket.shutdown(Shutdown::Both);
+    }
+}
+
+pub(crate) fn connect(path: &Path) -> io::Result<UnixStream> {
+    let socket = UnixStream::connect(path)?;
+    socket.set_read_timeout(Some(TIMEOUT))?;
+    socket.set_write_timeout(Some(TIMEOUT))?;
+    Ok(socket)
+}
+
+/// What the user or an app asks of automatic exposure.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Wishes {
+    /// In stops.
+    pub compensation: f32,
+    pub lock: bool,
+    /// Left, top, width and height of the part that counts, in fractions of the readout.
+    pub touch: Option<[f32; 4]>,
+}
+
+/// How to take one photo, in the sensor driver's units.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PhotoExposure {
+    pub frame_lines: u32,
+    pub exposure_lines: u32,
+    pub gain_code: u32,
+    pub digital_gain_code: u32,
+    /// Gain of the sensor, analogue and digital together.
+    pub gain: f32,
+    /// Gain that the image processor adds.
+    pub isp_gain: f32,
+    /// The gain that noise filters should count with.
+    pub safe_gain: f32,
+    /// How many times longer the shadows are exposed than the highlights.
+    pub contrast: f32,
+}
+
+/// A session with a service for exposure and white balance.
+pub struct ExposureService {
+    wire: Wire,
+    /// What the service would start the sensor with.
+    pub first: Decision,
+    photos: bool,
+    wishes: Wishes,
+}
+
+impl ExposureService {
+    /// Waits for the service to start.
+    pub fn connect(path: &Path) -> io::Result<Self> {
+        let mut socket = connect(path)?;
+        let mut greeting = [0; GREETING];
+        socket.read_exact(&mut greeting)?;
+        let fields = Fields(&greeting);
+        if &greeting[..4] != b"A3H3" || fields.long(4) != 0 {
+            return Err(unknown("greeting"));
+        }
+        let first = decision(&greeting[12..])?;
+        let photos = Fields(&greeting[12..]).long(8) & 1 == 1;
+        Ok(Self { wire: Wire::new(socket)?, first, photos, wishes: Wishes::default() })
+    }
+
+    /// Hand over the statistics of a frame, which was taken with these settings. It is left
+    /// out while the service is behind.
+    pub fn submit(&mut self, sequence: u32, lines: u32, gain_code: u32, statistics: &[u8]) -> io::Result<()> {
+        if self.wire.waiting >= WAITING {
+            return Ok(());
+        }
+        let mut request = Vec::with_capacity(28 + STATISTICS);
+        // The second one also asks for bright parts.
+        let (name, answer) = if self.photos { (b"A3Q2", DECISION + BRIGHT) } else { (b"A3Q1", DECISION) };
+        request.extend(name);
+        request.extend(sequence.to_le_bytes());
+        request.extend(0u64.to_le_bytes());
+        request.extend([lines, gain_code, STATISTICS as u32].map(u32::to_le_bytes).concat());
+        add_known_blocks(statistics, &mut request).ok_or_else(|| unknown("statistics"))?;
+        self.wire.send(request, answer);
+        Ok(())
+    }
+
+    /// For the statistics from now on.
+    pub fn wish(&mut self, wishes: Wishes) {
+        if self.wishes == wishes {
+            return;
+        }
+        self.wishes = wishes;
+        let [left, top, width, height] = wishes.touch.unwrap_or_default();
+        let mut request = b"A3C1".to_vec();
+        request.extend(wishes.compensation.clamp(-2.0, 2.0).to_le_bytes());
+        request.extend(u32::from(wishes.lock).to_le_bytes());
+        request.extend([left, top, width, height].map(f32::to_le_bytes).concat());
+        self.wire.send(request, 0);
+    }
+
+    /// The next decision, if there is one.
+    pub fn receive(&mut self) -> io::Result<Option<Decision>> {
+        self.wire.receive()?.map(|answer| decision(&answer)).transpose()
+    }
+
+    /// Ask how to take a series of up to four photos now. Each gets a brightness correction in
+    /// stops, or `None` for the exposure of a single photo. The result has `None` for a photo
+    /// that the sensor cannot take. This waits for the service, about 20 milliseconds, and
+    /// drops decisions that nobody has received yet.
+    pub fn photos(&mut self, stops: &[Option<f32>]) -> io::Result<Vec<Option<PhotoExposure>>> {
+        if !self.photos || stops.len() > PHOTOS {
+            return Err(ErrorKind::Unsupported.into());
+        }
+        let mut request = b"A3B1".to_vec();
+        for stop in (0..PHOTOS).map(|i| stops.get(i).copied().flatten()) {
+            let tenths = (stop.unwrap_or(0.0) * 10.0).round() as i8;
+            request.extend([u8::from(stop.is_some()), tenths as u8]);
+        }
+        let answer = self.wire.ask(request, 8 + 32 * PHOTOS)?;
+        let fields = Fields(&answer);
+        if &answer[..4] != b"A3E1" || fields.long(4) != 0 {
+            return Err(unknown("answer"));
+        }
+        let photo = |i: usize| {
+            let at = 8 + 32 * i;
+            let photo = PhotoExposure {
+                frame_lines: fields.long(at),
+                exposure_lines: fields.long(at + 4),
+                gain_code: fields.long(at + 8),
+                digital_gain_code: fields.long(at + 12),
+                gain: fields.float(at + 16),
+                isp_gain: fields.float(at + 20),
+                safe_gain: fields.float(at + 24),
+                contrast: fields.float(at + 28),
+            };
+            Some(photo).filter(|p| p.exposure_lines > 0)
+        };
+        Ok((0..stops.len()).map(photo).collect())
+    }
+}
+
+/// Append the statistics without the blocks that services do not know. `None` when they are not
+/// what a service expects.
+fn add_known_blocks(data: &[u8], request: &mut Vec<u8>) -> Option<()> {
+    let start = request.len();
+    request.extend(data.get(..8)?);
+    let mut rest = &data[8..];
+    while !rest.is_empty() {
+        let size = Fields(rest.get(..8)?).long(4) as usize;
+        let (block, after) = rest.split_at_checked(size.max(8))?;
+        if u16::from_le_bytes([block[0], block[1]]) <= LAST_BLOCK {
+            request.extend(block);
+        }
+        rest = after;
+    }
+    let size = request.len() - start;
+    request[start + 4..start + 8].copy_from_slice(&(size as u32 - 8).to_le_bytes());
+    (size == STATISTICS).then_some(())
+}
+
+/// Little-endian fields at offsets that the caller has checked.
+pub(crate) struct Fields<'a>(pub &'a [u8]);
+
+impl Fields<'_> {
+    pub fn long(&self, at: usize) -> u32 {
+        u32::from_le_bytes([0, 1, 2, 3].map(|i| self.0[at + i]))
+    }
+
+    pub fn wide(&self, at: usize) -> u64 {
+        u64::from(self.long(at)) | (u64::from(self.long(at + 4)) << 32)
+    }
+
+    pub fn float(&self, at: usize) -> f32 {
+        f32::from_bits(self.long(at))
+    }
+}
+
+fn decision(data: &[u8]) -> io::Result<Decision> {
+    let fields = Fields(data);
+    let more = match &data[..4] {
+        b"A3R1" => false,
+        b"A3R2" => data.len() == DECISION + BRIGHT,
+        _ => return Err(unknown("answer")),
+    };
+    if fields.long(4) != 0 {
+        return Err(unknown("answer"));
+    }
+    let [gain, isp_gain, predictive, red, green, blue] = [40, 44, 48, 52, 56, 60].map(|at| fields.float(at));
+    let light = Light {
+        gain: fields.float(80),
+        lux: fields.float(68),
+        temperature_k: fields.long(64) as f32,
+        contrast: fields.float(72).max(1.0),
+    };
+    let decision = Decision {
+        sequence: fields.long(8),
+        frame: fields.long(12),
+        frame_lines: fields.long(16),
+        exposure_lines: fields.long(20),
+        gain_code: fields.long(24),
+        digital_gain_code: fields.long(28),
+        exposure_ns: fields.wide(32),
+        gain,
+        isp_gain,
+        predictive,
+        white_balance: [red, green, blue],
+        light,
+        settled: fields.long(76) != 0,
+        bright: (more && fields.long(92) != 0).then(|| (fields.long(84), fields.long(88))),
+    };
+    let positive = [gain, isp_gain, predictive, red, blue, light.gain, light.temperature_k];
+    let valid = positive.iter().all(|v| v.is_finite() && *v > 0.0)
+        && green == 1.0
+        && light.lux.is_finite()
+        && light.contrast.is_finite()
+        && decision.exposure_lines > 0;
+    valid.then_some(decision).ok_or_else(|| unknown("decision"))
+}
+
+pub(crate) fn unknown(what: &str) -> io::Error {
+    io::Error::new(ErrorKind::InvalidData, format!("unknown {what}"))
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use std::{os::unix::net::UnixListener, path::PathBuf, thread::JoinHandle, time::Instant};
+
+    /// A socket with one client and what the service does with it.
+    pub fn serve(name: &str, service: impl FnOnce(UnixStream) + Send + 'static) -> (PathBuf, JoinHandle<()>) {
+        let path = std::env::temp_dir().join(format!("parfocal-{}-{name}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+        (path, thread::spawn(move || service(listener.accept().unwrap().0)))
+    }
+
+    fn reply(sequence: u32, frame: u32, lines: u32) -> Vec<u8> {
+        let mut data = b"A3R1".to_vec();
+        data.extend([0, sequence, frame, 3500, lines, 64, 256].map(u32::to_le_bytes).concat());
+        data.extend(20_000_000u64.to_le_bytes());
+        data.extend([4.0f32, 1.5, 1.1, 1.8, 1.0, 2.2].map(f32::to_le_bytes).concat());
+        data.extend(4100u32.to_le_bytes());
+        data.extend([250.0f32, 0.5].map(f32::to_le_bytes).concat());
+        data.extend(1u32.to_le_bytes());
+        data.extend(3.5f32.to_le_bytes());
+        data
+    }
+
+    /// The answer for those who ask for bright parts, too.
+    fn bright(mut reply: Vec<u8>, numbers: [u32; 3]) -> Vec<u8> {
+        reply[3] = b'2';
+        reply.extend(numbers.map(u32::to_le_bytes).concat());
+        reply
+    }
+
+    pub fn decision_for_tests() -> Decision {
+        let mut decision = decision(&reply(1, 5, 1000)).unwrap();
+        decision.light.lux = 250.5;
+        decision
+    }
+
+    fn greeting() -> Vec<u8> {
+        [b"A3H3".to_vec(), [0, 4].map(u32::to_le_bytes).concat(), reply(1, 0, 1000)].concat()
+    }
+
+    fn statistics() -> Vec<u8> {
+        let block = |kind: u16, size: usize| {
+            let mut block = vec![7; size];
+            block[..4].copy_from_slice(&[kind, 0].map(u16::to_le_bytes).concat());
+            block[4..8].copy_from_slice(&(size as u32).to_le_bytes());
+            block
+        };
+        let blocks = [block(0x8001, STATISTICS - 8 - 100), block(0x8006, 816), block(0x8003, 100)].concat();
+        [[1, blocks.len() as u32].map(u32::to_le_bytes).concat(), blocks].concat()
+    }
+
+    fn wait(service: &mut ExposureService) -> io::Result<Decision> {
+        let begin = Instant::now();
+        loop {
+            if let Some(decision) = service.receive()? {
+                return Ok(decision);
+            }
+            assert!(begin.elapsed() < Duration::from_secs(5), "no answer");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn statistics_go_out_and_decisions_come_back() {
+        let (path, server) = serve("decide", |mut client| {
+            client.write_all(&greeting()).unwrap();
+            let mut wishes = [0; 28];
+            client.read_exact(&mut wishes).unwrap();
+            assert_eq!((&wishes[..4], Fields(&wishes).float(4), Fields(&wishes).long(8)), (&b"A3C1"[..], 2.0, 1));
+            assert_eq!(Fields(&wishes).float(24), 0.25);
+            for sequence in [5, 6] {
+                let mut request = vec![0; 28 + STATISTICS];
+                client.read_exact(&mut request).unwrap();
+                let fields = Fields(&request);
+                assert_eq!((&request[..4], fields.long(4), fields.wide(8)), (&b"A3Q2"[..], sequence, 0));
+                assert_eq!([16, 20, 24].map(|at| fields.long(at)), [1000, 64, STATISTICS as u32]);
+                assert_eq!((fields.long(28), fields.long(32)), (1, STATISTICS as u32 - 8));
+                // The block that only we know is gone, and the one behind it is not.
+                assert_eq!(fields.long(28 + STATISTICS - 100) & 0xffff, 0x8003);
+                let reply = reply(sequence, sequence + 4, 2000);
+                client.write_all(&bright(reply, [70, 180, sequence - 5])).unwrap();
+            }
+        });
+        let mut service = ExposureService::connect(&path).unwrap();
+        assert_eq!((service.first.exposure_lines, service.first.settled), (1000, true));
+        let wishes = Wishes { compensation: 3.0, lock: true, touch: Some([0.5, 0.5, 0.25, 0.25]) };
+        service.wish(wishes);
+        // Nothing new, so nothing goes out.
+        service.wish(wishes);
+        for sequence in [5, 6] {
+            service.submit(sequence, 1000, 64, &statistics()).unwrap();
+        }
+        let got = wait(&mut service).unwrap();
+        assert_eq!((got.sequence, got.frame, got.frame_lines, got.exposure_lines), (5, 9, 3500, 2000));
+        assert_eq!((got.gain_code, got.digital_gain_code, got.exposure_ns), (64, 256, 20_000_000));
+        assert_eq!((got.gain, got.isp_gain, got.predictive), (4.0, 1.5, 1.1));
+        assert_eq!(got.white_balance, [1.8, 1.0, 2.2]);
+        assert_eq!(got.light, Light { gain: 3.5, lux: 250.0, temperature_k: 4100.0, contrast: 1.0 });
+        assert_eq!(got.bright, None, "not measured");
+        let got = wait(&mut service).unwrap();
+        assert_eq!((got.sequence, got.bright), (6, Some((70, 180))));
+        server.join().unwrap();
+        // The service is gone.
+        service.submit(7, 0, 0, &statistics()).unwrap();
+        assert!(wait(&mut service).is_err());
+        assert!(service.submit(7, 0, 0, &[0; 100]).is_err(), "these are not statistics");
+    }
+
+    #[test]
+    fn a_series_of_photos_gets_its_exposures() {
+        let (path, server) = serve("photos", |mut client| {
+            client.write_all(&greeting()).unwrap();
+            let mut request = [0; 28 + STATISTICS];
+            client.read_exact(&mut request).unwrap();
+            client.write_all(&bright(reply(1, 5, 2000), [70, 180, 1])).unwrap();
+            let mut request = [0; 12];
+            client.read_exact(&mut request).unwrap();
+            assert_eq!(request, *b"A3B1\x01\x00\x01\xe2\x00\x00\x00\x00");
+            let mut answer = b"A3E1\0\0\0\0".to_vec();
+            for lines in [2000u32, 0, 500, 0] {
+                answer.extend([3500, lines, 64, 256].map(u32::to_le_bytes).concat());
+                answer.extend([4.0f32, 1.5, 3.5, 2.0].map(f32::to_le_bytes).concat());
+            }
+            client.write_all(&answer).unwrap();
+        });
+        let mut service = ExposureService::connect(&path).unwrap();
+        service.submit(1, 0, 0, &statistics()).unwrap();
+        let photos = service.photos(&[Some(0.0), Some(-3.0), None]).unwrap();
+        assert_eq!(
+            photos.iter().map(|p| p.map(|p| p.exposure_lines)).collect::<Vec<_>>(),
+            [Some(2000), None, Some(500)]
+        );
+        let first = photos[0].unwrap();
+        assert_eq!((first.gain, first.isp_gain, first.safe_gain, first.contrast), (4.0, 1.5, 3.5, 2.0));
+        assert!(service.photos(&[None; 5]).is_err());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_silent_service_never_holds_up_a_frame() {
+        let (done, wait_for) = mpsc::channel::<()>();
+        let (path, server) = serve("silent", move |mut client| {
+            client.write_all(&greeting()).unwrap();
+            let _ = wait_for.recv();
+        });
+        let mut service = ExposureService::connect(&path).unwrap();
+        let (data, begin) = (statistics(), Instant::now());
+        for sequence in 0..20 {
+            service.submit(sequence, 0, 0, &data).unwrap();
+            assert_eq!(service.receive().unwrap(), None);
+        }
+        assert!(begin.elapsed() < Duration::from_secs(1), "{:?}", begin.elapsed());
+        assert!(wait(&mut service).is_err(), "it has to give up at some time");
+        drop(done);
+        server.join().unwrap();
+    }
+}

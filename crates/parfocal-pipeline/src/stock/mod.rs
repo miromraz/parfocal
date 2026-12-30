@@ -23,8 +23,10 @@ pub mod block;
 pub mod bps;
 pub mod colour;
 pub mod ife;
+pub mod lens;
 pub mod ltm;
 pub mod maths;
+pub mod merged;
 pub mod motion;
 pub mod still;
 pub mod tf;
@@ -155,7 +157,7 @@ pub(crate) mod recorded {
     ///
     /// A case is a count and that many `f64` inputs, then a count and that many `u32`
     /// results. The count `u32::MAX` stands for a refusal.
-    fn each(name: &str, mut test: impl FnMut(&str, &Tree, Vec<Case>)) {
+    pub fn each(name: &str, mut test: impl FnMut(&str, &Tree, Vec<Case>)) {
         let root = std::env::var("PARFOCAL_RECORDED").expect("PARFOCAL_RECORDED has to name the recordings");
         let mut count = 0;
         for camera in std::fs::read_dir(root).unwrap() {

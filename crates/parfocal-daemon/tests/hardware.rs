@@ -1,13 +1,13 @@
 //! Runs on a phone with free cameras: `hardware --ignored --nocapture`. Takes the
 //! directory with the profiles from PARFOCAL_DATA. With PARFOCAL_OUT it saves the last
 //! picture of each camera there as raw NV12. With PARFOCAL_GPU the hardware image processor
-//! stays unused, and PARFOCAL_TRACE prints the brightness of every picture. PARFOCAL_SIZE is
+//! stays unused, with PARFOCAL_OWN_CONTROL the control services, and PARFOCAL_TRACE prints the brightness of every picture. PARFOCAL_SIZE is
 //! `WIDTHxHEIGHT` or `photo` for the largest.
 
 use parfocal_3a::Tuning;
-use parfocal_daemon::{largest, output_modes, CameraStream, Mode, SharedDevice, SoftIspCamera, StockTuning};
+use parfocal_daemon::{largest, output_modes, CameraStream, Mode, SharedDevice, Size, SoftIspCamera, StockTuning};
 use parfocal_discovery::{MediaGraph, Profiles, Roots};
-use parfocal_pipeline::camss;
+use parfocal_pipeline::{camss, choice::Wish};
 use parfocal_v4l2::MediaDevice;
 use std::{
     fs,
@@ -34,6 +34,7 @@ fn cameras() -> Vec<Found> {
         let device = SharedDevice::new(path);
         for camera in graph.cameras() {
             let resolved = profiles.resolve(&board, &graph, &camera);
+            let services = resolved.services;
             let stock = resolved.tuning.as_ref().map(|t| StockTuning::beside(&t.path));
             let tuning = resolved.tuning.map(|t| Tuning::parse(&fs::read_to_string(t.path).unwrap()).unwrap());
             let sizes = camss::sizes(&graph, &camera).unwrap();
@@ -42,6 +43,9 @@ fn cameras() -> Vec<Found> {
             let mut camera = SoftIspCamera::new(device.clone(), graph.clone(), camera, tuning, area);
             camera.processor = std::env::var_os("PARFOCAL_GPU").is_none();
             camera.stock = stock.filter(|_| std::env::var_os("PARFOCAL_NO_STOCK").is_none()).unwrap_or_default();
+            if std::env::var_os("PARFOCAL_OWN_CONTROL").is_none() {
+                camera.services = services;
+            }
             found.push((name, camera, sizes));
         }
     }
@@ -158,6 +162,36 @@ fn finished_pictures() {
     }
 }
 
+/// A photo right after the viewfinder keeps the lens and the brightness.
+#[test]
+#[ignore = "needs a phone with Qualcomm CAMSS and Vulkan"]
+fn photo_after_the_viewfinder() {
+    for (name, mut camera, sizes) in cameras() {
+        let modes = output_modes(&sizes);
+        let photo = *modes.iter().step_by(3).max_by_key(|m| (m.format.width, m.format.height)).unwrap();
+        let mut take = |mode: Mode, frames: usize| {
+            let begin = Instant::now();
+            camera.start(mode).unwrap();
+            let (mut seen, mut status) = (0, None);
+            while seen < frames {
+                assert!(begin.elapsed() < Duration::from_secs(10), "{name}: only {seen} frames");
+                for f in camera.process().unwrap() {
+                    (seen, status) = (seen + 1, camera.status());
+                    camera.release(f.buffer).unwrap();
+                }
+                sleep(Duration::from_millis(1));
+            }
+            camera.stop();
+            status.unwrap()
+        };
+        let before = take(modes[0], 60);
+        let after = take(photo, 1);
+        let light = |s: &parfocal_daemon::Status| s.exposure_us * f64::from(s.gain);
+        println!("{name}: {before:?}\n  then {after:?}\n  light x{:.2}", light(&after) / light(&before));
+        assert_eq!(before.focus, after.focus);
+    }
+}
+
 /// Closing a camera that still starts returns at once, and the next camera gets the
 /// hardware, also when both share some.
 #[test]
@@ -188,7 +222,8 @@ fn closing_during_the_start() {
 }
 
 /// Photos beside a stream, the first one without any preparation. The stream has no gap at the
-/// others.
+/// others. With PARFOCAL_FULL, they have all pixels, and it has. PARFOCAL_MODE is hdr, plain or
+/// night.
 #[test]
 #[ignore = "needs a phone with Qualcomm's converters and the manufacturer's tuning"]
 fn photos_beside_a_stream() {
@@ -200,6 +235,13 @@ fn photos_beside_a_stream() {
         let modes = output_modes(&sizes);
         camera.start(*modes.iter().find(|m| m.format.width == 1440).unwrap_or(&modes[0])).unwrap();
         let mut last = None;
+        let size = if std::env::var_os("PARFOCAL_FULL").is_some() { Size::Full } else { Size::Normal };
+        match std::env::var("PARFOCAL_MODE").as_deref() {
+            Ok("hdr") => camera.prepare_photos(Wish::HighDynamicRange).unwrap(),
+            Ok("plain") => camera.prepare_photos(Wish::Plain).unwrap(),
+            Ok("night") => camera.prepare_photos(Wish::Night).unwrap(),
+            _ => {}
+        }
         for round in 0..3 {
             let (tx, rx) = std::sync::mpsc::channel();
             let (mut asked, mut seen, mut longest) = (None, 0, 0);
@@ -215,7 +257,7 @@ fn photos_beside_a_stream() {
                     seen += 1;
                     if seen == 30 {
                         let tx = tx.clone();
-                        camera.take_photo(Box::new(move |photo| tx.send(photo).unwrap()));
+                        camera.take_photo(size, Box::new(move |photo| tx.send(photo).unwrap()));
                         asked = Some((Instant::now(), f.timestamp_ns));
                     }
                 }
@@ -231,9 +273,12 @@ fn photos_beside_a_stream() {
             };
             let (at, shown) = asked.unwrap();
             println!(
-                "{name} photo {round}: {}x{} after {} ms, {} ms from the last picture, longest gap {} ms, {:.0} us x{:.2}",
+                "{name} photo {round}: {:?} of {}, {}x{} (enlarged: {}) after {} ms, {} ms from the last picture, longest gap {} ms, {:.0} us x{:.2}",
+                photo.kind,
+                photo.frames,
                 photo.format.width,
                 photo.format.height,
+                photo.enlarged,
                 at.elapsed().as_millis(),
                 (photo.timestamp_ns - shown) / 1_000_000,
                 longest / 1_000_000,

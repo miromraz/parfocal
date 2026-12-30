@@ -33,9 +33,9 @@ const ONE_PLANE: [u32; 2] = [abi::V4L2_BUF_TYPE_VIDEO_OUTPUT, abi::V4L2_BUF_TYPE
 
 impl Converter {
     /// `input` asks for a format, except for its size in bytes. `None` keeps what the driver
-    /// starts with, and `FourCc(0)` and a stride of 0 leave those to it. Returns the formats
-    /// of the input and the output, too.
-    pub fn open(path: &Path, input: Option<PixelFormat>) -> Result<(Self, [Planes; 2])> {
+    /// starts with, and `FourCc(0)` and a stride of 0 leave those to it. `output` is the same for
+    /// the other side, for a device whose job depends on it. Returns the formats of both, too.
+    pub fn open(path: &Path, input: Option<PixelFormat>, output: Option<PixelFormat>) -> Result<(Self, [Planes; 2])> {
         let file = open_rw(path)?;
         let mut caps = abi::v4l2_capability::default();
         // SAFETY: the request takes a v4l2_capability, which holds no pointers.
@@ -88,7 +88,7 @@ impl Converter {
             })
         };
         // The size of the input decides that of the output.
-        let formats = [format(sides[0], input)?, format(sides[1], None)?];
+        let formats = [format(sides[0], input)?, format(sides[1], output)?];
         let planes = [formats[0].sizes.len(), formats[1].sizes.len()];
         Ok((Self { file, planes, sides, busy: false }, formats))
     }
