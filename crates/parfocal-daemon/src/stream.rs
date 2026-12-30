@@ -1202,6 +1202,7 @@ impl<C: HardwareIspBackend, I: SoftIsp<Error = io::Error> + Send + 'static> Runn
         for frame in bad.into_iter().chain(hidden).chain(self.waiting.drain(..skip)) {
             requeue(capture, &frame)?;
         }
+        let mut last = None;
         for frame in self.waiting.drain(..room.min(self.waiting.len())) {
             let output = self.free[0];
             let used = started.control.processing(frame.sequence);
@@ -1219,11 +1220,12 @@ impl<C: HardwareIspBackend, I: SoftIsp<Error = io::Error> + Send + 'static> Runn
             isp.submit(frame.sequence, frame.index, output, &params)?;
             self.free.pop_front();
             self.processing.push_back(Submitted { frame, output, since: Instant::now(), used });
+            last = Some(frame);
         }
         // This takes about as long as the GPU does for the same frame, so do it meanwhile. `collect`
         // gives the buffer back.
-        if let (Some(session), Some(newest)) = (session, good[skip..].last()) {
-            session.look(newest, capture);
+        if let (Some(session), Some(newest)) = (session, last) {
+            session.look(&newest, capture);
         }
         self.collect(finished)
     }

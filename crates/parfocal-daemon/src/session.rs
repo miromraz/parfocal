@@ -432,8 +432,10 @@ mod tests {
         });
         let service = |faces| ControlService {
             readout: (4624, 3468),
+            fps: None,
             exposure: exposure.clone(),
             exposure_video: None,
+            exposure_uhd: None,
             focus: Some(FocusSocket { socket: socket.clone(), video: None, start: (365, 251) }),
             shading: None,
             faces: Some(faces),
@@ -455,7 +457,7 @@ mod tests {
         let mut control = ControlLoop::new(range, Some(&tuning), (33.3e6, 66.6e6), None).unwrap();
         let services = [service(faces)];
         let mut session =
-            Session::open("test", &services, (4624, 3468), range.line_ns, false, &mut control, None).unwrap();
+            Session::open("test", &services, (4624, 3468), range.line_ns, None, &mut control, None).unwrap();
         assert!(session.focus.is_some());
         let format = output_format(1440, 1080, NV12).unwrap();
         // A missing service changes nothing.
