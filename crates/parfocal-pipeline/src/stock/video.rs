@@ -247,6 +247,13 @@ pub(super) fn coloured_edges(tree: &Tree, gain: f64, controls: &mut Controls, st
     Ok(())
 }
 
+/// Turn the stage for grain off.
+pub fn without_grain(controls: &mut Controls) {
+    for (_, stages) in controls.iter_mut().filter(|(id, _)| *id == STAGES) {
+        stages[1] &= !(GRAIN >> 8) as u8;
+    }
+}
+
 /// A control that the tuning has as it is, in `N` numbers.
 fn given<const N: usize>(tree: &Tree, name: &str) -> Result<Vec<u8>> {
     let numbers: [f64; N] = exactly(tree.get(name)?.numbers()?, "a fixed control has a wrong size")?;
@@ -266,6 +273,13 @@ mod tests {
         },
         *,
     };
+
+    #[test]
+    fn grain_is_the_only_stage_that_goes() {
+        let mut controls = vec![(GRA, vec![7; 4]), (STAGES, bytes(&[ALL_STAGES | GRAIN | EDGES]))];
+        without_grain(&mut controls);
+        assert_eq!(controls, [(GRA, vec![7; 4]), (STAGES, bytes(&[ALL_STAGES | EDGES]))]);
+    }
 
     #[test]
     #[ignore = "needs recordings, see the module stock"]

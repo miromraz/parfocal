@@ -7,7 +7,7 @@
 use crate::{
     stock::{
         motion::smaller,
-        video::{Video, PASSES, TF_RESET},
+        video::{without_grain, Video, PASSES, TF_RESET},
         Shot, Tree,
     },
     Error, Result,
@@ -333,6 +333,11 @@ impl Ipe {
         let mut controls = self.settings.controls(frame.sequence.wrapping_add(1), shot, vectors.as_deref())?;
         if vectors.is_none() {
             controls.push((TF_RESET, vec![0; 4]));
+        }
+        if !self.program.simple() {
+            // The driver refuses frames with grain in these programs. Stock has some in the
+            // videos of the Galaxy A52's ultra-wide camera.
+            without_grain(&mut controls);
         }
         let controls: Vec<_> = controls.iter().map(|(id, data)| (*id, &data[..])).collect();
         self.processor.set_controls(&controls)?;
