@@ -28,6 +28,11 @@ const PHASE: u32 = 2 | 4;
 const CONTINUOUS: u32 = mode(1, 2);
 const SEARCH: u32 = mode(0, 0);
 const REST: u32 = mode(0, 7);
+/// Stock Android asks this often before the first statistics are there. Without that, the
+/// lens starts two frames later.
+const EARLY: usize = 3;
+/// Bytes of the contrast windows in a request.
+const CONTRAST_SIZE: usize = WINDOWS * (4 * 8 + 2 * 4);
 
 const fn mode(mode: u32, command: u32) -> u32 {
     0x100 | (mode << 4) | (command << 12)
@@ -100,10 +105,10 @@ impl FocusService {
         })
     }
 
-    /// Search on request only, or all the time.
+    /// Search on request only, or all the time. A request can come first.
     pub fn set_once(&mut self, once: bool) {
         if mem::replace(&mut self.once, once) != once {
-            (self.wanted, self.search) = (false, None);
+            self.search = None;
         }
     }
 
@@ -121,6 +126,16 @@ impl FocusService {
         if mem::replace(&mut self.view, view) != view {
             self.watch = Watch::default();
             self.wire.send([&b"A3C2"[..], &view.map(u32::to_le_bytes).concat()].concat(), 0);
+        }
+    }
+
+    /// Begin a stream, before its first frame. `shot` is how that will be taken.
+    pub fn begin(&mut self, shot: &Shot) {
+        for _ in 0..EARLY {
+            self.sequence += 1;
+            let mut request = head(self.sequence, if self.once { REST } else { CONTINUOUS }, self.position, shot);
+            request.resize(request.len() + CONTRAST_SIZE, 0);
+            self.wire.send(request, ANSWER);
         }
     }
 
@@ -157,7 +172,8 @@ impl FocusService {
     pub fn receive(&mut self) -> io::Result<Option<Move>> {
         let Some(answer) = self.wire.receive()? else { return Ok(None) };
         let fields = Fields(&answer);
-        if &answer[..4] != b"A3S1" || fields.long(4) != 0 || fields.long(8) != self.sequence {
+        let expected = self.sequence - self.wire.waiting as u32;
+        if &answer[..4] != b"A3S1" || fields.long(4) != 0 || fields.long(8) != expected {
             return Err(unknown("answer"));
         }
         let (position, code) = (fields.long(12) as i32, fields.long(16) as i32);
@@ -503,14 +519,53 @@ mod tests {
             let got = wait(&mut service);
             assert_eq!((got.lens, got.state), (Some(lens), state));
         }
-        // An app wants to search by itself.
-        service.set_once(true);
+        // An app wants to search by itself. Both reach us together, in this order.
         service.trigger();
+        service.set_once(true);
         for state in [FocusState::Scanning, FocusState::Focused] {
             service.submit(&shot(), &statistics(77), None).unwrap();
             assert_eq!(wait(&mut service).state, state);
         }
         server.join().unwrap();
+    }
+
+    /// PARFOCAL_FOCUS_SERVICE is the socket. PARFOCAL_FOCUS_RECORDING is a directory with a line
+    /// in `frames.txt` for each frame: number, light index, gain, frames per second, exposure in
+    /// nanoseconds, brightness and stock's lens position. `N.qcis` are the statistics, `N.y10p`
+    /// the phase images.
+    #[test]
+    #[ignore = "needs a recording and the service that decided on it"]
+    fn the_lens_goes_where_it_went_in_the_recording() {
+        let path = |name: &str| std::path::PathBuf::from(std::env::var_os(name).unwrap());
+        let recording = path("PARFOCAL_FOCUS_RECORDING");
+        let mut service = FocusService::connect(&path("PARFOCAL_FOCUS_SERVICE"), (0, 1023), (365, 251)).unwrap();
+        let (mut same, mut all) = (0, 0);
+        service.begin(&shot());
+        while service.busy() {
+            assert_eq!(wait(&mut service).lens, Some(251));
+        }
+        for line in std::fs::read_to_string(recording.join("frames.txt")).unwrap().lines() {
+            let v: Vec<f64> = line.split_whitespace().map(|v| v.parse().unwrap()).collect();
+            let mut shot = Shot { frame_ns: 1e9 / v[3], height: 3468, ..shot() };
+            (shot.decision.light.lux, shot.decision.gain, shot.decision.exposure_ns) =
+                (v[1] as f32, v[2] as f32, v[4] as u64);
+            let statistics = std::fs::read(recording.join(format!("{}.qcis", v[0]))).unwrap();
+            let phase = std::fs::read(recording.join(format!("{}.y10p", v[0]))).ok();
+            let brightness = f32::from_le_bytes(head(0, 0, 0, &shot)[32..36].try_into().unwrap());
+            let phase = phase.map(|data| PhaseFrame { stride: 592, data });
+            let seen = phase.is_some();
+            service.submit(&shot, &statistics, phase).unwrap();
+            wait(&mut service);
+            println!(
+                "{}: phase image {seen}, brightness {brightness:.3} for {:.3}, lens {} for {}",
+                v[0], v[5], service.position, v[6]
+            );
+            if v[6] >= 0.0 {
+                (same, all) = (same + usize::from(f64::from(service.position) == v[6]), all + 1);
+            }
+        }
+        println!("{same} of {all} lens positions as recorded");
+        assert!(all > 0 && same == all);
     }
 
     #[test]

@@ -76,6 +76,8 @@ impl Session {
                     connected.set_once(true);
                     connected.trigger();
                 }
+                let frame_ns = f64::from(decision.frame_lines) * line_ns;
+                connected.begin(&Shot { decision, frame_ns, height: readout.1 });
                 focus = Some(connected);
             }
         }
@@ -144,7 +146,7 @@ impl Session {
         let zoomed = shown.width < whole.width && shown.height < whole.height;
         focus.look(if zoomed { shown } else { whole }, meter);
         focus.set_once(control.manual().focus_once);
-        if let Some(moved) = focus.receive()? {
+        while let Some(moved) = focus.receive()? {
             control.follow_focus(moved.lens, moved.state);
             self.windows = Some(moved.windows);
         }

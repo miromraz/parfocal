@@ -5,7 +5,7 @@
 //! `WIDTHxHEIGHT` or `photo` for the largest.
 
 use parfocal_3a::Tuning;
-use parfocal_daemon::{largest, output_modes, CameraStream, Mode, SharedDevice, SoftIspCamera, StockTuning};
+use parfocal_daemon::{largest, output_modes, CameraStream, Controls, Mode, SharedDevice, SoftIspCamera, StockTuning};
 use parfocal_discovery::{MediaGraph, Profiles, Roots};
 use parfocal_pipeline::camss;
 use parfocal_v4l2::MediaDevice;
@@ -190,6 +190,54 @@ fn photo_after_the_viewfinder() {
         println!("{name}: {before:?}\n  then {after:?}\n  light x{:.2}", light(&after) / light(&before));
         assert_eq!(before.focus, after.focus);
     }
+}
+
+/// What an app asks for changes the picture, and goes away again.
+#[test]
+#[ignore = "needs a phone with Qualcomm CAMSS and Vulkan"]
+fn controls_change_the_picture() {
+    let (name, mut camera, sizes) = cameras().into_iter().find(|c| c.0 == "Main Camera").unwrap();
+    camera.start(output_modes(&sizes)[0]).unwrap();
+    let mut after = |what: &str, controls: Controls, focus: bool| {
+        camera.control(controls, focus);
+        let (begin, mut seen, mut luma) = (Instant::now(), 0, 0.0);
+        while seen < 45 {
+            assert!(begin.elapsed() < Duration::from_secs(10), "{name}: only {seen} frames");
+            for f in camera.process().unwrap() {
+                // SAFETY: the picture is finished and its buffer was not released.
+                let picture = unsafe { camera.buffers()[f.buffer as usize].map() }.unwrap();
+                let samples = picture[..picture.len() * 2 / 3].iter().step_by(997);
+                luma = samples.clone().map(|&v| f64::from(v)).sum::<f64>() / samples.len() as f64;
+                seen += 1;
+                drop(picture);
+                camera.release(f.buffer).unwrap();
+            }
+            sleep(Duration::from_millis(1));
+        }
+        let s = camera.status().unwrap();
+        let light = s.exposure_us * f64::from(s.gain);
+        println!(
+            "{what}: {:.0} us x{:.2}, light {light:.0}, luma {luma:.1}, lens {:?} {:?}",
+            s.exposure_us, s.gain, s.focus, s.focus_state
+        );
+        (light, s)
+    };
+    let automatic = after("automatic", Controls::default(), false).0;
+    let bright = after("+1 stop", Controls { exposure_compensation: 1.0, ..Default::default() }, false).0;
+    let dark = after("-1 stop", Controls { exposure_compensation: -1.0, ..Default::default() }, false).0;
+    assert!(dark < automatic && automatic < bright, "{dark} {automatic} {bright}");
+    after("automatic", Controls::default(), false);
+    let locked = Controls { lock_time: true, lock_gain: true, ..Default::default() };
+    after("locked", locked, false);
+    let spot = Some([0.4, 0.4, 0.2, 0.2]);
+    let tapped = after("tap", Controls { window: spot, focus_once: true, ..Default::default() }, true).1;
+    assert_ne!(tapped.focus_state, Some(parfocal_3a::FocusState::Scanning));
+    after("zoom", Controls { crop: Some([0.25, 0.25, 0.5, 0.5]), ..Default::default() }, false);
+    let manual = Controls { exposure_us: Some(10_000), gain: Some(16.0), ..Default::default() };
+    let s = after("manual", manual, false).1;
+    assert!((s.exposure_us - 10_000.0).abs() < 20.0 && (s.gain / 16.0 - 1.0).abs() < 0.05, "{s:?}");
+    after("automatic", Controls::default(), false);
+    camera.stop();
 }
 
 /// Closing a camera that still starts returns at once, and the next camera gets the

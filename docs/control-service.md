@@ -109,6 +109,9 @@ The answer is `A3S1`, 288 bytes:
 `A3C2` has no answer: 9 × `u32`, namely left, top, width and height of what is shown, the same
 for what should be sharp, and 1 if the second part is valid. Both are in pixels of the readout.
 
+Before the first frame, parfocal sends three requests without contrast windows and without a
+phase image, as stock Android does. Without them the lens starts to move two frames later.
+
 The driver's code is not limited by the service. parfocal keeps it inside `lens_range` of the
 profile and reports the position where the lens really is. `start` in the profile is the pair of
 position and code that a new session begins with.
