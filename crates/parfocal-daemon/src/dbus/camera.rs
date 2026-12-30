@@ -221,14 +221,15 @@ impl Camera {
     #[zbus(signal)]
     pub async fn failed(emitter: &SignalEmitter<'_>, reason: &str) -> zbus::Result<()>;
 
-    /// Show only this part, which is digital zoom, until the stream ends. Four zeros end it.
+    /// Show only this part, which is digital zoom. It ends with four zeros, or when the stream
+    /// was off for two seconds.
     fn show(&self, left: f64, top: f64, width: f64, height: f64) -> fdo::Result<()> {
         let part = part([left, top, width, height])?;
         self.requests.send(Command::Show(self.id().into(), self.incarnation, part))
     }
 
-    /// Focus on this part of the whole picture and measure the light there until the stream
-    /// ends. Four zeros end it.
+    /// Focus on this part of the whole picture and measure the light there. It ends
+    /// like `Show`.
     fn focus_on(&self, left: f64, top: f64, width: f64, height: f64) -> fdo::Result<()> {
         let part = part([left, top, width, height])?;
         self.requests.send(Command::FocusOn(self.id().into(), self.incarnation, part))

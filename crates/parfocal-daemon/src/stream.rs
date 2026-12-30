@@ -130,7 +130,7 @@ pub struct SoftIspCamera {
     tuning: Option<Tuning>,
     manual: Manual,
     controls: Controls,
-    /// The part to show and the one to focus on that came over D-Bus, until the stream ends.
+    /// The part to show and the one to focus on that came over D-Bus.
     chosen: (Option<Part>, Option<Part>),
     /// The largest raw size, which gives the shape of the coordinates in `controls`.
     area: (u32, u32),
@@ -144,8 +144,11 @@ pub struct SoftIspCamera {
     manual_exposure: bool,
     /// A focus request that came while no control loop was there.
     focus_wanted: bool,
-    /// Keep raw frames for photos until the stream ends.
+    /// Keep raw frames for photos.
     photos_wanted: bool,
+    /// Until when `chosen` and `photos_wanted` count. PipeWire can end and start a stream while
+    /// it negotiates, and an app does it between two pictures.
+    expires: Option<Instant>,
     running: Option<Running>,
     /// Waits for a start that was cancelled, and closes the hardware after it.
     leaving: Option<JoinHandle<()>>,
@@ -166,6 +169,8 @@ struct Running<C = CamssBackend, I = VulkanIsp> {
     /// Frames in the ISP, oldest first.
     processing: VecDeque<Submitted>,
     photos: Photos,
+    /// Buffers for raw frames that were asked for.
+    raws: u32,
     /// How the last finished frame was taken.
     used: Option<Processing>,
     last_frame: Instant,
@@ -230,6 +235,7 @@ impl SoftIspCamera {
             manual_exposure: false,
             focus_wanted: false,
             photos_wanted: false,
+            expires: None,
             running: None,
             leaving: None,
         }
@@ -257,15 +263,16 @@ impl SoftIspCamera {
         Controls { crop: crop.or(self.controls.crop), window: window.or(self.controls.window), ..self.controls }
     }
 
-    /// Show this part of the picture until the stream ends, or what the app asks for.
+    /// Show this part of the picture, or with `None` what the app asks for.
     pub fn show(&mut self, part: Option<Part>) {
         self.chosen.0 = part;
+        self.expires = None;
         if let Err(e) = self.aim() {
             eprintln!("{}: zoom: {e}", self.camera.id);
         }
     }
 
-    /// Focus on this part of the picture and measure the light there until the stream ends.
+    /// Focus on this part of the picture and measure the light there.
     pub fn focus_on(&mut self, part: Option<Part>) {
         self.chosen.1 = part;
         self.set_manual(self.manual);
@@ -303,11 +310,22 @@ impl SoftIspCamera {
 
     /// Get raw frames for photos beside the stream, or beside the next one.
     pub fn prepare_photos(&mut self) -> io::Result<()> {
-        let already = mem::replace(&mut self.photos_wanted, true);
-        if already || self.running.is_none() {
-            return Ok(());
+        self.photos_wanted = true;
+        self.expires = None;
+        // While a start goes on, `process` does this after it.
+        if self.running.as_ref().is_some_and(|r| r.parts.is_some() && r.raws != self.raws()) {
+            self.restart()?;
         }
-        self.restart()
+        Ok(())
+    }
+
+    /// How many buffers for raw frames the stream should have.
+    fn raws(&self) -> u32 {
+        if self.photos_wanted && self.stock.photos.is_some() {
+            RAWS
+        } else {
+            0
+        }
     }
 
     /// Take a photo of this moment while the stream goes on.
@@ -346,6 +364,9 @@ impl SoftIspCamera {
             if mem::take(&mut self.focus_wanted) {
                 r.control(ControlLoop::trigger_focus);
             }
+            if self.photos_wanted {
+                self.prepare_photos()?;
+            }
         }
         let Some(r) = &mut self.running else { return Ok(vec![]) };
         let mut finished = vec![];
@@ -381,6 +402,7 @@ impl SoftIspCamera {
             r.photos.forget_frames();
             r.used = None;
             let job = self.job(r.mode, r.cancelled.clone());
+            r.raws = job.raws;
             r.worker = Some(thread::Builder::new().name("parfocal-start".into()).spawn(move || {
                 capture.teardown().map_err(io::Error::other)?;
                 job.run(isp, capture)
@@ -422,7 +444,7 @@ impl SoftIspCamera {
             mode,
             hardware: hardware.filter(|_| self.processor),
             stock,
-            raws: if self.photos_wanted && self.stock.photos.is_some() { RAWS } else { 0 },
+            raws: self.raws(),
             cancelled,
         }
     }
@@ -487,9 +509,7 @@ impl Job {
                 return Err(e);
             }
             if hardware.is_some() && e.kind() == io::ErrorKind::Unsupported {
-                if matches!(hardware, Some(StreamUse::Photo { .. })) {
-                    eprintln!("{}: {e}, the GPU makes the photos", self.camera.id);
-                }
+                eprintln!("{}: {e}, the GPU makes the pictures", self.camera.id);
                 hardware = None;
                 continue;
             }
@@ -870,10 +890,14 @@ impl CameraStream for SoftIspCamera {
             let automatic = self.reached.filter(|_| !self.manual_exposure);
             self.reached = automatic.map(|(r, line_ns)| (r.exposure.into(), line_ns));
         }
+        if self.expires.take().is_some_and(|at| at < Instant::now()) {
+            (self.chosen, self.photos_wanted) = ((None, None), false);
+        }
         let mut isp = VulkanIsp::new()?;
         let outputs = isp.allocate_output(OUTPUT_BUFFERS, mode.format)?;
         let cancelled = Arc::<AtomicBool>::default();
         let (backend, job) = (CamssBackend::new(self.device.get()?), self.job(mode, cancelled.clone()));
+        let raws = job.raws;
         let leaving = self.leaving.take();
         let worker = thread::Builder::new().name("parfocal-start".into()).spawn(move || {
             if let Some(previous) = leaving {
@@ -890,6 +914,7 @@ impl CameraStream for SoftIspCamera {
             outputs,
             processing: VecDeque::new(),
             photos: Photos::new(self.stock.photos.clone()),
+            raws,
             used: None,
             last_frame: Instant::now(),
             restarts: 0,
@@ -926,9 +951,9 @@ impl CameraStream for SoftIspCamera {
 
     fn stop(&mut self) {
         let Some(mut r) = self.running.take() else { return };
-        (self.stopped, self.focus_wanted, self.photos_wanted) = (Some(Instant::now()), false, false);
+        (self.stopped, self.focus_wanted) = (Some(Instant::now()), false);
+        self.expires = Some(Instant::now() + SAME_APP);
         let used = self.wanted();
-        self.chosen = (None, None);
         self.manual_exposure = used.exposure_us.is_some() || used.gain.is_some();
         r.cancelled.store(true, Ordering::Relaxed);
         if let Some(worker) = r.worker.take() {
@@ -1245,6 +1270,7 @@ mod tests {
             free: (0..OUTPUT_BUFFERS).collect(),
             processing: VecDeque::new(),
             photos: Photos::default(),
+            raws: 0,
             used: None,
             last_frame: Instant::now(),
             restarts: 0,

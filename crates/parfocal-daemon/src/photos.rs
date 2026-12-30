@@ -4,6 +4,7 @@
 use crate::stream::isp_settings;
 use parfocal_3a::{Processing, Tuning};
 use parfocal_pipeline::{camss::Developer, HardwareIspBackend};
+use parfocal_softisp::output_format;
 use parfocal_v4l2::{DmaBuf, Frame, PixelFormat, Rect};
 use std::{
     collections::VecDeque,
@@ -23,6 +24,7 @@ const CAPTURING: usize = 3;
 pub struct Photo {
     /// Ordinary memory, which programs can read like a file.
     pub picture: OwnedFd,
+    /// Without padding.
     pub format: PixelFormat,
     /// The part that the stream showed.
     pub shown: Rect,
@@ -114,8 +116,8 @@ impl Photos {
             let format = developer.format();
             let picture = developer.make(&[(&buffer, settings)]).map_err(io::Error::other)?;
             Ok(Photo {
-                picture: copy(picture, format.size as usize)?,
-                format,
+                picture: copy(picture, format)?,
+                format: output_format(format.width, format.height, format.fourcc)?,
                 shown,
                 exposure_us: f64::from(used.exposure.lines) * line_ns / 1000.0,
                 gain: used.exposure.gain * used.digital_gain,
@@ -136,7 +138,7 @@ impl Photos {
 }
 
 /// Programs cannot `read` a DMA-BUF, and this one is for the next photo.
-fn copy(picture: &DmaBuf, size: usize) -> io::Result<OwnedFd> {
+fn copy(picture: &DmaBuf, format: PixelFormat) -> io::Result<OwnedFd> {
     // SAFETY: static, nul-terminated name. The new descriptor belongs to nobody else.
     let mut file = unsafe {
         match libc::memfd_create(c"parfocal-photo".as_ptr(), libc::MFD_CLOEXEC) {
@@ -145,7 +147,15 @@ fn copy(picture: &DmaBuf, size: usize) -> io::Result<OwnedFd> {
         }
     };
     // SAFETY: the developer is done with it and gets no other work before this returns.
-    file.write_all(unsafe { &picture.map().map_err(io::Error::other)?[..size] })?;
+    let picture = unsafe { picture.map() }.map_err(io::Error::other)?;
+    let (width, stride) = (format.width as usize, format.stride as usize);
+    let lines = picture.chunks_exact(stride).take(format.height as usize * 3 / 2);
+    if width == stride {
+        file.write_all(&picture[..stride * lines.len()])?;
+    } else {
+        // One call for all is much faster than one for each line.
+        file.write_all(&lines.flat_map(|line| &line[..width]).copied().collect::<Vec<_>>())?;
+    }
     file.rewind()?;
     Ok(file.into())
 }

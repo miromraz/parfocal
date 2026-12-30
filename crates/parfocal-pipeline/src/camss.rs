@@ -263,6 +263,9 @@ impl CamssBackend {
             let pixels = route.iter().rev().nth(1).filter(|_| output == Output::Processed && self.keep_raw > 0);
             let beside = pixels.and_then(|link| raws::links(graph, link));
             let beside = beside.filter(|links| !links.iter().any(|l| in_use.contains(&l.sink.entity)));
+            if pixels.is_some() && beside.is_none() {
+                eprintln!("{}: no free path for raw frames beside the pictures", camera.id);
+            }
             let sinks = route.iter().chain(beside.iter().flatten()).map(|l| l.sink.entity);
             let entities: Vec<u32> = [camera.sensor].into_iter().chain(sinks).collect();
             in_use.extend(&entities);

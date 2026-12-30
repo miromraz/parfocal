@@ -16,14 +16,14 @@ pub(super) struct Photos {
 
 #[zbus::interface(name = "local.parfocal.Parfocal1.Photos")]
 impl Photos {
-    /// Keep raw frames ready, until the stream ends or for the next one if none runs. They
+    /// Keep raw frames ready, for the next stream if none runs, until it was off for two seconds. They
     /// take about 100 MB. Without this, the first photo restarts the stream.
     fn prepare(&self) -> fdo::Result<()> {
         self.requests.send(Command::Prepare(self.id.clone(), self.incarnation))
     }
 
-    /// Take a photo of this moment while the stream goes on. Returns NV12 data and facts about
-    /// it. There are no options yet.
+    /// Take a photo of this moment while the stream goes on. Returns NV12 data without
+    /// padding and facts about it. There are no options yet.
     async fn take(
         &self,
         options: HashMap<String, Value<'_>>,
@@ -45,7 +45,6 @@ impl Photos {
         let facts = HashMap::from([
             ("Width", format.width.into()),
             ("Height", format.height.into()),
-            ("Stride", format.stride.into()),
             ("Shown", (shown.left, shown.top, shown.width, shown.height).into()),
             ("ExposureTime", exposure_us.into()),
             ("Gain", f64::from(gain).into()),

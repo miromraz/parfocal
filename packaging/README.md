@@ -113,6 +113,26 @@ last value. Clear both to resume automatic exposure with compensation.
 Call `TriggerAutofocus()` on an active camera with a movable lens in automatic
 focus mode.
 
+Some apps cannot pass zoom and focus through PipeWire. `Show(dddd)` shows only
+a part of the picture, given as left, top, width and height between 0 and 1.
+`FocusOn(dddd)` focuses there and measures the light there. Four zeros end
+either. Both can come before the stream and are forgotten once it was off for
+two seconds.
+
+## Photos beside a stream
+
+Cameras also implement `local.parfocal.Parfocal1.Photos`.
+`Take(a{sv} options) → (h, a{sv})` returns a photo of this moment with all that
+the sensor sees, while the stream goes on. The descriptor is a file with NV12
+data without padding. The facts are `Width`, `Height`, `Shown` (the part that
+the stream shows, in pixels), `ExposureTime`, `Gain`, `Frames` and `Timestamp`.
+There are no options yet, and an unknown one is an error. `Prepare()` keeps raw
+frames ready for it, which takes about 100 MB. Without that, the first photo
+restarts the stream.
+
+This needs hardware that processes the stream and photos, and the
+manufacturer's tuning. Other streams answer `NotSupported`.
+
 The root has two writable properties.
 
 * `DefaultCamera` (s) holds a camera Id or the empty string for no preference.
