@@ -4,7 +4,7 @@ use super::{
     ltm::Ltm13,
     maths::{blend_rows, require},
     tf::{tf10, TfJob, ON},
-    video::{bytes, common, Controls, INPUT_ICA, STAGES, TF_PARAMS, TF_REFINEMENT, TF_REGS},
+    video::{bytes, coloured_edges, common, Controls, INPUT_ICA, STAGES, TF_PARAMS, TF_REFINEMENT, TF_REGS},
     Picture, Refused, Result, Shot, Tree,
 };
 
@@ -14,13 +14,13 @@ const REQUEST: u32 = 1;
 /// In `STAGES`.
 const TF_STAGE: u32 = 1 << 7;
 
-/// `picture` is the processor's input, which has all four sizes.
+/// `picture` is the processor's input: all four sizes, or only the full one for the Pixel 4a.
 pub fn still(tree: &Tree, shot: &Shot, picture: Picture) -> Result<Controls> {
     still_of(tree, shot, picture, REQUEST)
 }
 
 fn still_of(tree: &Tree, shot: &Shot, picture: Picture, request: u32) -> Result<Controls> {
-    require(picture.passes == 4, "a photo needs four sizes")?;
+    require(matches!(picture.passes, 1 | 4), "a photo needs one size or four")?;
     let tree = tree.get("still")?;
     let Shot { gain, lux, contrast, .. } = *shot;
 
@@ -35,6 +35,7 @@ fn still_of(tree: &Tree, shot: &Shot, picture: Picture, request: u32) -> Result<
     let mut controls = common(tree, shot, picture, request, grain(tree.get("gra")?, gain, request)?, &time, &tones)?;
     controls.push((INPUT_ICA, bytes(&input_filter())));
     let mut stages = tree.get("stages")?.number()? as u32;
+    coloured_edges(tree, gain, &mut controls, &mut stages)?;
     // Without any strength the filter turns itself off, and then the driver wants no settings.
     if time.iq[ON] == 0 {
         controls.retain(|(id, _)| ![TF_PARAMS, TF_REGS, TF_REFINEMENT].contains(id));
@@ -82,7 +83,7 @@ pub(super) fn grain(tuning: &Tree, gain: f64, request: u32) -> Result<Vec<u8>> {
 
 /// How the processor reads its input: no margin, 8 bits, and the weights of the Catmull-Rom
 /// filter between two pixels, in 1/4096 for each 1/32 of the way.
-fn input_filter() -> Vec<u32> {
+pub(super) fn input_filter() -> Vec<u32> {
     const OUTER: fn(f64) -> f64 = |t| -0.5 * t.powi(3) + t.powi(2) - 0.5 * t;
     const NEAR: fn(f64) -> f64 = |t| 1.5 * t.powi(3) - 2.5 * t.powi(2) + 1.0;
     const FAR: fn(f64) -> f64 = |t| -1.5 * t.powi(3) + 2.0 * t.powi(2) + 0.5 * t;
@@ -106,7 +107,16 @@ mod tests {
         check("still", || {
             |tree, input| {
                 let [gain, lux, temperature_k, contrast, width, height, whole] = input.try_into().unwrap();
-                let shot = Shot { gain, lux, temperature_k, contrast, digital_gain: 1.0, white_balance: [1.0; 3] };
+                let shot = Shot {
+                    gain,
+                    lux,
+                    temperature_k,
+                    contrast,
+                    digital_gain: 1.0,
+                    white_balance: [1.0; 3],
+                    matrix: None,
+                    tones: None,
+                };
                 let picture = Picture { width: width as u32, height: height as u32, passes: 4 };
                 let mut results = vec![];
                 for (id, data) in still(tree, &shot, picture)? {
@@ -132,7 +142,16 @@ mod tests {
         stock("still", || {
             |tree, input| {
                 let [gain, lux, temperature_k, contrast, width, height, request] = input.try_into().unwrap();
-                let shot = Shot { gain, lux, temperature_k, contrast, digital_gain: 1.0, white_balance: [1.0; 3] };
+                let shot = Shot {
+                    gain,
+                    lux,
+                    temperature_k,
+                    contrast,
+                    digital_gain: 1.0,
+                    white_balance: [1.0; 3],
+                    matrix: None,
+                    tones: None,
+                };
                 let picture = Picture { width: width as u32, height: height as u32, passes: 4 };
                 still_of(tree, &shot, picture, request as u32)
             }
@@ -148,6 +167,8 @@ mod tests {
             contrast: 1.0,
             digital_gain: 1.0,
             white_balance: [1.0; 3],
+            matrix: None,
+            tones: None,
         };
         let picture = Picture { width: 4624, height: 3468, passes: 4 };
         assert!(still(&Tree::Nothing, &shot, picture).is_err());

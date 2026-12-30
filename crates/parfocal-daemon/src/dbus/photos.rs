@@ -1,11 +1,16 @@
 use super::{Command, Requests};
-use crate::{Photo, Size};
+use crate::{Photo, RawFrame, RawFrames, Size};
 use parfocal_pipeline::{choice::Wish, developer::Kind};
 use std::{collections::HashMap, io};
 use zbus::{
     fdo,
     zvariant::{Fd, Value},
 };
+
+/// Most raw frames that a program can borrow at once.
+const MOST: u32 = 16;
+
+type Facts = HashMap<&'static str, Value<'static>>;
 
 /// Apart from the camera's other controls, because an object that waits for a photo cannot
 /// change its properties.
@@ -21,29 +26,39 @@ impl Photos {
     /// take about 200 MB. Without this, the first photo restarts the stream.
     ///
     /// The option `Mode` chooses the kind of the photos: `auto`, `hdr` for high dynamic range,
-    /// `plain` for none of it, or `night`, which takes 100 MB more.
+    /// `plain` for none of it, or `night`, which takes 100 MB more. The option `Raws` (a number up
+    /// to 16) makes room for so many raw frames that `Borrow` can lend.
     fn prepare(&self, options: HashMap<String, Value<'_>>) -> fdo::Result<()> {
-        let mut mode = Wish::Automatic;
+        let (mut mode, mut raws) = (Wish::Automatic, 0);
         for (name, value) in &options {
-            mode = match (&name[..], value.downcast_ref::<&str>()) {
-                ("Mode", Ok("auto")) => Wish::Automatic,
-                ("Mode", Ok("hdr")) => Wish::HighDynamicRange,
-                ("Mode", Ok("plain")) => Wish::Plain,
-                ("Mode", Ok("night")) => Wish::Night,
+            match (&name[..], value) {
+                ("Mode", Value::Str(kind)) if kind == "auto" => mode = Wish::Automatic,
+                ("Mode", Value::Str(kind)) if kind == "hdr" => mode = Wish::HighDynamicRange,
+                ("Mode", Value::Str(kind)) if kind == "plain" => mode = Wish::Plain,
+                ("Mode", Value::Str(kind)) if kind == "night" => mode = Wish::Night,
+                ("Raws", Value::U32(count @ ..=MOST)) => raws = *count,
                 _ => return Err(fdo::Error::InvalidArgs(format!("unknown option {name}: {value}"))),
             };
         }
-        self.requests.send(Command::Prepare(self.id.clone(), self.incarnation, mode))
+        self.requests.send(Command::Prepare(self.id.clone(), self.incarnation, mode, raws))
+    }
+
+    /// Lend up to `count` of the newest raw frames, oldest first, to a program that makes photos
+    /// of its own. `Prepare` with `Raws` has to come first. The first descriptor is the loan:
+    /// the sensor gets the buffers back when it is closed. The others are DMA-BUFs.
+    async fn borrow(&self, count: u32) -> fdo::Result<(Fd<'static>, Vec<(Fd<'static>, Facts)>)> {
+        let (tx, rx) = async_channel::bounded(1);
+        let reply = Box::new(move |raws| drop(tx.try_send(raws)));
+        self.requests.send(Command::Raws(self.id.clone(), self.incarnation, count.clamp(1, MOST), reply))?;
+        let RawFrames { frames, lease } = rx.recv().await.unwrap_or_else(|_| Err(gone())).map_err(failure)?;
+        Ok((lease.into(), frames.into_iter().map(lent).collect()))
     }
 
     /// Take a photo of this moment while the stream goes on. Returns NV12 data without
     /// padding and facts about it. With the option `Full` (a boolean), it has all pixels of a
     /// sensor that has four of them for each colour filter, and the stream pauses. In little
     /// light it is a normal photo that was enlarged, and the fact `Enlarged` is true.
-    async fn take(
-        &self,
-        options: HashMap<String, Value<'_>>,
-    ) -> fdo::Result<(Fd<'static>, HashMap<&'static str, Value<'static>>)> {
+    async fn take(&self, options: HashMap<String, Value<'_>>) -> fdo::Result<(Fd<'static>, Facts)> {
         let mut size = Size::Normal;
         for (name, value) in &options {
             match (&name[..], value) {
@@ -54,14 +69,9 @@ impl Photos {
         let (tx, rx) = async_channel::bounded(1);
         let reply = Box::new(move |photo| drop(tx.try_send(photo)));
         self.requests.send(Command::Photo(self.id.clone(), self.incarnation, size, reply))?;
-        let gone = || io::Error::new(io::ErrorKind::NotConnected, "the stream ended");
         let photo = rx.recv().await.unwrap_or_else(|_| Err(gone()));
         let Photo { picture, format, shown, exposure_us, gain, frames, kind, enlarged, timestamp_ns } =
-            photo.map_err(|e| match e.kind() {
-                io::ErrorKind::Unsupported => fdo::Error::NotSupported(e.to_string()),
-                io::ErrorKind::ResourceBusy => fdo::Error::LimitsExceeded(e.to_string()),
-                _ => fdo::Error::Failed(e.to_string()),
-            })?;
+            photo.map_err(failure)?;
         let facts = HashMap::from([
             ("Width", format.width.into()),
             ("Height", format.height.into()),
@@ -84,4 +94,41 @@ impl Photos {
         ]);
         Ok((picture.into(), facts))
     }
+}
+
+fn gone() -> io::Error {
+    io::Error::new(io::ErrorKind::NotConnected, "the stream ended")
+}
+
+fn failure(e: io::Error) -> fdo::Error {
+    match e.kind() {
+        io::ErrorKind::Unsupported => fdo::Error::NotSupported(e.to_string()),
+        io::ErrorKind::ResourceBusy => fdo::Error::LimitsExceeded(e.to_string()),
+        _ => fdo::Error::Failed(e.to_string()),
+    }
+}
+
+fn lent(frame: RawFrame) -> (Fd<'static>, Facts) {
+    let RawFrame { buffer, format, order, timestamp_ns, readout_ns, used, exposure_us } = frame;
+    let floats = |values: &[f32]| Value::from(values.iter().map(|v| f64::from(*v)).collect::<Vec<_>>());
+    let [red, _, blue] = used.white_balance;
+    let mut facts = HashMap::from([
+        ("Width", format.width.into()),
+        ("Height", format.height.into()),
+        ("Stride", format.stride.into()),
+        ("Format", order.packed().to_string().into()),
+        ("Timestamp", timestamp_ns.into()),
+        ("ReadoutTime", readout_ns.into()),
+        ("ExposureTime", exposure_us.into()),
+        ("Gain", f64::from(used.exposure.gain).into()),
+        ("WhiteBalance", floats(&[red, blue])),
+        ("ColourMatrix", floats(used.colour_matrix.as_flattened())),
+    ]);
+    if let Some(light) = used.light {
+        facts.insert("Temperature", f64::from(light.temperature_k).into());
+        light.matrix.map(|matrix| facts.insert("ColourMatrix", floats(&matrix)));
+        light.notes.map(|notes| facts.insert("Notes", floats(&notes)));
+    }
+    used.focus.map(|focus| facts.insert("FocusPosition", focus.into()));
+    (buffer.into(), facts)
 }

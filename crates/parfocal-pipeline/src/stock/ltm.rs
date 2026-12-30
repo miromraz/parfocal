@@ -44,9 +44,10 @@ impl Ltm13 {
     /// index of the last frame: the effect is weaker while the light changes.
     pub fn calculate(&mut self, entry: &Tree, gamma: &[f64], lux: f64, drc: f64, previous_lux: f64) -> Result<Tables> {
         let reserve = entry.get("reserve")?;
-        for switch in ["ltm_scale_manual_curve_enable", "la_manual_curve_enable"] {
-            require(reserve.get(switch)?.number()? == 1.0, "LTM: automatic curves are not supported")?;
-        }
+        let on = |switch| Ok(reserve.get(switch)?.number()? == 1.0);
+        // The curve that a tuning turns off can be of any kind.
+        let given = on("ltm_scale_manual_curve_enable")? && (on("la_manual_curve_enable")? || !on("la_en")?);
+        require(given, "LTM: automatic curves are not supported")?;
         require(lux.is_finite() && previous_lux.is_finite(), "LTM: the light is not a number")?;
         let mut region = select_region(entry.get("regions")?.items(), lux, drc)?;
         apply_strength(&mut region, (lux as f32 - previous_lux as f32).abs());

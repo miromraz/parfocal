@@ -3,10 +3,10 @@
 use super::{
     anr::anr10,
     asf::asf30,
-    colour::{cc13, cs20, exactly, gamma15, tdl10},
+    colour::{cac22, colour_matrix, cs20, cv12, exactly, gamma15, tdl10},
     ltm::{Ltm13, Tables},
-    motion::{ica2_lut, Motion, Moved},
-    still::grain,
+    motion::{ica2_lut, Motion, Moved, IDENTITY},
+    still::{grain, input_filter},
     tf::{tf10, Tf10, TfJob},
     Picture, Result, Shot, Tree,
 };
@@ -29,6 +29,7 @@ pub(super) const TF_PARAMS: u32 = BASE + 12;
 pub(super) const TF_REGS: u32 = BASE + 13;
 pub(super) const TF_REFINEMENT: u32 = BASE + 14;
 pub const TF_RESET: u32 = BASE + 15;
+const TF_ICA: u32 = BASE + 16;
 pub(super) const INPUT_ICA: u32 = BASE + 17;
 const TDL: u32 = BASE + 18;
 const CS: u32 = BASE + 19;
@@ -38,13 +39,16 @@ const ANR_DC_REGS: u32 = BASE + 22;
 const TF_DC_PARAMS: u32 = BASE + 23;
 const TF_DC_REGS: u32 = BASE + 24;
 const ICA2_LUT: u32 = BASE + 25;
+const CAC: u32 = BASE + 26;
 
 /// Every stage but the one that adds grain, for a tuning that does not say.
 const ALL_STAGES: u32 = 0x3ff;
 /// Sizes of the picture that the program filters: 1/1, 1/4 and 1/16.
-const PASSES: usize = 3;
+pub const PASSES: usize = 3;
 /// The stage that adds grain. Some tunings hide what the noise filters leave behind it.
 const GRAIN: u32 = 1 << 10;
+/// The stage that takes off coloured edges. Not all versions of the processor have it.
+const EDGES: u32 = 1 << 11;
 /// Smaller changes of the light do not count.
 const SAME: f64 = 1e-9;
 
@@ -61,7 +65,7 @@ pub struct Video {
     /// light. It is one more at 60 frames per second, which we do not offer.
     no_past: u32,
     /// What `held` was calculated for, and whether that had a frame to compare with.
-    held_for: Option<([f32; 4], bool)>,
+    held_for: Option<([f32; 4], Option<[f32; 9]>, bool)>,
     held: Controls,
     lux: f64,
     motion: Motion,
@@ -69,12 +73,13 @@ pub struct Video {
 }
 
 impl Video {
-    /// `width` and `height` are the size of the processor's input.
-    pub fn new(tree: Tree, (width, height): (u32, u32)) -> Result<Self> {
+    /// `width` and `height` are the size of the processor's input. `passes` is 1 for a
+    /// program that filters only that, and else `PASSES`.
+    pub fn new(tree: Tree, (width, height): (u32, u32), passes: usize) -> Result<Self> {
         Ok(Self {
             gamma: tree.get("ltm_gamma")?.numbers()?,
             tree,
-            picture: Picture { width, height, passes: PASSES },
+            picture: Picture { width, height, passes },
             frames: 0,
             no_past: 4,
             held_for: None,
@@ -87,12 +92,14 @@ impl Video {
 
     /// The next frame's controls. `id` varies the noise that hides steps between colours.
     /// `vectors` say what moved since the frame before. Without them the filter over time
-    /// has to be reset, as on the first frame.
+    /// has to be reset, as on the first frame. With a single pass their content is not used.
     pub fn controls(&mut self, id: u32, shot: &Shot, vectors: Option<&[u8]>) -> Result<Controls> {
         self.frames += 1;
         let vectors = vectors.filter(|_| self.frames > 1);
-        let video = (self.picture.width, self.picture.height) == (1920, 1088);
-        let moved = self.motion.step(vectors, self.frames, video)?;
+        let moved = match self.picture.passes {
+            1 => Moved { confidence: 256, transform: IDENTITY },
+            _ => self.motion.step(vectors, self.frames, (self.picture.width, self.picture.height))?,
+        };
         self.moved(id, shot, &moved, vectors.is_some())
     }
 
@@ -106,7 +113,7 @@ impl Video {
         // After a failure, start over with the next frame.
         let (steady, steady_grain, before) = match self.held_for.take() {
             // The contrast makes no difference to the grain.
-            Some((old, compared)) => (same(&old), same(&old[..3]), Some(compared)),
+            Some((old, matrix, compared)) => (same(&old) && matrix == shot.matrix, same(&old[..3]), Some(compared)),
             None => (false, false, None),
         };
         if !steady || before != Some(compared) {
@@ -124,10 +131,12 @@ impl Video {
             }
             self.held = new;
         }
-        self.held_for = Some((light, compared));
+        self.held_for = Some((light, shot.matrix, compared));
 
         let mut controls = self.held.clone();
-        controls.push((ICA2_LUT, bytes(&ica2_lut(&moved.transform, self.picture)?)));
+        if self.picture.passes > 1 {
+            controls.push((ICA2_LUT, bytes(&ica2_lut(&moved.transform, self.picture)?)));
+        }
         Ok(controls)
     }
 
@@ -144,14 +153,24 @@ impl Video {
         let time = tf10(tree.get("tf10")?, gain, lux, contrast, confidence, compared, picture, TfJob::default())?;
         let tones = self.tones.calculate(tree.get("ltm13")?, &self.gamma, lux, contrast, previous_lux)?;
 
-        let stages = tree.member("stages").map_or(Ok(ALL_STAGES.into()), Tree::number)? as u32;
+        let mut stages = tree.member("stages").map_or(Ok(ALL_STAGES.into()), Tree::number)? as u32;
         let grain = if stages & GRAIN == 0 { given::<102>(tree, "gra")? } else { grain(tree.get("grain")?, gain, id)? };
         let mut controls = common(tree, shot, picture, id, grain, &time, &tones)?;
-        controls.extend([
-            (STAGES, bytes(&[stages])),
-            (TF_DC_PARAMS, bytes(&time.iq[86..86 * 3])),
-            (TF_DC_REGS, bytes(&time.regs[1..3].concat())),
-        ]);
+        if picture.passes > 1 {
+            controls.push((TF_DC_PARAMS, bytes(&time.iq[86..86 * 3])));
+            controls.push((TF_DC_REGS, bytes(&time.regs[1..3].concat())));
+        } else {
+            controls.extend([INPUT_ICA, TF_ICA].map(|id| (id, bytes(&input_filter()))));
+            // This program leaves out two parts of the noise filter in a stream, or the firmware
+            // hangs: that for grains in brightness and in colour, and the second filter.
+            for (id, data) in &mut controls {
+                if *id == ANR_PARAMS {
+                    data[4..16].copy_from_slice(&bytes(&[1; 3]));
+                }
+            }
+        }
+        coloured_edges(tree, gain, &mut controls, &mut stages)?;
+        controls.push((STAGES, bytes(&[stages])));
         controls.sort_by_key(|control| control.0);
         Ok(controls)
     }
@@ -183,10 +202,16 @@ pub(super) fn common(
         }
     }
 
-    Ok(vec![
+    let mut controls = vec![
         (CST, given::<21>(tree, "cst")?),
-        (CCM, bytes(&cc13(tree.get("cc13")?, cct, lux, gain)?)),
-        (CV, given::<14>(tree, "cv")?),
+        (CCM, bytes(&colour_matrix(tree, shot)?)),
+        (
+            CV,
+            match tree.member("cv12") {
+                Some(entry) => bytes(&cv12(entry, cct, lux, gain)?),
+                None => given::<14>(tree, "cv")?,
+            },
+        ),
         (GAMMA, gamma15(tree.get("gamma15")?, cct, lux, gain)?.iter().flat_map(|v| v.to_le_bytes()).collect()),
         (LTM_PARAMS, bytes(&tones.iq)),
         (LTM_LUTS, bytes(&tones.tables.concat())),
@@ -198,12 +223,28 @@ pub(super) fn common(
         (ASF_LUT, table),
         (ANR_PARAMS, bytes(&noise.iq[..14])),
         (ANR_REGS, bytes(&noise.regs[0])),
-        (ANR_DC_PARAMS, bytes(&noise.iq[14..])),
-        (ANR_DC_REGS, bytes(&noise.regs[1..].concat())),
         (TF_PARAMS, bytes(&time.iq[..86])),
         (TF_REGS, bytes(&time.regs[0])),
         (TF_REFINEMENT, bytes(&time.refinement)),
-    ])
+    ];
+    if picture.passes > 1 {
+        let smaller = [(ANR_DC_PARAMS, bytes(&noise.iq[14..])), (ANR_DC_REGS, bytes(&noise.regs[1..].concat()))];
+        // Behind those for the full size, as the original has them.
+        let at = controls.len() - 3;
+        controls.splice(at..at, smaller);
+    }
+    Ok(controls)
+}
+
+/// Take off coloured edges, unless the tuning does not or the gain is too high for that.
+pub(super) fn coloured_edges(tree: &Tree, gain: f64, controls: &mut Controls, stages: &mut u32) -> Result<()> {
+    if let Some(edges) = tree.member("cac22") {
+        match cac22(edges, gain)? {
+            Some(values) => controls.push((CAC, bytes(&values))),
+            None => *stages &= !EDGES,
+        }
+    }
+    Ok(())
 }
 
 /// A control that the tuning has as it is, in `N` numbers.
@@ -235,10 +276,19 @@ mod tests {
                 let [width, height, id, lux, temperature_k, gain, contrast, compared, confidence, no_past] =
                     input.try_into().unwrap();
                 let white_balance = [1.0; 3];
-                let shot = Shot { gain, lux, temperature_k, contrast, digital_gain: 1.0, white_balance };
+                let shot = Shot {
+                    gain,
+                    lux,
+                    temperature_k,
+                    contrast,
+                    digital_gain: 1.0,
+                    white_balance,
+                    matrix: None,
+                    tones: None,
+                };
                 let stream = match &mut stream {
                     Some(stream) => stream,
-                    none => none.insert(Video::new(tree.clone(), (width as u32, height as u32))?),
+                    none => none.insert(Video::new(tree.clone(), (width as u32, height as u32), PASSES)?),
                 };
                 stream.frames += 1;
                 stream.no_past = no_past as u32;
@@ -269,10 +319,12 @@ mod tests {
                     contrast: f64::from((input[10] / input[7]) as f32),
                     digital_gain: 1.0,
                     white_balance: [1.0; 3],
+                    matrix: None,
+                    tones: None,
                 };
                 assert!(gain > 0.0 && share > 0.0);
                 if id == 1.0 {
-                    stream = Some(Video::new(tree.clone(), (width as u32, height as u32))?);
+                    stream = Some(Video::new(tree.clone(), (width as u32, height as u32), PASSES)?);
                 }
                 let vectors: Vec<u8> = vectors.iter().flat_map(|v| (*v as i16).to_le_bytes()).collect();
                 let vectors = Some(&vectors[..]).filter(|v| !v.is_empty());

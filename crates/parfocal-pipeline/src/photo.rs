@@ -3,7 +3,7 @@
 //! in mainline yet.
 
 use crate::{
-    ipe::{converter, existing},
+    ipe::{converter, existing, unpadded, SIMPLE},
     stock::{bps::bps, still::still, Picture, Shot, Tree},
     titan170::shot,
     Error, IspSettings, Result,
@@ -54,13 +54,13 @@ pub(crate) struct Photo {
 impl Photo {
     /// `raw` and `order` describe the frames. Returns the format of the photos, too.
     pub fn open(tree: Arc<Tree>, raw: PixelFormat, order: BayerOrder) -> Result<(Self, PixelFormat)> {
-        let (developer, finisher, developed, format) = processors(raw, 1)?;
+        let (developer, finisher, developed, picture, format) = processors(raw, 1)?;
         let memory = |bytes: u32| Ok((DmaBuf::allocate(bytes as usize)?, bytes));
         let photo = Self {
             developer,
             finisher,
             tree,
-            picture: Picture { width: raw.width, height: raw.height, passes: developed.len() },
+            picture,
             raw: PixelFormat { size: raw.stride * raw.height, ..raw },
             order,
             inputs: vec![],
@@ -179,7 +179,8 @@ impl Photo {
 
     fn finish(&mut self, frame: &Frame, shot: &Shot) -> Result<()> {
         send(&self.finisher, &still(&self.tree, shot, self.picture)?)?;
-        let input: Vec<_> = self.developed.iter().map(|(buffer, size)| (buffer, *size)).collect();
+        let sizes = self.developed.iter().take(self.picture.passes);
+        let input: Vec<_> = sizes.map(|(buffer, size)| (buffer, *size)).collect();
         // `develop` made sure that there is one.
         let output = self.free[0];
         let target = [(&self.outputs[output as usize], self.size)];
@@ -188,34 +189,52 @@ impl Photo {
 }
 
 /// Opens both processors for raw frames of this format. Returns the bytes of the developed
-/// picture and its small copies, and the format of the photo, too.
-pub(crate) fn processors(raw: PixelFormat, scale: u32) -> Result<(Converter, Converter, Vec<u32>, PixelFormat)> {
+/// picture and its small copies, what the second one gets of them, and the format of the photo.
+pub(crate) fn processors(
+    raw: PixelFormat,
+    scale: u32,
+) -> Result<(Converter, Converter, Vec<u32>, Picture, PixelFormat)> {
     let size = (raw.width, raw.height);
-    let photo = (scale * size.0, scale * size.1, NV12);
-    let (developer, [input, developed]) = converter(DEVELOPER, size, raw.fourcc)?;
-    let (finisher, [pyramid, output]) =
-        Converter::open(&existing(FINISHER)?, Some((size.0, size.1, PYRAMID)), Some(photo))?;
+    let large = (scale * size.0, scale * size.1);
+    let (developer, [input, developed]) = converter(DEVELOPER, size, raw.fourcc, 0)?;
+    // The Pixel 4a's driver has no program for all sizes, only that of the streams for the full one.
+    let (finisher, [pyramid, output]) = existing(FINISHER)
+        .and_then(|node| Ok(Converter::open(&node, Some(unpadded(size, PYRAMID)), Some(unpadded(large, NV12)))?))
+        .or_else(|_| converter(SIMPLE, size, NV12, size.0))?;
     let same = |planes: &Planes, fourcc| (planes.width, planes.height, planes.fourcc) == (size.0, size.1, fourcc);
     let fits = same(&input, raw.fourcc)
         && input.stride == raw.stride
         && input.sizes == [raw.stride * raw.height]
         && same(&developed, PYRAMID)
-        && developed == pyramid
-        && (output.width, output.height, output.fourcc) == photo
+        && developed.stride == pyramid.stride
+        && developed.sizes.starts_with(&pyramid.sizes)
+        && matches!(pyramid.sizes.len(), 1 | 4)
+        && same(&pyramid, if pyramid.sizes.len() == 1 { NV12 } else { PYRAMID })
+        && ((output.width, output.height), output.fourcc) == (large, NV12)
         && output.sizes == [output.stride * output.height * 3 / 2];
     if !fits {
         return Err(Error::Unsupported(format!("no photos of {raw:?}: {input:?} {developed:?} {output:?}")));
     }
     let format =
-        PixelFormat { width: photo.0, height: photo.1, fourcc: NV12, stride: output.stride, size: output.sizes[0] };
-    Ok((developer, finisher, developed.sizes, format))
+        PixelFormat { width: large.0, height: large.1, fourcc: NV12, stride: output.stride, size: output.sizes[0] };
+    let picture = Picture { width: size.0, height: size.1, passes: pyramid.sizes.len() };
+    Ok((developer, finisher, developed.sizes, picture, format))
 }
 
 /// Whether the tuning has all for a photo. Better now than at the first frame, because the
 /// caller still has another way.
 pub(crate) fn rehearse(tree: &Tree, picture: Picture) -> Result<()> {
     let white_balance = [2.0, 1.0, 2.0];
-    let shot = Shot { gain: 1.0, lux: 200.0, temperature_k: 5000.0, contrast: 1.0, digital_gain: 1.0, white_balance };
+    let shot = Shot {
+        gain: 1.0,
+        lux: 200.0,
+        temperature_k: 5000.0,
+        contrast: 1.0,
+        digital_gain: 1.0,
+        white_balance,
+        matrix: None,
+        tones: None,
+    };
     bps(tree, &shot)?;
     still(tree, &shot, picture)?;
     Ok(())

@@ -23,6 +23,8 @@ const DECISION: usize = 84;
 const GREETING: usize = 12 + DECISION;
 /// Of three more numbers about bright parts of the picture.
 const BRIGHT: usize = 12;
+/// Of the colour matrix, the tone curve and the notes for photo programs behind those.
+const LOOK: usize = 36 + 512 + 64;
 /// Most exposures that one request for photos can ask for.
 pub const PHOTOS: usize = 4;
 /// Statistics that may wait for an answer. More would only make the answers late.
@@ -151,6 +153,8 @@ pub struct ExposureService {
     /// What the service would start the sensor with.
     pub first: Decision,
     photos: bool,
+    /// It takes the statistics as the driver wrote them, and decides on colours and tones, too.
+    look: bool,
     wishes: Wishes,
 }
 
@@ -165,8 +169,9 @@ impl ExposureService {
             return Err(unknown("greeting"));
         }
         let first = decision(&greeting[12..])?;
-        let photos = Fields(&greeting[12..]).long(8) & 1 == 1;
-        Ok(Self { wire: Wire::new(socket)?, first, photos, wishes: Wishes::default() })
+        let knows = Fields(&greeting[12..]).long(8);
+        let (photos, look) = (knows & 1 != 0, knows & 4 != 0);
+        Ok(Self { wire: Wire::new(socket)?, first, photos, look, wishes: Wishes::default() })
     }
 
     /// Hand over the statistics of a frame, which was taken with these settings. It is left
@@ -175,14 +180,23 @@ impl ExposureService {
         if self.wire.waiting >= WAITING {
             return Ok(());
         }
-        let mut request = Vec::with_capacity(28 + STATISTICS);
-        // The second one also asks for bright parts.
-        let (name, answer) = if self.photos { (b"A3Q2", DECISION + BRIGHT) } else { (b"A3Q1", DECISION) };
+        // The second one also asks for bright parts, and the third for all.
+        let (name, answer) = match (self.photos, self.look) {
+            (_, true) => (b"A3Q3", DECISION + BRIGHT + LOOK),
+            (true, _) => (b"A3Q2", DECISION + BRIGHT),
+            _ => (b"A3Q1", DECISION),
+        };
+        let size = if self.look { statistics.len() } else { STATISTICS };
+        let mut request = Vec::with_capacity(28 + size);
         request.extend(name);
         request.extend(sequence.to_le_bytes());
         request.extend(0u64.to_le_bytes());
-        request.extend([lines, gain_code, STATISTICS as u32].map(u32::to_le_bytes).concat());
-        add_known_blocks(statistics, &mut request).ok_or_else(|| unknown("statistics"))?;
+        request.extend([lines, gain_code, size as u32].map(u32::to_le_bytes).concat());
+        if self.look {
+            request.extend(statistics);
+        } else {
+            add_known_blocks(statistics, &mut request).ok_or_else(|| unknown("statistics"))?;
+        }
         self.wire.send(request, answer);
         Ok(())
     }
@@ -283,17 +297,27 @@ fn decision(data: &[u8]) -> io::Result<Decision> {
     let more = match &data[..4] {
         b"A3R1" => false,
         b"A3R2" => data.len() == DECISION + BRIGHT,
+        b"A3R3" => data.len() == DECISION + BRIGHT + LOOK,
         _ => return Err(unknown("answer")),
     };
     if fields.long(4) != 0 {
         return Err(unknown("answer"));
     }
     let [gain, isp_gain, predictive, red, green, blue] = [40, 44, 48, 52, 56, 60].map(|at| fields.float(at));
+    // The service sends zeros while it has none.
+    let look = (data.len() == DECISION + BRIGHT + LOOK).then_some(DECISION + BRIGHT);
+    let matrix = look.map(|at| std::array::from_fn(|i| fields.float(at + 4 * i))).filter(|m| *m != [0.0; 9]);
+    let tones = look.map(|at| std::array::from_fn(|i| fields.long(at + 36 + 4 * i))).filter(|t| t[0] != 0);
+    let notes = look.map(|at| std::array::from_fn(|i| fields.float(at + 548 + 4 * i)));
+    let notes = notes.filter(|n| *n != [0.0; 16] && n.iter().all(|v| v.is_finite()));
     let light = Light {
         gain: fields.float(80),
         lux: fields.float(68),
         temperature_k: fields.long(64) as f32,
         contrast: fields.float(72).max(1.0),
+        matrix,
+        tones,
+        notes,
     };
     let decision = Decision {
         sequence: fields.long(8),
@@ -316,6 +340,9 @@ fn decision(data: &[u8]) -> io::Result<Decision> {
         && green == 1.0
         && light.lux.is_finite()
         && light.contrast.is_finite()
+        // What the image processor can take: 4 bits before the point, factors below 64
+        && light.matrix.is_none_or(|m| m.iter().all(|v| v.abs() < 15.9))
+        && light.tones.is_none_or(|t| t[..64].iter().all(|v| *v < 1 << 18) && t[64..].iter().all(|v| (*v as i32).abs() < 1 << 25))
         && decision.exposure_lines > 0;
     valid.then_some(decision).ok_or_else(|| unknown("decision"))
 }
@@ -423,7 +450,18 @@ pub(crate) mod tests {
         assert_eq!((got.gain_code, got.digital_gain_code, got.exposure_ns), (64, 256, 20_000_000));
         assert_eq!((got.gain, got.isp_gain, got.predictive), (4.0, 1.5, 1.1));
         assert_eq!(got.white_balance, [1.8, 1.0, 2.2]);
-        assert_eq!(got.light, Light { gain: 3.5, lux: 250.0, temperature_k: 4100.0, contrast: 1.0 });
+        assert_eq!(
+            got.light,
+            Light {
+                gain: 3.5,
+                lux: 250.0,
+                temperature_k: 4100.0,
+                contrast: 1.0,
+                matrix: None,
+                tones: None,
+                notes: None
+            }
+        );
         assert_eq!(got.bright, None, "not measured");
         let got = wait(&mut service).unwrap();
         assert_eq!((got.sequence, got.bright), (6, Some((70, 180))));
@@ -432,6 +470,37 @@ pub(crate) mod tests {
         service.submit(7, 0, 0, &statistics()).unwrap();
         assert!(wait(&mut service).is_err());
         assert!(service.submit(7, 0, 0, &[0; 100]).is_err(), "these are not statistics");
+    }
+
+    #[test]
+    fn a_service_can_decide_on_colours_and_tones() {
+        let (path, server) = serve("look", |mut client| {
+            let mut greeting = greeting();
+            greeting[20] = 5;
+            client.write_all(&greeting).unwrap();
+            for (sequence, matrix, tone) in [(5, 0.0f32, 0u32), (6, 1.5, 4096), (7, 1.5, 1 << 18)] {
+                let mut request = vec![0; 28 + 100];
+                client.read_exact(&mut request).unwrap();
+                let fields = Fields(&request);
+                assert_eq!((&request[..4], fields.long(4), fields.long(24)), (&b"A3Q3"[..], sequence, 100));
+                assert_eq!(request[28..], [9; 100]);
+                let mut reply = bright(reply(sequence, sequence + 4, 2000), [0; 3]);
+                reply[3] = b'3';
+                reply.extend([matrix; 9].map(f32::to_le_bytes).concat());
+                reply.extend([tone; 128].map(u32::to_le_bytes).concat());
+                reply.extend([matrix; 16].map(f32::to_le_bytes).concat());
+                client.write_all(&reply).unwrap();
+            }
+        });
+        let mut service = ExposureService::connect(&path).unwrap();
+        let mut looks = (5..8).map(|sequence| {
+            service.submit(sequence, 1000, 64, &[9; 100]).unwrap();
+            wait(&mut service).map(|got| (got.light.matrix, got.light.tones, got.light.notes))
+        });
+        assert_eq!(looks.next().unwrap().unwrap(), (None, None, None), "nothing yet");
+        assert_eq!(looks.next().unwrap().unwrap(), (Some([1.5; 9]), Some([4096; 128]), Some([1.5; 16])));
+        assert!(looks.next().unwrap().is_err(), "the image processor cannot do this");
+        server.join().unwrap();
     }
 
     #[test]

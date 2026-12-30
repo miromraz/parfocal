@@ -2,7 +2,7 @@
 //! and shifts of single hues, each for the light of the scene.
 
 use super::maths::{blend, pair_of, region_pair, require, Pair};
-use super::{Refused, Result, Tree};
+use super::{Refused, Result, Shot, Tree};
 
 /// To the nearest whole number, halves away from zero.
 pub(super) fn round_i32(v: f32) -> Result<i32> {
@@ -95,14 +95,38 @@ pub fn cc13(entry: &Tree, cct: f64, lux: f64, gain: f64) -> Result<[u32; 12]> {
     let offsets: [f64; 3] = exactly(values("offsets_rgb")?, "CC: a wrong number of offsets")?;
     // The control that takes the result has no place for another scale.
     require(entry.get("reserve_q_factor")?.number()? as i32 == 0, "CC: the scale is not supported")?;
+    coefficients(matrix.map(|v| v as f32), offsets)
+}
 
+fn coefficients(matrix: [f32; 9], offsets: [f64; 3]) -> Result<[u32; 12]> {
     let signed = |v: f32, bits: u32| Ok((round_i32(v)? << (32 - bits) >> (32 - bits)) as u32);
     let mut out = [0; 12];
     for (out, v) in out.iter_mut().zip(matrix) {
-        *out = signed(v as f32 * 128.0, 12)?;
+        *out = signed(v * 128.0, 12)?;
     }
     for (out, v) in out[9..].iter_mut().zip(offsets) {
         *out = signed(v as f32, 11)?;
+    }
+    Ok(out)
+}
+
+/// The same with the matrix that came with the light, if there is one.
+pub fn colour_matrix(tree: &Tree, shot: &Shot) -> Result<[u32; 12]> {
+    match shot.matrix {
+        Some(matrix) => coefficients(matrix, [0.0; 3]),
+        None => cc13(tree.get("cc13")?, shot.temperature_k, shot.lux, shot.gain),
+    }
+}
+
+/// The conversion to brightness and colour: 3 weights of brightness in 1/256 and its offset, 8
+/// weights of colour in 1/256, and the middle of both colours.
+pub fn cv12(entry: &Tree, cct: f64, lux: f64, gain: f64) -> Result<[u32; 14]> {
+    let regions = regions(entry)?;
+    let exposure = Exposure::of(entry, lux, gain)?.pair(&regions)?;
+    let values = by_light(&regions, exposure, cct, |table| table.get("values")?.numbers())?;
+    let mut out = [0; 14];
+    for (i, v) in exactly::<_, 14>(values, "CV: a wrong number of values")?.into_iter().enumerate() {
+        out[i] = if matches!(i, 3 | 12 | 13) { v as i32 } else { round_i32(v as f32 * 256.0)? } as u32;
     }
     Ok(out)
 }
@@ -251,6 +275,19 @@ pub fn tdl10(entry: &Tree, cct: f64, lux: f64, gain: f64) -> Result<[u32; 987]> 
     exactly(out, "TDL: a wrong number of results")
 }
 
+/// Limits for brightness and colour between which coloured edges are found, or `None` when the
+/// gain is too high for that.
+pub fn cac22(rows: &Tree, gain: f64) -> Result<Option<[u32; 4]>> {
+    let pair = pair_of(rows, "gain", gain)?;
+    let values = |row: usize| rows.item(row)?.get("v")?.numbers();
+    let (low, high) = (values(pair.a)?, values(pair.b)?);
+    let mixed: [f64; 5] = exactly(blend(&low, &high, pair.ratio)?, "coloured edges")?;
+    // The switch does not mix.
+    let on = if pair.ratio == 1.0 { high[0] } else { low[0] };
+    let [_, limits @ ..] = mixed.map(|v| (v + 0.5) as u32);
+    Ok((on != 0.0).then_some(limits))
+}
+
 /// `one / span`, rounded up.
 fn reciprocal(one: i32, span: i32, limit: u32) -> u32 {
     ((one as f32 / span as f32).ceil() as u32).min(limit)
@@ -288,6 +325,45 @@ impl Root {
 mod tests {
     use super::super::recorded;
     use super::*;
+
+    #[test]
+    fn conversion_between_two_colours_of_light() {
+        let list = |values: &[f64]| Tree::List(values.iter().map(|v| Tree::Number(*v)).collect());
+        let members =
+            |members: Vec<(&str, Tree)>| Tree::Members(members.into_iter().map(|(k, v)| (k.into(), v)).collect());
+        let table = |cct: [f64; 2], v: f64| {
+            let values = [0.299, 0.587, 0.114, 0.0, v, 0.5, -v, -0.338, 0.5, 0.5, -0.162, -0.162, 512.0, 512.0];
+            members(vec![("cct", list(&cct)), ("values", list(&values))])
+        };
+        let selection = members(vec![
+            ("led_index", Tree::Number(0.0)),
+            ("drc_gain", list(&[1.0, 12.0])),
+            ("hdr_triggers", list(&[])),
+            ("lux_index", list(&[1.0, 999.0])),
+        ]);
+        let tables = Tree::List(vec![table([1.0, 2000.0], 0.25), table([3000.0, 9999.0], 0.75)]);
+        let region = members(vec![("selection", selection), ("tables", tables)]);
+        let entry =
+            members(vec![("aec_exp_control", Tree::Text("lux_index".into())), ("regions", Tree::List(vec![region]))]);
+        let words = cv12(&entry, 2500.0, 300.0, 1.0).unwrap().map(|v| v as i32);
+        assert_eq!(words, [77, 150, 29, 0, 128, 128, -128, -87, 128, 128, -41, -41, 512, 512]);
+    }
+
+    #[test]
+    fn coloured_edges_until_the_gain_is_too_high() {
+        let list = |values: &[f64]| Tree::List(values.iter().map(|v| Tree::Number(*v)).collect());
+        let row =
+            |gain: [f64; 2], v: [f64; 5]| Tree::Members(vec![("gain".into(), list(&gain)), ("v".into(), list(&v))]);
+        let rows = Tree::List(vec![
+            row([1.0, 2.0], [1.0, 10.0, 480.0, 10.0, 5.0]),
+            row([4.0, 8.0], [1.0, 10.0, 960.0, 10.0, 5.0]),
+            row([16.0, 32.0], [0.0, 10.0, 960.0, 10.0, 5.0]),
+        ]);
+        assert_eq!(cac22(&rows, 1.0), Ok(Some([10, 480, 10, 5])));
+        assert_eq!(cac22(&rows, 3.0), Ok(Some([10, 720, 10, 5])));
+        assert_eq!(cac22(&rows, 15.0), Ok(Some([10, 960, 10, 5])));
+        assert_eq!(cac22(&rows, 16.0), Ok(None));
+    }
 
     #[test]
     #[ignore = "needs recordings, see the module stock"]

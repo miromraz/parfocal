@@ -5,7 +5,7 @@
 use crate::{
     choice::Plan,
     helper::{Helper, Light},
-    ipe::existing,
+    ipe::{existing, unpadded},
     photo::{check, processors, rehearse, send, DEVELOPER, FINISHER, NV12, PYRAMID},
     stock::{bps::bps, lens::Lens, merged, still::still, video::Controls, Picture, Shot, Tree},
     titan170::shot,
@@ -112,8 +112,7 @@ impl Developer {
     pub fn open(tuning: &[u8], merged: Option<&[u8]>, raw: PixelFormat) -> Result<(Self, PixelFormat)> {
         let tree = Tree::parse(tuning)?;
         let merged = merged.map(Tree::parse).transpose()?;
-        let (_, _, developed, format) = processors(raw, 1)?;
-        let picture = Picture { width: raw.width, height: raw.height, passes: developed.len() };
+        let (_, _, _, picture, format) = processors(raw, 1)?;
         rehearse(&tree, picture)?;
         let lens = Lens::new(&tree)?;
         Ok((Self { tree, merged, lens, raw, picture, format, scale: 1 }, format))
@@ -174,13 +173,13 @@ impl Developer {
     }
 
     fn single(&self, raw: &Raw) -> Result<DmaBuf> {
-        let (developer, finisher, developed, format) = processors(self.raw, self.scale)?;
+        let (developer, finisher, developed, picture, format) = processors(self.raw, self.scale)?;
         let developed = allocate(&developed)?;
         let photo = allocate(&[format.size])?;
         let settings = bps(&self.tree, &raw.shot)?;
         Step::new(developer, DEVELOPER)?.run(&settings, &[self.whole(raw.buffer)], &parts(&developed))?;
-        let controls = still(&self.tree, &raw.shot, self.picture)?;
-        Step::new(finisher, FINISHER)?.run(&controls, &parts(&developed), &parts(&photo))?;
+        let controls = still(&self.tree, &raw.shot, picture)?;
+        Step::new(finisher, FINISHER)?.run(&controls, &parts(&developed)[..picture.passes], &parts(&photo))?;
         only(photo)
     }
 
@@ -410,9 +409,10 @@ impl Step {
         input: ((u32, u32), FourCc),
         output: ((u32, u32), FourCc),
     ) -> Result<(Self, Vec<u32>, Vec<u32>)> {
-        let wanted = [input, output].map(|((width, height), format)| Some((width, height, format)));
-        let (converter, formats) = Converter::open(&existing(node)?, wanted[0], wanted[1])?;
-        if formats.iter().zip(wanted).any(|(f, wanted)| Some((f.width, f.height, f.fourcc)) != wanted) {
+        let wanted = [input, output];
+        let [from, to] = wanted.map(|(size, fourcc)| Some(unpadded(size, fourcc)));
+        let (converter, formats) = Converter::open(&existing(node)?, from, to)?;
+        if formats.iter().zip(wanted).any(|(f, wanted)| ((f.width, f.height), f.fourcc) != wanted) {
             return Err(Error::Unsupported(format!("{node} does not {name}: {formats:?}")));
         }
         let [input, output] = formats.map(|f| f.sizes);
@@ -479,7 +479,19 @@ mod tests {
                     panic!("short line")
                 };
                 warps = rest.chunks(9).map(|w| std::array::from_fn(|i| w[i] as f32)).collect::<Vec<[f32; 9]>>();
-                (Shot { gain, lux, temperature_k, contrast, digital_gain, white_balance: [r, g, b] }, exposures)
+                (
+                    Shot {
+                        gain,
+                        lux,
+                        temperature_k,
+                        contrast,
+                        digital_gain,
+                        white_balance: [r, g, b],
+                        matrix: None,
+                        tones: None,
+                    },
+                    exposures,
+                )
             })
             .collect();
         let raws: Vec<DmaBuf> = (0..lights.len())

@@ -32,9 +32,9 @@ pub struct Motion {
 
 impl Motion {
     /// `vectors` is what the motion search wrote, nothing for the first frame. Frames count
-    /// from 1. `fhd` is the 1920x1088 stream, which is searched in a smaller copy.
-    pub fn step(&mut self, vectors: Option<&[u8]>, frame: u32, fhd: bool) -> Result<Moved> {
-        let search = if fhd { Search::FHD } else { Search::PREVIEW };
+    /// from 1. `picture` is the size of the full picture.
+    pub fn step(&mut self, vectors: Option<&[u8]>, frame: u32, picture: (u32, u32)) -> Result<Moved> {
+        let search = Search::of(picture);
         let mut moved = (0, IDENTITY);
         if let Some(vectors) = vectors {
             let blocks = search.blocks(vectors)?;
@@ -53,12 +53,19 @@ impl Motion {
     }
 }
 
+/// A quarter of a size in each direction, in whole squares of 2x2 pixels.
+pub fn smaller((width, height): (u32, u32)) -> (u32, u32) {
+    (width.div_ceil(4).next_multiple_of(2), height.div_ceil(4).next_multiple_of(2))
+}
+
 /// The reduced picture in which the hardware looks for motion.
 struct Search {
     width: usize,
     height: usize,
     /// How much smaller than the full picture.
     scale: f32,
+    /// Of the full picture.
+    middle: [f32; 2],
 }
 
 /// The middle of a block in the new picture (`x`, `y`) and in the last one (`u`, `v`).
@@ -71,8 +78,14 @@ struct Block {
 }
 
 impl Search {
-    const PREVIEW: Self = Self { width: 360, height: 270, scale: 4.0 };
-    const FHD: Self = Self { width: 120, height: 68, scale: 16.0 };
+    /// The Galaxy A52's preview is searched in a quarter of its size, and all others in a
+    /// sixteenth.
+    fn of(picture: (u32, u32)) -> Self {
+        let quarter = smaller(picture);
+        let (size, scale) = if picture == (1440, 1080) { (quarter, 4.0) } else { (smaller(quarter), 16.0) };
+        let middle = [picture.0, picture.1].map(|length| length as f32 * 0.5);
+        Self { width: size.0 as usize, height: size.1 as usize, scale, middle }
+    }
 
     /// The hardware writes three `i16` for each block of 12x8: the motion in 1/16 pixels and
     /// how much texture there is. Blocks without texture are left out.
@@ -114,8 +127,7 @@ impl Search {
     fn full_size(&self, movement: &Similarity<f32>) -> [f64; 9] {
         // The original never gives a negative zero.
         let (a, b, minus_b) = (movement.a + 0.0, movement.b + 0.0, 0.0 - movement.b);
-        let middle_x = self.width as f32 * self.scale * 0.5;
-        let middle_y = self.height as f32 * self.scale * 0.5;
+        let [middle_x, middle_y] = self.middle;
         let x = movement.x * self.scale + (middle_y * b + middle_x * a - middle_x);
         let y = movement.y * self.scale + (middle_x * minus_b + middle_y * a - middle_y);
         [a, b, x, minus_b, a, y, 0.0, 0.0, 1.0].map(f64::from)
@@ -335,6 +347,9 @@ mod tests {
     use super::super::recorded;
     use super::*;
 
+    const PREVIEW: (u32, u32) = (1440, 1080);
+    const FHD: (u32, u32) = (1920, 1088);
+
     #[test]
     #[ignore = "needs recordings, see the module stock"]
     fn motion_as_recorded() {
@@ -346,7 +361,7 @@ mod tests {
                 }
                 let vectors: Vec<u8> = input[2..].iter().flat_map(|v| (*v as i16).to_le_bytes()).collect();
                 let vectors = (!vectors.is_empty()).then_some(&vectors[..]);
-                let moved = motion.step(vectors, input[1] as u32, input[0] != 0.0)?;
+                let moved = motion.step(vectors, input[1] as u32, if input[0] != 0.0 { FHD } else { PREVIEW })?;
                 let words = moved.transform.iter().map(|v| v.to_bits()).flat_map(|v| [v as u32, (v >> 32) as u32]);
                 Ok([moved.confidence].into_iter().chain(words).collect())
             }
@@ -372,14 +387,14 @@ mod tests {
     #[test]
     fn follows_a_shift() {
         let mut motion = Motion::default();
-        assert_eq!(motion.step(None, 1, false), Ok(Moved { confidence: 100, transform: IDENTITY }));
-        let moved = motion.step(Some(&shifted(32, -16)), 2, false).unwrap();
+        assert_eq!(motion.step(None, 1, PREVIEW), Ok(Moved { confidence: 100, transform: IDENTITY }));
+        let moved = motion.step(Some(&shifted(32, -16)), 2, PREVIEW).unwrap();
         assert_eq!(moved.confidence, 256);
         for (got, expected) in moved.transform.iter().zip([1.0, 0.0, 8.0, 0.0, 1.0, -4.0, 0.0, 0.0, 1.0]) {
             assert!((got - expected).abs() < 0.01, "{:?}", moved.transform);
         }
-        assert!(motion.step(Some(&[0; 540]), 3, false).is_err());
-        assert!(motion.step(Some(&[0; 540]), 3, true).is_ok());
+        assert!(motion.step(Some(&[0; 540]), 3, PREVIEW).is_err());
+        assert!(motion.step(Some(&[0; 540]), 3, FHD).is_ok());
     }
 
     #[test]

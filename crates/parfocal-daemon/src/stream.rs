@@ -2,7 +2,7 @@
 //! develops raw frames, or only converts what a hardware image processor made of them.
 
 use crate::{
-    photos::{self, Photos, Raw, Size, Taken, NIGHT_RAWS, RAWS},
+    photos::{self, Photos, Raw, RawReply, Size, Taken, NIGHT_RAWS, RAWS},
     session::{self, Kept, Session},
     CameraStream, Controls, Mode, Part, Reply, SAME_APP,
 };
@@ -170,6 +170,8 @@ pub struct SoftIspCamera {
     photos_wanted: bool,
     /// What kind of photo the app is set to.
     photo_mode: Wish,
+    /// How many raw frames other programs want at once.
+    lending: u32,
     /// Until when `chosen` and `photos_wanted` count. PipeWire can end and start a stream while
     /// it negotiates, and an app does it between two pictures.
     expires: Option<Instant>,
@@ -264,6 +266,7 @@ impl SoftIspCamera {
             focus_wanted: false,
             photos_wanted: false,
             photo_mode: Wish::default(),
+            lending: 0,
             expires: None,
             running: None,
             leaving: None,
@@ -341,11 +344,11 @@ impl SoftIspCamera {
     }
 
     /// Choose the kind of photos, and get raw frames for them beside the stream, or beside the
-    /// next one.
-    pub fn prepare_photos(&mut self, mode: Wish) -> io::Result<()> {
-        self.photo_mode = mode;
+    /// next one. `lending` is how many of them [`Self::lend_raws`] should have ready.
+    pub fn prepare_photos(&mut self, mode: Wish, lending: u32) -> io::Result<()> {
+        (self.photo_mode, self.lending) = (mode, lending);
         if let Some(r) = &mut self.running {
-            r.photos.mode = mode;
+            (r.photos.mode, r.photos.hold) = (mode, lending as usize);
         }
         self.keep_raws()
     }
@@ -362,10 +365,22 @@ impl SoftIspCamera {
 
     /// How many buffers for raw frames the stream should have.
     fn raws(&self) -> u32 {
+        // The stream goes on with five while a program has the others.
+        let lending = if self.lending > 0 { self.lending + 5 } else { 0 };
         match self.photo_mode {
-            _ if !self.photos_wanted || self.stock.photos.is_none() => 0,
-            Wish::Night if self.stock.merged.is_some() => NIGHT_RAWS,
-            _ => RAWS,
+            _ if !self.photos_wanted => 0,
+            _ if self.stock.photos.is_none() => lending,
+            Wish::Night if self.stock.merged.is_some() => NIGHT_RAWS.max(lending),
+            _ => RAWS.max(lending),
+        }
+    }
+
+    /// Lend up to `count` of the newest raw frames to a program that makes photos of its own.
+    /// `prepare_photos` has to come first.
+    pub fn lend_raws(&mut self, count: u32, reply: RawReply) {
+        match &mut self.running {
+            Some(r) if r.raws > 0 => r.photos.lend(count as usize, reply),
+            _ => reply(Err(io::Error::new(io::ErrorKind::Unsupported, "no raw frames beside this stream"))),
         }
     }
 
@@ -1147,6 +1162,7 @@ impl CameraStream for SoftIspCamera {
         }
         if self.expires.take().is_some_and(|at| at < Instant::now()) {
             (self.chosen, self.photos_wanted, self.photo_mode) = ((None, None), false, Wish::default());
+            self.lending = 0;
         }
         let mut isp = VulkanIsp::new()?;
         let outputs = isp.allocate_output(OUTPUT_BUFFERS, mode.format)?;
@@ -1168,7 +1184,7 @@ impl CameraStream for SoftIspCamera {
             free: (0..outputs.len() as u32).collect(),
             outputs,
             processing: VecDeque::new(),
-            photos: Photos::new(&self.stock.photos, &self.stock.merged, self.photo_mode),
+            photos: Photos::new(&self.stock.photos, &self.stock.merged, self.photo_mode, self.lending),
             all_pixels: None,
             raws,
             used: None,
@@ -1375,6 +1391,9 @@ mod tests {
         captured: Option<(u32, i64)>,
         /// Digital gains that the image processor was told.
         gains: Vec<f32>,
+        raws: Vec<DmaBuf>,
+        raws_ready: VecDeque<u32>,
+        raws_given: Vec<u32>,
     }
 
     /// Finishes work only while `works` is set.
@@ -1465,6 +1484,18 @@ mod tests {
         }
         fn take_statistics(&mut self) -> parfocal_pipeline::Result<Option<FrameStats>> {
             Ok(self.statistics.pop_front())
+        }
+        fn raw_frames(&self) -> Option<(PixelFormat, BayerOrder, &[DmaBuf])> {
+            let format = PixelFormat { width: 4, height: 2, fourcc: BayerOrder::RGGB.packed(), stride: 8, size: 16 };
+            (!self.raws.is_empty()).then_some((format, BayerOrder::RGGB, &self.raws))
+        }
+        fn take_raw(&mut self) -> parfocal_pipeline::Result<Option<Frame>> {
+            let frame = |n| Frame { index: n, sequence: n, timestamp_ns: n.into(), bytes_used: 16, corrupt: false };
+            Ok(self.raws_ready.pop_front().map(frame))
+        }
+        fn give_raw(&mut self, buffer: u32) -> parfocal_pipeline::Result<()> {
+            self.raws_given.push(buffer);
+            Ok(())
         }
         fn take_raw_statistics(&mut self) -> Option<RawStatistics> {
             None
@@ -1583,6 +1614,28 @@ mod tests {
         p.capture.ready.push_back(6);
         r.advance(None, &mut vec![]).unwrap();
         assert_eq!(parts(&mut r).capture.gains.len(), 2);
+    }
+
+    #[test]
+    fn borrowed_raw_frames_come_back_when_the_loan_is_closed() {
+        let mut r = running();
+        let (tx, rx) = mpsc::channel();
+        let buffer = |_| DmaBuf::from_fd(fs::File::open("/proc/self/exe").unwrap().into()).unwrap();
+        parts(&mut r).capture.raws = (0..RAWS + 7).map(buffer).collect();
+        parts(&mut r).capture.raws_ready.extend(0..9);
+        r.photos.hold = 7;
+        r.photos.lend(6, Box::new(move |raws| tx.send(raws).unwrap()));
+        r.advance(None, &mut vec![]).unwrap();
+        let raws = rx.recv().unwrap().unwrap();
+        assert_eq!(raws.frames.iter().map(|f| f.timestamp_ns).collect::<Vec<_>>(), [3, 4, 5, 6, 7, 8]);
+        // Seven stay beside those, as before.
+        parts(&mut r).capture.raws_ready.extend(9..16);
+        r.advance(None, &mut vec![]).unwrap();
+        assert_eq!(parts(&mut r).capture.raws_given, [0, 1, 2]);
+        // The images alone do not keep the buffers.
+        drop(raws.lease);
+        r.advance(None, &mut vec![]).unwrap();
+        assert_eq!(parts(&mut r).capture.raws_given, [0, 1, 2, 3, 4, 5, 6, 7, 8]);
     }
 
     #[test]

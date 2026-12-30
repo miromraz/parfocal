@@ -185,7 +185,16 @@ mod tests {
                 else {
                     panic!("short line")
                 };
-                let shot = Shot { gain, lux, temperature_k, contrast, digital_gain, white_balance: [r, g, b] };
+                let shot = Shot {
+                    gain,
+                    lux,
+                    temperature_k,
+                    contrast,
+                    digital_gain,
+                    white_balance: [r, g, b],
+                    matrix: None,
+                    tones: None,
+                };
                 let frames = frames as u32;
                 assert_eq!(warps.len() as u32, 9 * (frames - 1));
                 let mut jobs = vec![("bps 0".to_string(), raw(&tree, &shot, exposures)), {

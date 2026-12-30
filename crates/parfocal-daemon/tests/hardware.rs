@@ -287,13 +287,13 @@ fn photos_beside_a_stream() {
         let mut last = None;
         let size = if std::env::var_os("PARFOCAL_FULL").is_some() { Size::Full } else { Size::Normal };
         match std::env::var("PARFOCAL_MODE").as_deref() {
-            Ok("hdr") => camera.prepare_photos(Wish::HighDynamicRange).unwrap(),
-            Ok("plain") => camera.prepare_photos(Wish::Plain).unwrap(),
-            Ok("night") => camera.prepare_photos(Wish::Night).unwrap(),
+            Ok("hdr") => camera.prepare_photos(Wish::HighDynamicRange, 0).unwrap(),
+            Ok("plain") => camera.prepare_photos(Wish::Plain, 0).unwrap(),
+            Ok("night") => camera.prepare_photos(Wish::Night, 0).unwrap(),
             // An app that changes its mind while the stream runs.
             Ok("change") => {
                 for wish in [Wish::HighDynamicRange, Wish::Night, Wish::Plain, Wish::Night] {
-                    camera.prepare_photos(wish).unwrap();
+                    camera.prepare_photos(wish, 0).unwrap();
                     let mut seen = 0;
                     while seen < 20 {
                         for f in camera.process().unwrap() {

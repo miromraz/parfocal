@@ -59,6 +59,15 @@ A service that knows `A3B1` also knows `A3Q2`, the same request for more. The an
 the same fields and then 3 × `u32`: how many cells of a grid of 16 by 16 are brighter than 120 of
 255, their mean brightness, and 1 if both were measured. They are not while the exposure changes.
 
+Bit 1 of the first `sequence` stands for a request that parfocal does not make yet. Bit 2 says that
+the service knows `A3Q3`, too. This request has the statistics as the driver wrote them, with all
+blocks and any length. The answer is `A3R3`: the fields of `A3R2`, then 9 × `f32`, the matrix from
+white-balanced sensor colours to sRGB row by row, and 64 × `u32` and 64 × `i32`, the first tone
+curve as the image processor of Titan 170 takes it: factors in 1/4096 for 64 fixed levels, and the
+slopes between them. Both replace those of the tuning. The last 16 × `f32` are for programs that
+make photos of the raw frames. parfocal hands them on unread. Zeros mean that the service has none
+yet.
+
 `A3C1` has no answer and holds for all later statistics: `f32` brightness correction in stops,
 `u32` 1 to lock the exposure, 4 × `f32` left, top, width and height of the part that counts, as
 fractions of the readout. All zero means the whole picture.

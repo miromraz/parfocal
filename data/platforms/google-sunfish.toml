@@ -1,3 +1,6 @@
+# The services run Google's exposure and white balance with the tables of the phone's Android
+# camera, if the owner has installed them.
+#
 # Facing and rotation come from the device tree (rear 270, front 270 degrees).
 
 [platform]
@@ -10,7 +13,31 @@ board = "google,sunfish"
 sensor = "sony,imx363"
 label = "Rear"
 
+[[module.service]]
+readout = [4032, 3024]
+exposure = "/run/parfocal-3a/imx363-4032x3024.sock"
+
+[[module.service]]
+readout = [2016, 1512]
+exposure = "/run/parfocal-3a/imx363-2016x1512.sock"
+
+[[module.service]]
+readout = [4032, 2272]
+exposure = "/run/parfocal-3a/imx363-4032x2272.sock"
+
+[[module.service]]
+readout = [2016, 1136]
+exposure = "/run/parfocal-3a/imx363-2016x1136.sock"
+
 [[module]]
 board = "google,sunfish"
 sensor = "sony,imx355"
 label = "Front"
+
+[[module.service]]
+readout = [3264, 2448]
+exposure = "/run/parfocal-3a/imx355-3264x2448.sock"
+
+[[module.service]]
+readout = [1920, 1080]
+exposure = "/run/parfocal-3a/imx355-1920x1080.sock"

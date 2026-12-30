@@ -35,7 +35,9 @@ pub(crate) fn accepts(readout: MbusFormat) -> bool {
         Some(BayerOrder::GRBG) => {
             &[(4624, 3468), (4624, 2604), (3328, 1872), (2000, 1128), (4000, 3000), (4000, 2256), (2576, 1932)]
         }
-        Some(BayerOrder::RGGB) => &[(3264, 2448), (3264, 1836)],
+        Some(BayerOrder::RGGB) => {
+            &[(3264, 2448), (3264, 1836), (2016, 1512), (2016, 1136), (4032, 3024), (4032, 2272), (1920, 1080)]
+        }
         _ => &[],
     };
     sizes.contains(&(readout.width, readout.height))
@@ -58,6 +60,9 @@ pub(crate) struct Titan170 {
     /// Sizes of the readout and of the delivered picture.
     readout: (u32, u32),
     output: (u32, u32),
+    /// The driver is that of the SM7150. It always delivers the whole readout, measures the
+    /// focus in one window, and has other numbers for some blocks.
+    whole: bool,
     /// The part of the sensor's whole view that the readout shows: left, top, width, height.
     view: [f32; 4],
     /// The last content of each block. The driver keeps what an update leaves out.
@@ -84,6 +89,7 @@ impl Titan170 {
         (settings, statistics): (&Path, &Path),
         readout: (u32, u32),
         output: (u32, u32),
+        whole: bool,
         view: [f32; 4],
         stock: Option<Stock>,
     ) -> Result<Self> {
@@ -92,6 +98,7 @@ impl Titan170 {
             statistics: MetaQueue::statistics(statistics, STATISTICS, 4)?,
             readout,
             output,
+            whole,
             view,
             sent: vec![],
             pending: None,
@@ -117,14 +124,22 @@ impl Titan170 {
     /// Send what changed. While the driver still works on an update this does nothing, so
     /// call it for every frame with the newest settings.
     pub fn apply(&mut self, settings: &IspSettings) -> Result<()> {
-        let windows = windows(settings, self.readout, self.output);
+        let mut windows = windows(settings, self.readout, self.output);
+        if self.whole {
+            windows.crop = Rect { left: 0, top: 0, width: self.readout.0, height: self.readout.1 };
+        }
         self.wanted = Some(windows);
         self.reap()?;
         if self.pending.is_some() {
             return Ok(());
         }
         let shot = shot(settings);
-        let mut blocks = common(&windows, settings.focus, self.readout);
+        let mut blocks = if self.whole {
+            let filters = self.stock.as_ref().and_then(|stock| stock.tree.member("ife")?.member("focus"));
+            filters.map(|filters| focus(filters, windows.focus, self.readout)).transpose()?.into_iter().collect()
+        } else {
+            common(&windows, settings.focus, self.readout)
+        };
         blocks.extend(match &self.stock {
             Some(stock) => ife(&stock.tree, &shot, stock.alone, self.readout)?,
             None => encode(settings),
@@ -133,6 +148,9 @@ impl Titan170 {
         let shaded = blocks.iter().any(|block| block.starts_with(&LENS_SHADING.to_le_bytes()));
         if let Some(shading) = settings.lens_shading.filter(|_| !shaded) {
             blocks.push(mesh(shading, self.readout, self.view));
+        }
+        if self.whole {
+            blocks.iter_mut().for_each(|block| renumber(block));
         }
         let changed: Vec<&Vec<u8>> = blocks.iter().filter(|b| !self.sent.contains(b)).collect();
         if !changed.is_empty() && self.settings.send(&container(&changed))? {
@@ -185,7 +203,7 @@ impl Titan170 {
             self.raw.push_front(raw);
             let Some((windows, _)) = self.update_of(sequence)? else { continue };
             let current = self.wanted.is_some_and(|w| (w.meter, w.focus) == (windows.meter, windows.focus));
-            let stats = decode(&self.raw[0].data, sequence, windows.meter)
+            let stats = decode(&self.raw[0].data, sequence, windows.meter, self.whole)
                 .ok_or_else(|| Error::Unsupported("the driver sends unknown statistics".into()))?;
             if current {
                 return Ok(Some(stats));
@@ -294,6 +312,8 @@ pub(crate) fn shot(s: &IspSettings) -> Shot {
             contrast: light.contrast.into(),
             digital_gain: s.digital_gain.into(),
             white_balance,
+            matrix: light.matrix,
+            tones: light.tones,
         };
     }
     Shot {
@@ -304,6 +324,8 @@ pub(crate) fn shot(s: &IspSettings) -> Shot {
         // Together with the white balance, because the statistics are taken before that.
         digital_gain: 1.0,
         white_balance: white_balance.map(|g| g * f64::from(s.digital_gain)),
+        matrix: None,
+        tones: None,
     }
 }
 
@@ -329,6 +351,46 @@ fn common(windows: &Windows, focus: Option<&FocusWindows>, readout: (u32, u32)) 
         Block::new(0x800b).words(rect(windows.crop)).finish(16),
         Block::new(0x800a).words(focus.cells.into_iter().flatten()).longs(focus.filter).finish(256),
     ]
+}
+
+/// The number that the SM7150's driver has for a block, which has the same content.
+fn renumber(block: &mut [u8]) {
+    // The others count from 0x8000 in both drivers.
+    if block[1] == 0 {
+        block[1] = 0x81;
+    }
+}
+
+/// One focus window with a filter for each direction, as the SM7150's driver takes it.
+fn focus(filters: &Tree, window: Rect, readout: (u32, u32)) -> Result<Vec<u8>> {
+    // The filters need this distance from the edges and at most half of the readout.
+    let side = |start: i32, length: u32, least: u32, all: u32, end: u32| {
+        let length = length.clamp(16, all / 2) & !1;
+        let start = (start.max(0) as u32).clamp(least, all - end - length);
+        [(start & !1) as u16, (length - 1) as u16]
+    };
+    let [left, width] = side(window.left, window.width, 152, readout.0, 24);
+    let [top, height] = side(window.top, window.height, 36, readout.1, 4);
+    let numbers = |name: &str| -> Result<Vec<f64>> { Ok(filters.get(name)?.numbers()?) };
+    let input = numbers("input")?;
+    let mut block = Block::new(0x800a).longs([1, 0]).words([left, top, width, height]);
+    // Which green, or the brightness of all colours. No tone curve.
+    block = block.bytes([input.first() != Some(&1.0), false, false].map(u8::from)).bytes([0; 3]).words([0; 5]);
+    let mut limits = vec![];
+    for name in ["horizontal", "vertical"] {
+        let all = numbers(name)?;
+        let known = all.split_first_chunk::<10>().filter(|(_, rest)| rest.len() == 20);
+        let Some((coefficients, [shift, rest @ ..])) = known else {
+            return Err(Error::Unsupported("the tuning has unknown focus filters".into()));
+        };
+        block = block.words(coefficients.map(|c| c as i16 as u16)).bytes([*shift as u8, 0, 0, 0]);
+        limits.push(rest.to_vec());
+    }
+    for limits in limits {
+        block = block.longs([limits[0] as u32]).bytes(limits[2..].iter().map(|v| *v as u8));
+        block = block.bytes([0]).words([limits[1] as u16]).bytes([0; 8]);
+    }
+    Ok(block.finish(280))
 }
 
 /// The blocks that make the picture without the manufacturer's tuning. The hardware counts
@@ -411,7 +473,7 @@ fn interpolated(plane: &[f32], (columns, rows): (usize, usize), x: f32, y: f32) 
 }
 
 /// `None` when the data is not what the driver's header describes.
-fn decode(data: &[u8], sequence: u32, area: Rect) -> Option<FrameStats> {
+fn decode(data: &[u8], sequence: u32, area: Rect, whole: bool) -> Option<FrameStats> {
     let (header, data) = data.split_at_checked(8)?;
     if long(header, 0)? != VERSION {
         return None;
@@ -424,9 +486,11 @@ fn decode(data: &[u8], sequence: u32, area: Rect) -> Option<FrameStats> {
             return None;
         }
         let (block, after) = rest.split_at_checked(size)?;
-        match word(block, 0)? {
-            0x8001 => light = Some(grid(block, area)?),
-            0x8006 => sharpness = contrast(block)?,
+        match (word(block, 0)?, whole) {
+            // The SM7150's 0x8001 counts saturated pixels, too.
+            (0x8001, false) | (0x8007, true) => light = Some(grid(block, area)?),
+            (0x8006, false) => sharpness = contrast(block)?,
+            (0x8006, true) => sharpness = window_contrast(block)?,
             _ => {}
         }
         rest = after;
@@ -497,6 +561,13 @@ fn contrast(block: &[u8]) -> Option<f32> {
         edges += wide(24 + 32 * i)? & ((1 << 40) - 1);
     }
     Some(edges as f32 / level.max(1) as f32)
+}
+
+/// The same from the SM7150's driver, which measures one window in both directions.
+fn window_contrast(block: &[u8]) -> Option<f32> {
+    let wide = |i: usize| Some(u64::from(long(block, 48 + 8 * i)?) | (u64::from(long(block, 52 + 8 * i)?) << 32));
+    let [level_x, edges_x, level_y, edges_y] = [wide(0)?, wide(1)?, wide(2)?, wide(3)?];
+    Some((edges_x + edges_y) as f32 / (level_x + level_y).max(1) as f32)
 }
 
 #[cfg(test)]
@@ -672,23 +743,69 @@ mod tests {
         container(&[&Block::new(0x8004).finish(16), &light.finish(48 + 4 * 48), &focus.finish(48)])
     }
 
+    /// The rules of `camss_params_baf` in the driver of the SM7150.
+    #[test]
+    fn one_focus_window_with_its_filters() {
+        let list = |values: Vec<f64>| Tree::List(values.into_iter().map(Tree::Number).collect());
+        let filter = |first: i32| list((first..first + 30).map(f64::from).collect());
+        let filters = |vertical| {
+            let all = [("horizontal", filter(-5)), ("vertical", vertical), ("input", list(vec![1.0]))];
+            Tree::Members(all.into_iter().map(|(name, tree)| (name.into(), tree)).collect())
+        };
+        let known = filters(filter(3));
+        let (w, h) = (2016, 1136);
+        for window in [rect(0, 0, 2, 2), rect(0, 0, w, h), rect(504, 284, 1008, 568), rect(1990, 1130, 20, 6)] {
+            let data = focus(&known, window, (w, h)).unwrap();
+            assert_eq!((data.len(), word(&data, 0)), (280, Some(0x800a)));
+            let [left, top, width, height] = <[u16; 4]>::try_from(words(&data, 16, 4)).unwrap().map(u32::from);
+            assert!(left >= 152 && top >= 36 && (left | top) & 1 == 0 && width & height & 1 == 1, "{window:?}");
+            assert!(width >= 11 && height >= 7 && width <= w / 2 && height <= h / 2, "{window:?}");
+            assert!(left + width <= w - 24 && top + height <= h - 4, "{window:?}");
+        }
+        let data = focus(&known, rect(504, 284, 1008, 568), (w, h)).unwrap();
+        // Not the second green, and no tone curve. Then the coefficients and their shift.
+        assert_eq!((data[24], data[25], data[26]), (0, 0, 0));
+        assert_eq!((words(&data, 40, 2), data[60]), (vec![0xfffb, 0xfffc], 5));
+        assert_eq!((words(&data, 64, 1), data[84]), (vec![3], 13));
+        // The threshold, the table and the gain of both.
+        assert_eq!((long(&data, 88), data[92], data[108], word(&data, 110)), (Some(6), 8, 24, Some(7)));
+        assert_eq!((long(&data, 120), data[124]), (Some(14), 16));
+        assert!(focus(&filters(list(vec![1.0; 29])), rect(0, 0, w, h), (w, h)).is_err());
+    }
+
+    #[test]
+    fn statistics_of_the_whole_readout() {
+        let mut data = statistics([([16383, 8192, 4 * 4096, 4 * 4096], [4; 4]); 4]);
+        // Header, one other block, then the grid.
+        data[24..26].copy_from_slice(&0x8007u16.to_le_bytes());
+        let sharpness = [1000, 0, 100, 0, 3000, 0, 300, 0];
+        let focus = Block::new(0x8006).longs([0; 10]).longs(sharpness).finish(80);
+        data.truncate(24 + 48 + 4 * 48);
+        data.extend(focus);
+        let size = data.len() as u32 - 8;
+        data[4..8].copy_from_slice(&size.to_le_bytes());
+        let stats = decode(&data, 7, rect(0, 0, 8, 8), true).unwrap();
+        assert!((stats.mean_rgb[0] - 0.25).abs() < 1e-3);
+        assert_eq!(stats.sharpness, 0.1);
+    }
+
     #[test]
     fn statistics_are_read() {
         let full = [4; 4];
         let grey = ([16383, 8192, 4 * 4096, 4 * 4096], full);
         let clipped = ([0, 0, 0, 0], [0, 4, 0, 0]);
         let data = statistics([grey, grey, clipped, ([0; 4], full)]);
-        let top = decode(&data, 7, rect(0, 0, 8, 4)).unwrap();
+        let top = decode(&data, 7, rect(0, 0, 8, 4), false).unwrap();
         assert_eq!((top.sequence, top.luma_histogram.iter().sum::<u32>()), (7, 2));
         assert!((top.mean_rgb[0] - 0.25).abs() < 1e-3 && (top.mean_rgb[2] - 0.125).abs() < 1e-3);
         assert!((top.mean_luma().unwrap() - 0.241).abs() < 2e-3, "{:?}", top.mean_luma());
         assert_eq!(top.sharpness, 0.25);
         // Saturated pixels are missing in the sums, but count as white.
-        let bottom = decode(&data, 7, rect(1, 5, 2, 2)).unwrap();
+        let bottom = decode(&data, 7, rect(1, 5, 2, 2), false).unwrap();
         assert!((bottom.mean_luma().unwrap() - 237.0 / 256.0).abs() < 1e-2);
         assert_eq!(bottom.mean_rgb, [0.0; 3]);
         for end in [0, 7, 20, 60, data.len() - 1] {
-            assert!(decode(&data[..end], 7, rect(0, 0, 8, 8)).is_none(), "{end} bytes");
+            assert!(decode(&data[..end], 7, rect(0, 0, 8, 8), false).is_none(), "{end} bytes");
         }
     }
 }

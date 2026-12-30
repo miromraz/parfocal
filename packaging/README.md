@@ -151,6 +151,27 @@ a normal one. So, like Android, the daemon then enlarges a normal one, sets
 This needs hardware that processes the stream and photos, and the
 manufacturer's tuning. Other streams answer `NotSupported`.
 
+A program that makes photos of its own can borrow the raw frames.
+`Prepare({'Raws': u})` keeps up to 16 of them ready, which takes 15 MB for each
+at 12 megapixels, and chooses a mode with all columns of the sensor for the
+stream. `Borrow(u count) → (h, a(ha{sv}))` then returns the newest ones, oldest
+first. The first descriptor is the loan. Close it soon: only then does the
+sensor get the buffers back. The others are DMA-BUFs, so read them between
+two `DMA_BUF_IOCTL_SYNC`. Their facts are
+
+| Fact | Type | Content |
+|-|-|-|
+| `Width`, `Height`, `Stride` | u | `Stride` is in bytes |
+| `Format` | s | the V4L2 format, for example `pRAA` |
+| `Timestamp` | x | start of the frame in CLOCK_MONOTONIC, in nanoseconds, as in the stream |
+| `ReadoutTime` | x | from the first line to the last, in nanoseconds |
+| `ExposureTime`, `Gain` | d | microseconds, and the gain that these pixels have |
+| `WhiteBalance` | ad | gains for red and blue |
+| `ColourMatrix` | ad | from white-balanced sensor colours to sRGB, row by row |
+| `Temperature` | d | of the light in kelvin, only with a control service |
+| `FocusPosition` | i | the lens position for its driver, only with a lens |
+| `Notes` | ad | 16 numbers that a control service leaves for such programs |
+
 The root has two writable properties.
 
 * `DefaultCamera` (s) holds a camera Id or the empty string for no preference.
