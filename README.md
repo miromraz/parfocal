@@ -3,10 +3,10 @@
 A camera stack for phones and embedded boards that run mainline Linux. It talks to the
 kernel's Media Controller and V4L2 interfaces directly and does not use libcamera.
 
-**Status, 29 December 2026:** the daemon `parfocald` gives the cameras of a Pixel 4a and a
+**Status, 30 December 2026:** the daemon `parfocald` gives the cameras of a Pixel 4a and a
 Galaxy A52 4G to apps through PipeWire. On the A52 it has replaced libcamera for desktop apps:
 GNOME Snapshot takes photos and records 1080p video with sound from four cameras at about
-30 frames per second. On the Pixel, Snapshot 51 streamed from it in a test.
+30 frames per second. The Galaxy A52's own photo app uses it too. On the Pixel, Snapshot 51 streamed from it in a test.
 The colours in this repository are not calibrated, so they are only roughly right, and nothing
 was tested in daylight yet. No package exists. AI assistants wrote most of the code.
 
@@ -20,6 +20,8 @@ was tested in daylight yet. No package exists. AI assistants wrote most of the c
 | PipeWire cameras, several apps per camera, power-down when unused | Work on both phones |
 | D-Bus control of manual settings | Works on both phones |
 | Torch over D-Bus | Not tried on a phone |
+| Merged photos, HDR, night photos and bursts | Work on the Galaxy A52 with the photo processors and the phone's own tuning. Merged photos take 1.3 seconds until the file is saved, HDR 2 to 3 and night 3 to 4. A burst has 7 to 11 photos per second, Android's has 10. The ultra-wide camera's lines are straightened |
+| Android's own exposure, white balance, focus, lens shading and face detection | Work on the Galaxy A52 if the owner has installed the phone's libraries, see [control services](docs/control-service.md). Without them parfocal uses its own control and does not look for faces |
 | Colour matrices and lens shading | Supported in the tuning files, no sensor measured |
 | Image processor of the Snapdragon 720G (Titan 170) | Works on all five cameras of the Galaxy A52, with a kernel driver that is not in mainline yet. Uses crop, scaling, black level, lens shading, white balance, colour matrix, gamma and the brightness and focus statistics |
 | Its noise and sharpening processor (IPE), with the motion estimator (LRME) | Works for preview and video up to 1920x1088 on all five cameras of the Galaxy A52, at 30 frames per second. Needs drivers that are not in mainline yet and the phone's own tuning, see [stock tuning](#stock-tuning) |
@@ -145,8 +147,11 @@ follows the plan only while the noise filters run.
 In a dark room at 720p, fine noise in the flattest parts of the picture was 0.1 to 1.6 with
 stock tuning and 0.7 to 1.8 with GPU processing. Only the macro camera got noisier, because its
 plan exposes for 50 instead of 66 ms. In room light, full-size photos had 0.3 to 1.0 with the photo
-processors and 0.9 to 3.9 with GPU processing. Not there yet: photos merged from several
-frames, HDR, and straightening the ultra-wide camera's lines. No picture was compared with Android's own camera yet.
+processors and 0.9 to 3.9 with GPU processing.
+
+The correction of the lens shading in photos was checked with seven photos recorded on Android,
+from the main, ultra-wide, front and macro cameras. All 1024 values are equal in each of them.
+No scene was photographed with both systems side by side yet.
 
 ## What the kernel has to provide
 

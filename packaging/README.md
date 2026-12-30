@@ -151,6 +151,10 @@ stream pauses for about two seconds. In little light such a photo is worse than
 a normal one. So, like Android, the daemon then enlarges a normal one, sets
 `Enlarged`, and the stream goes on.
 
+With `Burst` = `true`, the photo is of one frame and belongs to a series: each
+call gets a frame at least three after that of the call before. Up to 16 calls may wait
+at once. Send new ones for as long as the series goes on.
+
 This needs hardware that processes the stream and photos, and the
 manufacturer's tuning. Other streams answer `NotSupported`.
 
