@@ -1,12 +1,19 @@
-//! Runs on a phone with free cameras: `hardware --ignored --nocapture`.
+//! Runs on a phone with free cameras: `hardware --ignored --nocapture`. For photos,
+//! PARFOCAL_TUNING is the directory with the manufacturer's tuning.
 
 use parfocal_discovery::{MediaGraph, Roots};
 use parfocal_pipeline::{
     camss::{CamssBackend, CamssDevice},
+    developer::{Developer, Kind},
     Error, FrameControls, HardwareIspBackend, IspSettings, PipelineBackend, StreamUse,
 };
-use parfocal_v4l2::{Link, MediaDevice, Rect};
-use std::{thread::sleep, time::Duration};
+use parfocal_v4l2::{DmaBuf, Link, MediaDevice, PixelFormat, Rect};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    thread::sleep,
+    time::{Duration, Instant},
+};
 
 const FRAMES: u32 = 45;
 
@@ -14,13 +21,9 @@ fn enabled(media: &MediaDevice) -> Vec<Link> {
     media.topology().unwrap().links.into_iter().filter(Link::enabled).collect()
 }
 
-/// Starts every camera that can run next to the others, checks that no frame is lost,
-/// and that everything is back as before afterwards. Then the rest get their turn.
-#[test]
-#[ignore = "needs a phone with Qualcomm CAMSS"]
-fn cameras_stream_at_the_same_time() {
+fn camss() -> (PathBuf, MediaDevice, MediaGraph) {
     let roots = Roots::default();
-    let (path, media, graph) = roots
+    roots
         .nodes("media")
         .unwrap()
         .into_iter()
@@ -29,7 +32,15 @@ fn cameras_stream_at_the_same_time() {
             let graph = MediaGraph::read(&roots, &path, &media).ok()?;
             (graph.bridge.info.driver == "qcom-camss").then_some((path, media, graph))
         })
-        .expect("no CAMSS device");
+        .expect("no CAMSS device")
+}
+
+/// Starts every camera that can run next to the others, checks that no frame is lost,
+/// and that everything is back as before afterwards. Then the rest get their turn.
+#[test]
+#[ignore = "needs a phone with Qualcomm CAMSS"]
+fn cameras_stream_at_the_same_time() {
+    let (path, media, graph) = camss();
     let before = enabled(&media);
     let device = CamssDevice::open(&path).unwrap();
     assert!(matches!(CamssDevice::open(&path), Err(Error::Busy(_))), "a second owner got the device");
@@ -90,16 +101,7 @@ fn cameras_stream_at_the_same_time() {
 #[test]
 #[ignore = "needs a phone with an extended Qualcomm CAMSS driver"]
 fn raw_frames_beside_the_pictures() {
-    let roots = Roots::default();
-    let (path, graph) = roots
-        .nodes("media")
-        .unwrap()
-        .into_iter()
-        .find_map(|path| {
-            let graph = MediaGraph::read(&roots, &path, &MediaDevice::open(&path).ok()?).ok()?;
-            (graph.bridge.info.driver == "qcom-camss").then_some((path, graph))
-        })
-        .expect("no CAMSS device");
+    let (path, _, graph) = camss();
     let device = CamssDevice::open(&path).unwrap();
     let mut backend = CamssBackend::new(device);
     backend.keep_raw(6);
@@ -148,5 +150,112 @@ fn raw_frames_beside_the_pictures() {
         println!("  gaps: {} and {}", gaps(&pictures), gaps(&raws));
         assert!(n as u32 >= FRAMES && gaps(&pictures) == 0, "{pictures:?}");
         assert!(m + 6 >= n && gaps(&raws) == 0, "{raws:?}");
+    }
+}
+
+/// The A52's cameras by the width of their photos, with the name of their tuning.
+const TUNING: [(u32, &str); 4] =
+    [(4624, "samsung,s5kgw1p"), (4000, "samsung,s5k3l6xx"), (3264, "sony,imx616"), (2576, "galaxycore,gc5035-macro")];
+/// Parts of a picture in each direction.
+const PARTS: usize = 24;
+
+/// The mean of each part of a plane. The first `width` bytes of a line count.
+fn brightness(buffer: &DmaBuf, format: &PixelFormat, width: usize) -> Vec<f64> {
+    // SAFETY: nobody writes to the buffer any more.
+    let data = unsafe { buffer.map().unwrap() };
+    let (stride, height) = (format.stride as usize, format.height as usize);
+    let mut sums = vec![(0u64, 0u64); PARTS * PARTS];
+    for (y, line) in data.chunks(stride).take(height).enumerate().step_by(4) {
+        for (x, value) in line[..width].iter().enumerate().filter(|(x, _)| x % 5 < 4) {
+            let (sum, count) = &mut sums[y * PARTS / height * PARTS + x * PARTS / width];
+            (*sum, *count) = (*sum + u64::from(*value), *count + 1);
+        }
+    }
+    sums.iter().map(|(sum, count)| *sum as f64 / *count as f64).collect()
+}
+
+fn correlation(a: &[f64], b: &[f64]) -> f64 {
+    let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
+    let (ma, mb) = (mean(a), mean(b));
+    let sum = |f: &dyn Fn(f64, f64) -> f64| a.iter().zip(b).map(|(x, y)| f(x - ma, y - mb)).sum::<f64>();
+    sum(&|x, y| x * y) / (sum(&|x, _| x * x) * sum(&|_, y| y * y)).sqrt()
+}
+
+/// Photos from raw frames show the same as these.
+#[test]
+#[ignore = "needs a phone with the photo processors of Titan 170"]
+fn photos_from_raw_frames() {
+    let tuning = std::env::var("PARFOCAL_TUNING").expect("PARFOCAL_TUNING is not set");
+    let (path, _, graph) = camss();
+    let device = CamssDevice::open(&path).unwrap();
+    for camera in graph.cameras() {
+        let mut backend = CamssBackend::new(device.clone());
+        let config = backend.configure_streams(&graph, &camera, StreamUse::Still { max_pixels: 16_100_000 }).unwrap();
+        let format = config.format;
+        let Some((_, name)) = TUNING.iter().find(|(width, _)| *width == format.width) else {
+            println!("{}: no tuning for {} pixels", camera.id, format.width);
+            continue;
+        };
+        let tree = fs::read(Path::new(&tuning).join(format!("{name}-photo.tree"))).unwrap();
+        let (mut developer, pixels) = Developer::open(&tree, format).unwrap();
+
+        let buffers: Vec<DmaBuf> =
+            backend.allocate_dmabufs(4).unwrap().iter().map(|b| b.try_clone().unwrap()).collect();
+        let state = backend.sensor_state().unwrap();
+        let lines = state.exposure_lines.max;
+        let controls = FrameControls { exposure_lines: Some(lines), ..Default::default() };
+        for index in 0..buffers.len() as u32 {
+            backend.queue_request(index, &controls).unwrap();
+        }
+        backend.start().unwrap();
+        let mut frames = vec![];
+        for _ in 0..400 {
+            match backend.handle_frame_done().unwrap() {
+                // The first ones have other settings.
+                Some(frame) if frame.sequence < 6 => {
+                    backend.queue_request(frame.index, &controls).unwrap();
+                }
+                Some(frame) => frames.push(frame),
+                None => sleep(Duration::from_millis(5)),
+            }
+            if frames.len() == 3 {
+                break;
+            }
+        }
+        assert_eq!(frames.len(), 3, "{name}: no frames");
+        let mode = config.sensor.unwrap();
+        let settings = IspSettings {
+            black_level: [0.0625; 4],
+            exposure_ns: f64::from(lines) * mode.line_ns,
+            gain: 1.0,
+            digital_gain: 1.0,
+            white_balance: [1.9, 1.0, 1.9],
+            colour_matrix: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            lens_shading: None,
+            crop: Rect { left: 0, top: 0, width: mode.size.0, height: mode.size.1 },
+            meter: None,
+        };
+        let raws: Vec<_> = frames.iter().map(|f| (&buffers[f.index as usize], settings)).collect();
+        // The camera goes on in the meantime.
+        let kinds = [Kind::Single];
+        for kind in kinds {
+            let start = Instant::now();
+            let photo = developer.make(&raws, kind).unwrap();
+            let ms = start.elapsed().as_millis();
+            let raw = brightness(raws[2].0, &format, format.width as usize / 4 * 5);
+            let shown = brightness(&photo, &pixels, pixels.width as usize);
+            let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
+            // Lens shading and tones differ, so roughly. Upside down, it shows something else.
+            let light: Vec<f64> = raw.iter().map(|v| (v - 16.0).max(0.0).sqrt()).collect();
+            let turned: Vec<f64> = light.iter().rev().copied().collect();
+            let (same, other) = (correlation(&light, &shown), correlation(&turned, &shown));
+            println!(
+                "{name} {kind:?}: {ms} ms, brightness {:.1} of {:.1}, alike {same:.3}, turned {other:.3}",
+                mean(&shown),
+                mean(&raw)
+            );
+            assert!(same > 0.6 && same > other + 0.2, "{name} {kind:?}: the photo shows something else");
+        }
+        backend.teardown().unwrap();
     }
 }

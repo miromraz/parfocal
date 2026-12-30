@@ -3,7 +3,10 @@
 
 use crate::stream::isp_settings;
 use parfocal_3a::{Processing, Tuning};
-use parfocal_pipeline::{camss::Developer, HardwareIspBackend};
+use parfocal_pipeline::{
+    developer::{Developer, Kind},
+    HardwareIspBackend,
+};
 use parfocal_softisp::output_format;
 use parfocal_v4l2::{DmaBuf, Frame, PixelFormat, Rect};
 use std::{
@@ -46,8 +49,7 @@ pub(crate) struct Photos {
     held: VecDeque<(Frame, Processing)>,
     /// The raw frame that the thread reads.
     lent: Option<u32>,
-    worker: Option<JoinHandle<Option<Developer>>>,
-    developer: Option<Developer>,
+    worker: Option<JoinHandle<()>>,
 }
 
 /// What a stream knows about its frames.
@@ -81,8 +83,7 @@ impl Photos {
         used: impl Fn(u32) -> Processing,
         taken: Taken,
     ) -> io::Result<()> {
-        if let Some(worker) = self.worker.take_if(|w| w.is_finished()) {
-            self.developer = worker.join().unwrap_or(None);
+        if self.worker.take_if(|w| w.is_finished()).is_some() {
             if let Some(index) = self.lent.take() {
                 capture.give_raw(index).map_err(io::Error::other)?;
             }
@@ -97,26 +98,22 @@ impl Photos {
         if self.wanted.is_none() {
             return Ok(());
         }
-        let Some((raw, order, buffers)) = capture.raw_frames() else {
+        let Some((raw, _, buffers)) = capture.raw_frames() else {
             let reply = self.wanted.take().unwrap();
             reply(Err(io::Error::new(io::ErrorKind::Unsupported, "no raw frames beside this stream")));
             return Ok(());
         };
         let Some((frame, used)) = self.held.pop_back() else { return Ok(()) };
         let buffer = buffers[frame.index as usize].try_clone().map_err(io::Error::other)?;
-        let (mut developer, data, tuning) = (self.developer.take(), self.tuning.clone(), taken.tuning.cloned());
+        let (data, tuning) = (self.tuning.clone().unwrap_or_default(), taken.tuning.cloned());
         let (reply, Taken { line_ns, shown, .. }) = (self.wanted.take().unwrap(), taken);
         let whole = Rect { left: 0, top: 0, width: raw.width, height: raw.height };
-        let make = move |developer: &mut Option<Developer>| -> io::Result<Photo> {
+        let make = move || -> io::Result<Photo> {
             let settings = isp_settings(tuning.as_ref(), &used, line_ns, (whole, None));
-            if developer.is_none() {
-                *developer = Some(Developer::open(&data.unwrap_or_default(), raw, order).map_err(io::Error::other)?);
-            }
-            let developer = developer.as_mut().unwrap();
-            let format = developer.format();
-            let picture = developer.make(&[(&buffer, settings)]).map_err(io::Error::other)?;
+            let (mut developer, format) = Developer::open(&data, raw).map_err(io::Error::other)?;
+            let picture = developer.make(&[(&buffer, settings)], Kind::Single).map_err(io::Error::other)?;
             Ok(Photo {
-                picture: copy(picture, format)?,
+                picture: copy(&picture, format)?,
                 format: output_format(format.width, format.height, format.fourcc)?,
                 shown,
                 exposure_us: f64::from(used.exposure.lines) * line_ns / 1000.0,
@@ -126,18 +123,12 @@ impl Photos {
             })
         };
         self.lent = Some(frame.index);
-        self.worker = Some(thread::Builder::new().name("parfocal-photo".into()).spawn(move || {
-            let photo = make(&mut developer);
-            // Nobody knows what a failure left behind.
-            let developer = developer.filter(|_| photo.is_ok());
-            reply(photo);
-            developer
-        })?);
+        self.worker = Some(thread::Builder::new().name("parfocal-photo".into()).spawn(move || reply(make()))?);
         Ok(())
     }
 }
 
-/// Programs cannot `read` a DMA-BUF, and this one is for the next photo.
+/// Programs cannot `read` a DMA-BUF.
 fn copy(picture: &DmaBuf, format: PixelFormat) -> io::Result<OwnedFd> {
     // SAFETY: static, nul-terminated name. The new descriptor belongs to nobody else.
     let mut file = unsafe {
@@ -146,7 +137,7 @@ fn copy(picture: &DmaBuf, format: PixelFormat) -> io::Result<OwnedFd> {
             fd => File::from_raw_fd(fd),
         }
     };
-    // SAFETY: the developer is done with it and gets no other work before this returns.
+    // SAFETY: the developer is done with it.
     let picture = unsafe { picture.map() }.map_err(io::Error::other)?;
     let (width, stride) = (format.width as usize, format.stride as usize);
     let lines = picture.chunks_exact(stride).take(format.height as usize * 3 / 2);

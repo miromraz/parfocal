@@ -14,15 +14,11 @@ use std::{
     collections::VecDeque,
     os::fd::{AsFd, BorrowedFd},
     sync::Arc,
-    thread::sleep,
-    time::{Duration, Instant},
 };
 
 /// Names of the video nodes.
-const DEVELOPER: &str = "qcom-icp-bps";
-const FINISHER: &str = "qcom-icp-ipe-still";
-/// Both processors together need a tenth of this for a photo.
-const STUCK: Duration = Duration::from_secs(2);
+pub(crate) const DEVELOPER: &str = "qcom-icp-bps";
+pub(crate) const FINISHER: &str = "qcom-icp-ipe-still";
 /// The picture with a quarter, a sixteenth and a 64th of the width as well, in formats that
 /// only the two processors know.
 const PYRAMID: FourCc = FourCc(u32::from_le_bytes(*b"QBPY"));
@@ -58,32 +54,17 @@ pub(crate) struct Photo {
 impl Photo {
     /// `raw` and `order` describe the frames. Returns the format of the photos, too.
     pub fn open(tree: Arc<Tree>, raw: PixelFormat, order: BayerOrder) -> Result<(Self, PixelFormat)> {
-        let size = (raw.width, raw.height);
-        let (developer, [input, developed]) = converter(DEVELOPER, size, raw.fourcc)?;
-        let (finisher, [pyramid, output]) = converter(FINISHER, size, PYRAMID)?;
-        let same = |planes: &Planes, fourcc| (planes.width, planes.height, planes.fourcc) == (size.0, size.1, fourcc);
-        let fits = same(&input, raw.fourcc)
-            && input.stride == raw.stride
-            && input.sizes == [raw.stride * raw.height]
-            && same(&developed, PYRAMID)
-            && developed == pyramid
-            && same(&output, NV12)
-            && output.sizes == [output.stride * output.height * 3 / 2];
-        if !fits {
-            return Err(Error::Unsupported(format!("no photos of {raw:?}: {input:?} {developed:?} {output:?}")));
-        }
-        let format =
-            PixelFormat { width: size.0, height: size.1, fourcc: NV12, stride: output.stride, size: output.sizes[0] };
+        let (developer, finisher, developed, format) = processors(raw)?;
         let memory = |bytes: u32| Ok((DmaBuf::allocate(bytes as usize)?, bytes));
         let photo = Self {
             developer,
             finisher,
             tree,
-            picture: Picture { width: size.0, height: size.1, passes: developed.sizes.len() },
-            raw: PixelFormat { size: input.sizes[0], ..raw },
+            picture: Picture { width: raw.width, height: raw.height, passes: developed.len() },
+            raw: PixelFormat { size: raw.stride * raw.height, ..raw },
             order,
             inputs: vec![],
-            developed: developed.sizes.into_iter().map(memory).collect::<Result<_>>()?,
+            developed: developed.into_iter().map(memory).collect::<Result<_>>()?,
             outputs: vec![],
             size: format.size,
             free: VecDeque::new(),
@@ -94,12 +75,7 @@ impl Photo {
             newest: None,
             statistics: VecDeque::new(),
         };
-        // Better now than at the first frame, because the caller still has another way.
-        let white_balance = [2.0, 1.0, 2.0];
-        let shot =
-            Shot { gain: 1.0, lux: 200.0, temperature_k: 5000.0, contrast: 1.0, digital_gain: 1.0, white_balance };
-        bps(&photo.tree, &shot)?;
-        still(&photo.tree, &shot, photo.picture)?;
+        rehearse(&photo.tree, photo.picture)?;
         Ok((photo, format))
     }
 
@@ -211,53 +187,43 @@ impl Photo {
     }
 }
 
-/// Makes photos of raw frames that a stream kept, one after the other.
-pub struct Developer {
-    photo: Photo,
-    format: PixelFormat,
+/// Opens both processors for raw frames of this format. Returns the bytes of the developed
+/// picture and its small copies, and the format of the photo, too.
+pub(crate) fn processors(raw: PixelFormat) -> Result<(Converter, Converter, Vec<u32>, PixelFormat)> {
+    let size = (raw.width, raw.height);
+    let (developer, [input, developed]) = converter(DEVELOPER, size, raw.fourcc)?;
+    let (finisher, [pyramid, output]) = converter(FINISHER, size, PYRAMID)?;
+    let same = |planes: &Planes, fourcc| (planes.width, planes.height, planes.fourcc) == (size.0, size.1, fourcc);
+    let fits = same(&input, raw.fourcc)
+        && input.stride == raw.stride
+        && input.sizes == [raw.stride * raw.height]
+        && same(&developed, PYRAMID)
+        && developed == pyramid
+        && same(&output, NV12)
+        && output.sizes == [output.stride * output.height * 3 / 2];
+    if !fits {
+        return Err(Error::Unsupported(format!("no photos of {raw:?}: {input:?} {developed:?} {output:?}")));
+    }
+    let format =
+        PixelFormat { width: size.0, height: size.1, fourcc: NV12, stride: output.stride, size: output.sizes[0] };
+    Ok((developer, finisher, developed.sizes, format))
 }
 
-impl Developer {
-    /// `tuning` is the manufacturer's, as for the backend. `raw` and `order` describe the frames.
-    pub fn open(tuning: &[u8], raw: PixelFormat, order: BayerOrder) -> Result<Self> {
-        let (photo, format) = Photo::open(Arc::new(Tree::parse(tuning)?), raw, order)?;
-        Ok(Self { photo, format })
-    }
-
-    /// Of the photos.
-    pub fn format(&self) -> PixelFormat {
-        self.format
-    }
-
-    /// Waits until the photo is finished. After an error, open another developer.
-    pub fn make(&mut self, frames: &[(&DmaBuf, IspSettings)]) -> Result<&DmaBuf> {
-        let [(raw, settings)] = frames else {
-            return Err(Error::Unsupported(format!("a photo of {} frames", frames.len())));
-        };
-        let photo = &mut self.photo;
-        if photo.outputs.is_empty() {
-            photo.allocate(&[raw.try_clone()?], 1)?;
-        }
-        photo.inputs = vec![raw.try_clone()?];
-        let frame = Frame { index: 0, sequence: 0, timestamp_ns: 0, bytes_used: self.format.size, corrupt: false };
-        photo.waiting = Some((frame, shot(settings)));
-        photo.give(0)?;
-        let begin = Instant::now();
-        while photo.advance()?.1.is_none() {
-            if begin.elapsed() > STUCK {
-                return Err(Error::Unsupported("the processors do not finish".into()));
-            }
-            sleep(Duration::from_millis(1));
-        }
-        Ok(&photo.outputs[0])
-    }
+/// Whether the tuning has all for a photo. Better now than at the first frame, because the
+/// caller still has another way.
+pub(crate) fn rehearse(tree: &Tree, picture: Picture) -> Result<()> {
+    let white_balance = [2.0, 1.0, 2.0];
+    let shot = Shot { gain: 1.0, lux: 200.0, temperature_k: 5000.0, contrast: 1.0, digital_gain: 1.0, white_balance };
+    bps(tree, &shot)?;
+    still(tree, &shot, picture)?;
+    Ok(())
 }
 
-fn check(good: bool, name: &str) -> Result<()> {
+pub(crate) fn check(good: bool, name: &str) -> Result<()> {
     good.then_some(()).ok_or_else(|| Error::Unsupported(format!("{name} failed")))
 }
 
-fn send(to: &Converter, controls: &[(u32, Vec<u8>)]) -> Result<()> {
+pub(crate) fn send(to: &Converter, controls: &[(u32, Vec<u8>)]) -> Result<()> {
     let controls: Vec<_> = controls.iter().map(|(id, data)| (*id, &data[..])).collect();
     Ok(to.set_controls(&controls)?)
 }
