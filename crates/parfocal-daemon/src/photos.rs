@@ -429,6 +429,7 @@ impl Raw {
             let Rect { left, top, width, height } = shown;
             shown = Rect { left: 2 * left, top: 2 * top, width: 2 * width, height: 2 * height };
         }
+        developer.faces.clone_from(&faces);
         let made = developer.make(&raws, &plan).map_err(io::Error::other)?;
         Ok(Photo {
             picture: copy(&made.picture, format)?,

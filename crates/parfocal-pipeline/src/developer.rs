@@ -73,6 +73,9 @@ pub struct Developer {
     format: PixelFormat,
     /// How many times wider the photos are than the raw frames.
     scale: u32,
+    /// Left, top, width and height of faces, as fractions of the photo. High dynamic range gets
+    /// light for them.
+    pub faces: Vec<[f64; 4]>,
 }
 
 /// A finished photo, and what became of the plan for it.
@@ -115,7 +118,7 @@ impl Developer {
         let (_, _, _, picture, format) = processors(raw, 1)?;
         rehearse(&tree, picture)?;
         let lens = Lens::new(&tree)?;
-        Ok((Self { tree, merged, lens, raw, picture, format, scale: 1 }, format))
+        Ok((Self { tree, merged, lens, raw, picture, format, scale: 1, faces: vec![] }, format))
     }
 
     /// Make photos of twice the width and height from now on. Returns their format.
@@ -258,7 +261,10 @@ impl Developer {
         let stops = plan.pictures.iter().map(|(stops, _)| stops.unwrap_or(0.0));
         let pictures: Vec<_> = pictures.iter().map(|p| p.as_ref().unwrap_or(merged)).zip(stops).collect();
         let photo = DmaBuf::allocate(self.format.size as usize)?;
-        Helper::connect()?.hdr(&self.light(first)?, plan.kind == Kind::LowLightHdr, self.format, &pictures, &photo)?;
+        let mut helper = Helper::connect()?;
+        let light = self.light(first)?;
+        helper.faces(&light, self.format, &self.faces)?;
+        helper.hdr(&light, plan.kind == Kind::LowLightHdr, self.format, &pictures, &photo)?;
         Ok(photo)
     }
 

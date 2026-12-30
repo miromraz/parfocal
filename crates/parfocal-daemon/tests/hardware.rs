@@ -396,7 +396,7 @@ fn photos_beside_a_stream() {
             };
             let (at, shown) = asked.unwrap();
             println!(
-                "{name} photo {round}: {:?} of {}, {}x{} (enlarged: {}) after {} ms, {} ms from the last picture, longest gap {} ms, {:.0} us x{:.2}",
+                "{name} photo {round}: {:?} of {}, {}x{} (enlarged: {}) after {} ms, {} ms from the last picture, longest gap {} ms, {:.0} us x{:.2}, faces {:.3?}",
                 photo.kind,
                 photo.frames,
                 photo.format.width,
@@ -407,6 +407,7 @@ fn photos_beside_a_stream() {
                 longest / 1_000_000,
                 photo.exposure_us,
                 photo.gain,
+                photo.faces,
             );
             if let (Ok(out), 2) = (std::env::var("PARFOCAL_OUT"), round) {
                 let (w, h) = (photo.format.width, photo.format.height);
