@@ -175,8 +175,8 @@ impl Ipe {
     }
 
     /// Returns the format of the output, too.
-    pub fn open(program: Program, tree: Tree) -> Result<(Self, PixelFormat)> {
-        let settings = Video::new(tree, program.size, if program.simple() { 1 } else { PASSES })?;
+    pub fn open(program: Program, tree: Tree, fps: u32) -> Result<(Self, PixelFormat)> {
+        let settings = Video::new(tree, program.size, if program.simple() { 1 } else { PASSES }, fps)?;
         let name = if program.simple() { SIMPLE } else { PROCESSOR };
         let (processor, [input, output]) = converter(name, program.size, FourCc(0), program.stride)?;
         let sizes = [program.picture(), program.copies[0], program.copies[1]];

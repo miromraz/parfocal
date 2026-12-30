@@ -88,6 +88,8 @@ pub struct ModuleRule {
 pub struct ControlService {
     /// Width and height that the service was made for.
     pub readout: (u32, u32),
+    /// Only for streams with this many frames per second. Without it, for those up to 30.
+    pub fps: Option<u32>,
     pub exposure: PathBuf,
     /// Used for recordings instead.
     pub exposure_video: Option<PathBuf>,

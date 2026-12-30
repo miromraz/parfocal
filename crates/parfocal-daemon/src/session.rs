@@ -46,9 +46,10 @@ const RECENT: usize = 8;
 /// After this many frames, focus without phase images. Until then they may only be late.
 const BLIND: u32 = 10;
 
-/// Services for readouts that they know. One of them has to be there now.
+/// Services for readouts that they know. One of them has to be there now, or the stream needs
+/// the readout for its frame rate.
 pub(crate) fn readouts(services: &[ControlService]) -> Vec<(u32, u32)> {
-    services.iter().filter(|s| s.exposure.exists()).map(|s| s.readout).collect()
+    services.iter().filter(|s| s.fps.is_some() || s.exposure.exists()).map(|s| s.readout).collect()
 }
 
 /// Whether one of them moves the lens.

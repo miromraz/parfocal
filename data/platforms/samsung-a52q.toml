@@ -26,6 +26,13 @@ exposure_video = "/run/a52q-3a/3a-wide-samsung-video.sock"
 shading = "/run/a52q-3a/tintless.sock"
 focus = { socket = "/run/a52q-3a/af-wide-samsung.sock", video = "/run/a52q-3a/af-wide-samsung-video.sock", start = [365, 251] }
 
+[[module.service]]
+readout = [3328, 1872]
+fps = 60
+exposure = "/run/a52q-3a/3a-fast-samsung-video.sock"
+shading = "/run/a52q-3a/tintless.sock"
+focus = { socket = "/run/a52q-3a/af-fast-samsung-video.sock", start = [365, 251] }
+
 [[module]]
 board = "samsung,a52q"
 sensor = "samsung,s5k3l6xx"
@@ -47,6 +54,12 @@ readout = [3264, 2448]
 exposure = "/run/a52q-3a/3a-front-samsung.sock"
 exposure_video = "/run/a52q-3a/3a-front-samsung-video.sock"
 exposure_uhd = "/run/a52q-3a/3a-uhdfront-samsung-video.sock"
+shading = "/run/a52q-3a/tintless.sock"
+
+[[module.service]]
+readout = [3264, 1836]
+fps = 60
+exposure = "/run/a52q-3a/3a-fastfront-samsung-video.sock"
 shading = "/run/a52q-3a/tintless.sock"
 
 # The depth and macro cameras use the same sensor on the same I2C bus.

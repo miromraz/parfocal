@@ -227,6 +227,7 @@ pub struct CamssBackend {
     keep_raw: u32,
     /// Sizes to choose from for processed pictures.
     readouts: Vec<(u32, u32)>,
+    fps: u32,
     /// Capture phase images, too.
     phase: bool,
 }
@@ -238,7 +239,16 @@ const PHOTOS: u32 = 3;
 
 impl CamssBackend {
     pub fn new(device: Arc<CamssDevice>) -> Self {
-        Self { device, active: None, tuning: None, ipe_failed: false, keep_raw: 0, readouts: vec![], phase: false }
+        Self {
+            device,
+            active: None,
+            tuning: None,
+            ipe_failed: false,
+            keep_raw: 0,
+            readouts: vec![],
+            fps: 30,
+            phase: false,
+        }
     }
 
     /// The caller cleans up through `teardown`, also after an error.
@@ -392,7 +402,8 @@ impl CamssBackend {
             check_layout(&pixels, (width, height), NV12, width, 3)?;
             if let (Some(program), Some(tree)) = (program, &self.tuning) {
                 node.set_layout(PixelFormat { size: program.room(), ..pixels })?;
-                let (ipe, processed) = Ipe::open(program, Tree::clone(tree)).inspect_err(|_| self.ipe_failed = true)?;
+                let (ipe, processed) =
+                    Ipe::open(program, Tree::clone(tree), self.fps).inspect_err(|_| self.ipe_failed = true)?;
                 active.ipe = Some(ipe);
                 pixels = processed;
             }
@@ -751,8 +762,8 @@ impl HardwareIspBackend for CamssBackend {
         self.active.as_mut()?.isp.as_mut()?.take_raw_statistics()
     }
 
-    fn set_readouts(&mut self, sizes: Vec<(u32, u32)>, phase: bool) {
-        (self.readouts, self.phase) = (sizes, phase);
+    fn set_readouts(&mut self, sizes: Vec<(u32, u32)>, fps: u32, phase: bool) {
+        (self.readouts, self.fps, self.phase) = (sizes, fps, phase);
     }
 
     fn take_phase(&mut self, sequence: u32) -> Result<Option<PhaseFrame>> {

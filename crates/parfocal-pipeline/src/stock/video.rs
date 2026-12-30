@@ -62,7 +62,7 @@ pub struct Video {
     gamma: Vec<f64>,
     frames: u32,
     /// The tone mapping starts without a past for this many frames, until the first measured
-    /// light. It is one more at 60 frames per second, which we do not offer.
+    /// light.
     no_past: u32,
     /// What `held` was calculated for, and whether that had a frame to compare with.
     held_for: Option<([f32; 4], Option<[f32; 9]>, bool)>,
@@ -75,13 +75,13 @@ pub struct Video {
 impl Video {
     /// `width` and `height` are the size of the processor's input. `passes` is 1 for a
     /// program that filters only that, and else `PASSES`.
-    pub fn new(tree: Tree, (width, height): (u32, u32), passes: usize) -> Result<Self> {
+    pub fn new(tree: Tree, (width, height): (u32, u32), passes: usize, fps: u32) -> Result<Self> {
         Ok(Self {
             gamma: tree.get("ltm_gamma")?.numbers()?,
             tree,
             picture: Picture { width, height, passes },
             frames: 0,
-            no_past: 4,
+            no_past: if fps > 30 { 5 } else { 4 },
             held_for: None,
             held: vec![],
             lux: 0.0,
@@ -302,7 +302,7 @@ mod tests {
                 };
                 let stream = match &mut stream {
                     Some(stream) => stream,
-                    none => none.insert(Video::new(tree.clone(), (width as u32, height as u32), PASSES)?),
+                    none => none.insert(Video::new(tree.clone(), (width as u32, height as u32), PASSES, 30)?),
                 };
                 stream.frames += 1;
                 stream.no_past = no_past as u32;
@@ -338,7 +338,7 @@ mod tests {
                 };
                 assert!(gain > 0.0 && share > 0.0);
                 if id == 1.0 {
-                    stream = Some(Video::new(tree.clone(), (width as u32, height as u32), PASSES)?);
+                    stream = Some(Video::new(tree.clone(), (width as u32, height as u32), PASSES, 30)?);
                 }
                 let vectors: Vec<u8> = vectors.iter().flat_map(|v| (*v as i16).to_le_bytes()).collect();
                 let vectors = Some(&vectors[..]).filter(|v| !v.is_empty());
