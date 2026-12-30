@@ -23,7 +23,8 @@ was tested in daylight yet. No package exists. AI assistants wrote most of the c
 | Colour matrices and lens shading | Supported in the tuning files, no sensor measured |
 | Image processor of the Snapdragon 720G (Titan 170) | Works on all five cameras of the Galaxy A52, with a kernel driver that is not in mainline yet. Uses crop, scaling, black level, lens shading, white balance, colour matrix, gamma and the brightness and focus statistics |
 | Its noise and sharpening processor (IPE), with the motion estimator (LRME) | Works for preview and video up to 1920x1088 on all five cameras of the Galaxy A52, at 30 frames per second. Needs drivers that are not in mainline yet and the phone's own tuning, see [stock tuning](#stock-tuning) |
-| The two photo processors (BPS and IPE) | Work for full-size photos of a single frame on four cameras of the Galaxy A52, about 7 per second at 16 megapixels. The depth camera has no tuning for them, so the GPU develops its photos. Same drivers and tuning needed |
+| The two photo processors (BPS and IPE) | Work for full-size photos of a single frame on all five cameras of the Galaxy A52, about 7 per second at 16 megapixels. Same drivers and tuning needed |
+| Photos beside a running stream | Work on the Galaxy A52 with these processors, over D-Bus. 0.15 to 0.3 seconds from the request to the picture, and the stream goes on |
 
 ## Try it
 
