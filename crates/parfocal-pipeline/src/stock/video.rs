@@ -268,6 +268,7 @@ pub(super) fn bytes(numbers: &[u32]) -> Vec<u8> {
 mod tests {
     use super::{
         super::{
+            ife::ife,
             motion::IDENTITY,
             recorded::{check, stock},
         },
@@ -279,6 +280,47 @@ mod tests {
         let mut controls = vec![(GRA, vec![7; 4]), (STAGES, bytes(&[ALL_STAGES | GRAIN | EDGES]))];
         without_grain(&mut controls);
         assert_eq!(controls, [(GRA, vec![7; 4]), (STAGES, bytes(&[ALL_STAGES | EDGES]))]);
+    }
+
+    /// `PARFOCAL_TREES` is a directory with the `.tree` files of streams.
+    #[test]
+    #[ignore = "needs the manufacturer's tuning"]
+    fn accepts_every_light() {
+        let mut refused = std::collections::BTreeMap::new();
+        for file in std::fs::read_dir(std::env::var_os("PARFOCAL_TREES").unwrap()).unwrap() {
+            let path = file.unwrap().path();
+            let tree = Tree::parse(&std::fs::read(&path).unwrap()).unwrap();
+            for step in 0..60 * 4 * 2 * 2 {
+                let gain = 1.1f64.powi(step % 60);
+                let lux = f64::from(step / 60 % 4) * 150.0;
+                let temperature_k = 2500.0 + 4000.0 * f64::from(step / 240 % 2);
+                let contrast = 1.0 + f64::from(step / 480);
+                let white_balance = [2.0, 1.0, 2.0];
+                let light = Shot {
+                    gain,
+                    lux,
+                    temperature_k,
+                    contrast,
+                    digital_gain: 1.0,
+                    white_balance,
+                    matrix: None,
+                    tones: None,
+                };
+                let mut stream = Video::new(tree.clone(), (1920, 1088), PASSES, 30).unwrap();
+                let settings = [
+                    stream.controls(1, &light, None).map(drop),
+                    ife(&tree, &light, false, (2000, 1128)).map(drop),
+                    ife(&tree, &light, true, (2000, 1128)).map(drop),
+                ];
+                for (made, by) in settings.into_iter().zip(["ipe", "ife", "ife alone"]) {
+                    if let Err(why) = made {
+                        let seen = refused.entry((path.clone(), by, why.0)).or_insert((0, gain, lux, temperature_k));
+                        seen.0 += 1;
+                    }
+                }
+            }
+        }
+        assert!(refused.is_empty(), "{refused:#?}");
     }
 
     #[test]
