@@ -5,7 +5,7 @@ use super::maths::require;
 use super::{Picture, Result};
 use std::ops::{Add, Div, Mul, Sub};
 
-const IDENTITY: [f64; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+pub(super) const IDENTITY: [f64; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
 
 /// How far off a block may be, in squared pixels of the reduced picture.
 const TOLERANCE: f32 = 0.4;

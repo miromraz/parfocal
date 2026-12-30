@@ -8,14 +8,18 @@ use super::{
     Picture, Refused, Result, Shot, Tree,
 };
 
-/// The original varies the noise that it adds with the number of the request. A photo
-/// always has the same.
+/// The original varies the noise that it adds with the number of the request. The photos of
+/// Samsung's app always have the same.
 const REQUEST: u32 = 1;
 /// In `STAGES`.
 const TF_STAGE: u32 = 1 << 7;
 
 /// `picture` is the processor's input, which has all four sizes.
 pub fn still(tree: &Tree, shot: &Shot, picture: Picture) -> Result<Controls> {
+    still_of(tree, shot, picture, REQUEST)
+}
+
+fn still_of(tree: &Tree, shot: &Shot, picture: Picture, request: u32) -> Result<Controls> {
     require(picture.passes == 4, "a photo needs four sizes")?;
     let tree = tree.get("still")?;
     let Shot { gain, lux, contrast, .. } = *shot;
@@ -28,7 +32,7 @@ pub fn still(tree: &Tree, shot: &Shot, picture: Picture) -> Result<Controls> {
     let gamma = blend_rows(tree.get("ltm_gamma")?, "lux", lux)?;
     let tones = Ltm13::default().calculate(tree.get("ltm13")?, &gamma, lux, contrast, lux)?;
 
-    let mut controls = common(tree, shot, picture, REQUEST, grain(tree.get("gra")?, gain)?, &time, &tones)?;
+    let mut controls = common(tree, shot, picture, request, grain(tree.get("gra")?, gain, request)?, &time, &tones)?;
     controls.push((INPUT_ICA, bytes(&input_filter())));
     let mut stages = tree.get("stages")?.number()? as u32;
     // Without any strength the filter turns itself off, and then the driver wants no settings.
@@ -43,7 +47,7 @@ pub fn still(tree: &Tree, shot: &Shot, picture: Picture) -> Result<Controls> {
 
 /// Fine grain: how much for each brightness of Y, Cb and Cr, then the switches for the noise
 /// that hides steps (colour, brightness), the strength, and three seeds.
-fn grain(tuning: &Tree, gain: f64) -> Result<Vec<u8>> {
+pub(super) fn grain(tuning: &Tree, gain: f64, request: u32) -> Result<Vec<u8>> {
     const VALUES: usize = 1 + 3 * 32;
     let mut values = vec![];
     // The end of the last region that starts at a lower gain. Unlike elsewhere, the original
@@ -72,7 +76,8 @@ fn grain(tuning: &Tree, gain: f64) -> Result<Vec<u8>> {
         let node = tuning.get(name)?;
         Ok([node.item(0)?.number()? as u32, node.item(1)?.number()? as u32])
     };
-    Ok(bytes(&[tables, &pair("dither")?, &[*strength, 6 * REQUEST + 1], &pair("seeds")?].concat()))
+    let request = request.wrapping_mul(6).wrapping_add(1);
+    Ok(bytes(&[tables, &pair("dither")?, &[*strength, request], &pair("seeds")?].concat()))
 }
 
 /// How the processor reads its input: no margin, 8 bits, and the weights of the Catmull-Rom
@@ -92,7 +97,7 @@ fn input_filter() -> Vec<u32> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::recorded::check;
+    use super::super::recorded::{check, stock};
     use super::*;
 
     #[test]
@@ -117,6 +122,19 @@ mod tests {
                     }
                 }
                 Ok(results)
+            }
+        });
+    }
+
+    #[test]
+    #[ignore = "needs recordings, see the module stock"]
+    fn matches_the_original() {
+        stock("still", || {
+            |tree, input| {
+                let [gain, lux, temperature_k, contrast, width, height, request] = input.try_into().unwrap();
+                let shot = Shot { gain, lux, temperature_k, contrast, digital_gain: 1.0, white_balance: [1.0; 3] };
+                let picture = Picture { width: width as u32, height: height as u32, passes: 4 };
+                still_of(tree, &shot, picture, request as u32)
             }
         });
     }
@@ -153,10 +171,10 @@ mod tests {
         let known = tuning(vec![region([1.0, 2.0], 10.0), region([4.0, 8.0], 20.0)]);
         for (gain, value) in [(0.5, 10), (2.0, 10), (3.0, 15), (4.0, 20), (99.0, 20)] {
             let expected = [vec![value; 96], vec![1, 0, value, 7, 8, 9]].concat();
-            assert_eq!(grain(&known, gain), Ok(bytes(&expected)), "{gain}");
+            assert_eq!(grain(&known, gain, 1), Ok(bytes(&expected)), "{gain}");
         }
-        assert!(grain(&tuning(vec![]), 1.0).is_err());
-        assert!(grain(&tuning(vec![members(vec![("gain", list(&[1.0, 2.0])), ("v", list(&[1.0]))])]), 1.0).is_err());
+        assert!(grain(&tuning(vec![]), 1.0, 1).is_err());
+        assert!(grain(&tuning(vec![members(vec![("gain", list(&[1.0, 2.0])), ("v", list(&[1.0]))])]), 1.0, 1).is_err());
     }
 
     #[test]
