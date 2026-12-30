@@ -107,6 +107,19 @@ pub fn cc13(entry: &Tree, cct: f64, lux: f64, gain: f64) -> Result<[u32; 12]> {
     Ok(out)
 }
 
+/// The conversion to brightness and colour: 3 weights of brightness in 1/256 and its offset, 8
+/// weights of colour in 1/256, and the middle of both colours.
+pub fn cv12(entry: &Tree, cct: f64, lux: f64, gain: f64) -> Result<[u32; 14]> {
+    let regions = regions(entry)?;
+    let exposure = Exposure::of(entry, lux, gain)?.pair(&regions)?;
+    let values = by_light(&regions, exposure, cct, |table| table.get("values")?.numbers())?;
+    let mut out = [0; 14];
+    for (i, v) in exactly::<_, 14>(values, "CV: a wrong number of values")?.into_iter().enumerate() {
+        out[i] = if matches!(i, 3 | 12 | 13) { v as i32 } else { round_i32(v as f32 * 256.0)? } as u32;
+    }
+    Ok(out)
+}
+
 /// The gamma curves for green, blue and red, 257 knots each.
 pub fn gamma15(entry: &Tree, cct: f64, lux: f64, gain: f64) -> Result<[u16; 3 * 257]> {
     let regions = regions(entry)?;
@@ -301,6 +314,29 @@ impl Root {
 mod tests {
     use super::super::recorded;
     use super::*;
+
+    #[test]
+    fn conversion_between_two_colours_of_light() {
+        let list = |values: &[f64]| Tree::List(values.iter().map(|v| Tree::Number(*v)).collect());
+        let members =
+            |members: Vec<(&str, Tree)>| Tree::Members(members.into_iter().map(|(k, v)| (k.into(), v)).collect());
+        let table = |cct: [f64; 2], v: f64| {
+            let values = [0.299, 0.587, 0.114, 0.0, v, 0.5, -v, -0.338, 0.5, 0.5, -0.162, -0.162, 512.0, 512.0];
+            members(vec![("cct", list(&cct)), ("values", list(&values))])
+        };
+        let selection = members(vec![
+            ("led_index", Tree::Number(0.0)),
+            ("drc_gain", list(&[1.0, 12.0])),
+            ("hdr_triggers", list(&[])),
+            ("lux_index", list(&[1.0, 999.0])),
+        ]);
+        let tables = Tree::List(vec![table([1.0, 2000.0], 0.25), table([3000.0, 9999.0], 0.75)]);
+        let region = members(vec![("selection", selection), ("tables", tables)]);
+        let entry =
+            members(vec![("aec_exp_control", Tree::Text("lux_index".into())), ("regions", Tree::List(vec![region]))]);
+        let words = cv12(&entry, 2500.0, 300.0, 1.0).unwrap().map(|v| v as i32);
+        assert_eq!(words, [77, 150, 29, 0, 128, 128, -128, -87, 128, 128, -41, -41, 512, 512]);
+    }
 
     #[test]
     fn coloured_edges_until_the_gain_is_too_high() {

@@ -3,7 +3,7 @@
 use super::{
     anr::anr10,
     asf::asf30,
-    colour::{cac22, cc13, cs20, exactly, gamma15, tdl10},
+    colour::{cac22, cc13, cs20, cv12, exactly, gamma15, tdl10},
     ltm::{Ltm13, Tables},
     motion::{ica2_lut, Motion, Moved, IDENTITY},
     still::{grain, input_filter},
@@ -210,7 +210,13 @@ pub(super) fn common(
     let mut controls = vec![
         (CST, given::<21>(tree, "cst")?),
         (CCM, bytes(&cc13(tree.get("cc13")?, cct, lux, gain)?)),
-        (CV, given::<14>(tree, "cv")?),
+        (
+            CV,
+            match tree.member("cv12") {
+                Some(entry) => bytes(&cv12(entry, cct, lux, gain)?),
+                None => given::<14>(tree, "cv")?,
+            },
+        ),
         (GAMMA, gamma15(tree.get("gamma15")?, cct, lux, gain)?.iter().flat_map(|v| v.to_le_bytes()).collect()),
         (LTM_PARAMS, bytes(&tones.iq)),
         (LTM_LUTS, bytes(&tones.tables.concat())),
