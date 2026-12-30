@@ -290,6 +290,20 @@ fn photos_beside_a_stream() {
             Ok("hdr") => camera.prepare_photos(Wish::HighDynamicRange).unwrap(),
             Ok("plain") => camera.prepare_photos(Wish::Plain).unwrap(),
             Ok("night") => camera.prepare_photos(Wish::Night).unwrap(),
+            // An app that changes its mind while the stream runs.
+            Ok("change") => {
+                for wish in [Wish::HighDynamicRange, Wish::Night, Wish::Plain, Wish::Night] {
+                    camera.prepare_photos(wish).unwrap();
+                    let mut seen = 0;
+                    while seen < 20 {
+                        for f in camera.process().unwrap() {
+                            camera.release(f.buffer).unwrap();
+                            seen += 1;
+                        }
+                        sleep(Duration::from_millis(1));
+                    }
+                }
+            }
             _ => {}
         }
         for round in 0..3 {

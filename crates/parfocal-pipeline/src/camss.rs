@@ -404,7 +404,9 @@ impl CamssBackend {
         sensor.set_controls(&[(control::VBLANK, slowed.clamp(vblank.min, vblank.max))], None)?;
         if let Some(links) = &beside {
             // Pictures without photos beside them are worth more than none.
-            let linked = links.iter().filter(|l| !l.enabled()).try_for_each(|l| self.device.media.setup_link(l, true));
+            // Also those that seemed enabled: a stream that got killed leaves them so, and they are
+            // in conflict with the route above.
+            let linked = links.iter().try_for_each(|l| self.device.media.setup_link(l, true));
             let opened =
                 linked.map_err(Error::from).and_then(|()| Raws::open(graph, links, format, line_ns, self.keep_raw));
             match opened {
