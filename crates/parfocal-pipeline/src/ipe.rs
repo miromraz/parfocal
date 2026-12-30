@@ -293,8 +293,11 @@ impl Ipe {
 
 /// Open the converter with this name for an input of this size and format.
 pub(crate) fn converter(name: &str, size: (u32, u32), fourcc: FourCc) -> Result<(Converter, [Planes; 2])> {
-    let path = node(name).ok_or_else(|| Error::Unsupported(format!("no video node is called {name}")))?;
-    Ok(Converter::open(&path, Some((size.0, size.1, fourcc)))?)
+    Ok(Converter::open(&existing(name)?, Some((size.0, size.1, fourcc)), None)?)
+}
+
+pub(crate) fn existing(name: &str) -> Result<PathBuf> {
+    node(name).ok_or_else(|| Error::Unsupported(format!("no video node is called {name}")))
 }
 
 /// The device file of a video node.

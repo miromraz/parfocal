@@ -21,8 +21,8 @@ pub(crate) const DEVELOPER: &str = "qcom-icp-bps";
 pub(crate) const FINISHER: &str = "qcom-icp-ipe-still";
 /// The picture with a quarter, a sixteenth and a 64th of the width as well, in formats that
 /// only the two processors know.
-const PYRAMID: FourCc = FourCc(u32::from_le_bytes(*b"QBPY"));
-const NV12: FourCc = FourCc(u32::from_le_bytes(*b"NV12"));
+pub(crate) const PYRAMID: FourCc = FourCc(u32::from_le_bytes(*b"QBPY"));
+pub(crate) const NV12: FourCc = FourCc(u32::from_le_bytes(*b"NV12"));
 
 pub(crate) struct Photo {
     developer: Converter,

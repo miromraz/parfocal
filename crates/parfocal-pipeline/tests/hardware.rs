@@ -1,9 +1,9 @@
 //! Runs on a phone with free cameras: `hardware --ignored --nocapture`. For photos,
 //! PARFOCAL_TUNING is the directory with the manufacturer's tuning.
 
-use parfocal_discovery::{MediaGraph, Roots};
+use parfocal_discovery::{Camera, MediaGraph, Roots};
 use parfocal_pipeline::{
-    camss::{CamssBackend, CamssDevice},
+    camss::{sizes, CamssBackend, CamssDevice},
     developer::{Developer, Kind},
     Error, FrameControls, IspSettings, PipelineBackend, StreamUse,
 };
@@ -96,9 +96,13 @@ fn cameras_stream_at_the_same_time() {
     }
 }
 
-/// The A52's cameras by the width of their photos, with the name of their tuning.
-const TUNING: [(u32, &str); 4] =
-    [(4624, "samsung,s5kgw1p"), (4000, "samsung,s5k3l6xx"), (3264, "sony,imx616"), (2576, "galaxycore,gc5035-macro")];
+/// The A52's cameras by the size of their photos, with the name of their tuning.
+const TUNING: [((u32, u32), &str); 4] = [
+    ((4624, 3468), "samsung,s5kgw1p"),
+    ((4000, 3000), "samsung,s5k3l6xx"),
+    ((3264, 2448), "sony,imx616"),
+    ((2576, 1932), "galaxycore,gc5035-macro"),
+];
 /// Parts of a picture in each direction.
 const PARTS: usize = 24;
 
@@ -124,29 +128,59 @@ fn correlation(a: &[f64], b: &[f64]) -> f64 {
     sum(&|x, y| x * y) / (sum(&|x, _| x * x) * sum(&|_, y| y * y)).sqrt()
 }
 
-/// Photos from raw frames show the same as these.
+/// How much neighbouring pixels differ in the smoothest tenth of the picture's parts, where
+/// that is only noise.
+fn noise(buffer: &DmaBuf, format: &PixelFormat) -> f64 {
+    // SAFETY: as above.
+    let data = unsafe { buffer.map().unwrap() };
+    let (stride, side) = (format.stride as usize, 32);
+    let lines: Vec<&[u8]> = data.chunks(stride).take(format.height as usize).collect();
+    let mut parts: Vec<f64> = vec![];
+    for rows in lines.chunks_exact(side).step_by(3) {
+        for left in (0..format.width as usize - side).step_by(3 * side) {
+            let differences = rows.iter().flat_map(|row| row[left..left + side].windows(3));
+            let sum: i32 = differences.map(|v| (i32::from(v[0]) + i32::from(v[2]) - 2 * i32::from(v[1])).abs()).sum();
+            parts.push(f64::from(sum) / (side * (side - 2)) as f64);
+        }
+    }
+    parts.sort_by(f64::total_cmp);
+    let smoothest = &parts[..parts.len() / 10];
+    smoothest.iter().sum::<f64>() / smoothest.len() as f64
+}
+
+/// Photos from raw frames show the same as these, and more frames leave less noise. A single
+/// photo can have still less, because its filters are stronger.
 #[test]
 #[ignore = "needs a phone with the photo processors of Titan 170"]
 fn photos_from_raw_frames() {
     let tuning = std::env::var("PARFOCAL_TUNING").expect("PARFOCAL_TUNING is not set");
     let (path, _, graph) = camss();
     let device = CamssDevice::open(&path).unwrap();
-    for camera in graph.cameras() {
-        let mut backend = CamssBackend::new(device.clone());
-        let config = backend.configure_streams(&graph, &camera, StreamUse::Still { max_pixels: 16_100_000 }).unwrap();
-        let format = config.format;
-        let Some((_, name)) = TUNING.iter().find(|(width, _)| *width == format.width) else {
-            println!("{}: no tuning for {} pixels", camera.id, format.width);
+    let mut wrong = vec![];
+    for (size, name) in TUNING {
+        let has = |camera: &&Camera| sizes(&graph, camera).unwrap().contains(&size);
+        let Some(camera) = graph.cameras().into_iter().find(|c| has(&c)) else {
+            println!("{name}: no such camera");
             continue;
         };
-        let tree = fs::read(Path::new(&tuning).join(format!("{name}-photo.tree"))).unwrap();
-        let (mut developer, pixels) = Developer::open(&tree, format).unwrap();
+        let mut backend = CamssBackend::new(device.clone());
+        let config =
+            backend.configure_streams(&graph, &camera, StreamUse::Still { max_pixels: size.0 * size.1 }).unwrap();
+        let format = config.format;
+        assert_eq!((format.width, format.height), size);
+        let tree = |end: &str| fs::read(Path::new(&tuning).join(format!("{name}-photo{end}.tree"))).unwrap();
+        let (mut developer, pixels) = Developer::open(&tree(""), Some(&tree("-merged")), format).unwrap();
 
         let buffers: Vec<DmaBuf> =
-            backend.allocate_dmabufs(4).unwrap().iter().map(|b| b.try_clone().unwrap()).collect();
+            backend.allocate_dmabufs(7).unwrap().iter().map(|b| b.try_clone().unwrap()).collect();
         let state = backend.sensor_state().unwrap();
-        let lines = state.exposure_lines.max;
-        let controls = FrameControls { exposure_lines: Some(lines), ..Default::default() };
+        // Dark enough for noise.
+        let lines = state.exposure_lines.max / 4;
+        let controls = FrameControls {
+            exposure_lines: Some(lines),
+            analogue_gain: Some(state.analogue_gain.max),
+            ..Default::default()
+        };
         for index in 0..buffers.len() as u32 {
             backend.queue_request(index, &controls).unwrap();
         }
@@ -155,22 +189,23 @@ fn photos_from_raw_frames() {
         for _ in 0..400 {
             match backend.handle_frame_done().unwrap() {
                 // The first ones have other settings.
-                Some(frame) if frame.sequence < 6 => {
+                Some(frame) if frame.sequence < 8 => {
                     backend.queue_request(frame.index, &controls).unwrap();
                 }
                 Some(frame) => frames.push(frame),
                 None => sleep(Duration::from_millis(5)),
             }
-            if frames.len() == 3 {
+            if frames.len() == 5 {
                 break;
             }
         }
-        assert_eq!(frames.len(), 3, "{name}: no frames");
+        assert_eq!(frames.len(), 5, "{name}: no frames");
         let mode = config.sensor.unwrap();
         let settings = IspSettings {
             black_level: [0.0625; 4],
             exposure_ns: f64::from(lines) * mode.line_ns,
-            gain: 1.0,
+            // About right for the highest gain of these sensors.
+            gain: 8.0,
             digital_gain: 1.0,
             white_balance: [1.9, 1.0, 1.9],
             colour_matrix: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
@@ -179,26 +214,33 @@ fn photos_from_raw_frames() {
             meter: None,
         };
         let raws: Vec<_> = frames.iter().map(|f| (&buffers[f.index as usize], settings)).collect();
+        let light: Vec<f64> = brightness(raws[0].0, &format, format.width as usize / 4 * 5)
+            .iter()
+            .map(|v| (v - 16.0).max(0.0).sqrt())
+            .collect();
+        let turned: Vec<f64> = light.iter().rev().copied().collect();
+        let mut fewer = f64::INFINITY;
         // The camera goes on in the meantime.
-        let kinds = [Kind::Single];
-        for kind in kinds {
+        for (kind, count) in [(Kind::Single, 1), (Kind::Merged, 3), (Kind::Merged, 5)] {
             let start = Instant::now();
-            let photo = developer.make(&raws, kind).unwrap();
+            let photo = developer.make(&raws[..count], kind).unwrap();
             let ms = start.elapsed().as_millis();
-            let raw = brightness(raws[2].0, &format, format.width as usize / 4 * 5);
             let shown = brightness(&photo, &pixels, pixels.width as usize);
-            let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
+            let (mean, noise) = (shown.iter().sum::<f64>() / shown.len() as f64, noise(&photo, &pixels));
             // Lens shading and tones differ, so roughly. Upside down, it shows something else.
-            let light: Vec<f64> = raw.iter().map(|v| (v - 16.0).max(0.0).sqrt()).collect();
-            let turned: Vec<f64> = light.iter().rev().copied().collect();
             let (same, other) = (correlation(&light, &shown), correlation(&turned, &shown));
             println!(
-                "{name} {kind:?}: {ms} ms, brightness {:.1} of {:.1}, alike {same:.3}, turned {other:.3}",
-                mean(&shown),
-                mean(&raw)
+                "{name} {kind:?} {count}: {ms} ms, brightness {mean:.1}, noise {noise:.3}, alike {same:.3}, \
+                 turned {other:.3}"
             );
-            assert!(same > 0.6 && same > other + 0.2, "{name} {kind:?}: the photo shows something else");
+            if same < 0.6 || same < other + 0.2 || noise >= fewer {
+                wrong.push(format!("{name} {kind:?} {count}"));
+            }
+            if kind == Kind::Merged {
+                fewer = noise;
+            }
         }
         backend.teardown().unwrap();
     }
+    assert!(wrong.is_empty(), "{wrong:?}");
 }

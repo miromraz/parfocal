@@ -2,6 +2,7 @@
 
 pub mod camss;
 pub mod developer;
+mod helper;
 mod ipe;
 mod photo;
 mod stock;
