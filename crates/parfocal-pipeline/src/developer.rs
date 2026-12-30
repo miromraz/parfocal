@@ -7,9 +7,16 @@ use crate::{
     helper::{Helper, Light},
     ipe::{existing, unpadded},
     photo::{check, processors, rehearse, send, DEVELOPER, FINISHER, NV12, PYRAMID},
-    stock::{bps::bps, lens::Lens, merged, still::still, video::Controls, Picture, Shot, Tree},
+    stock::{
+        bps::{bps, change_shading, shading_mesh},
+        lens::Lens,
+        merged,
+        still::still,
+        video::Controls,
+        Picture, Shot, Tree,
+    },
     titan170::shot,
-    Error, IspSettings, Result,
+    Error, IspSettings, Result, ShadingMesh,
 };
 use parfocal_v4l2::{Converter, DmaBuf, FourCc, PixelFormat};
 use std::{
@@ -91,6 +98,17 @@ struct Raw<'a> {
     exposure_ns: f64,
     /// Of the sensor.
     gain: f32,
+    /// Gains to use instead of the tuning's lens shading.
+    shading: Option<&'a [f32]>,
+}
+
+impl Raw<'_> {
+    fn shaded(&self, mut controls: Controls) -> Controls {
+        if let Some(gains) = self.shading {
+            change_shading(&mut controls, gains);
+        }
+        controls
+    }
 }
 
 /// Whether the light is enough for a raw frame with all pixels of a sensor that has four of
@@ -125,6 +143,13 @@ impl Developer {
         Ok(self.format)
     }
 
+    /// The tuning's lens shading for a photo with these settings. Others can come back in
+    /// [`IspSettings::shading_gains`].
+    pub fn shading_mesh(&self, settings: &IspSettings) -> Result<ShadingMesh> {
+        let shot = shot(settings);
+        Ok(shading_mesh(&self.tree, shot.lux, shot.temperature_k)?)
+    }
+
     /// Make a photo from raw frames in the order of `plan`, each with the settings that it was
     /// taken with. If anything fails, the photo is made from fewer of them. The result and the
     /// log say so.
@@ -144,13 +169,14 @@ impl Developer {
     }
 
     fn develop(&self, frames: &[(&DmaBuf, IspSettings)], plan: &Plan) -> Result<Made> {
-        let raw = |&(buffer, ref s): &(_, IspSettings)| Raw {
+        let raws = frames.iter().map(|(buffer, s)| Raw {
             buffer,
             shot: shot(s),
             exposure_ns: s.exposure_ns,
             gain: s.gain,
-        };
-        let mut raws: Vec<_> = frames.iter().map(raw).collect();
+            shading: s.shading_gains,
+        });
+        let mut raws: Vec<_> = raws.collect();
         if plan.kind == Kind::Single || plan.before {
             raws.reverse();
         }
@@ -176,7 +202,7 @@ impl Developer {
         let (developer, finisher, developed, picture, format) = processors(self.raw, self.scale)?;
         let developed = allocate(&developed)?;
         let photo = allocate(&[format.size])?;
-        let settings = bps(&self.tree, &raw.shot)?;
+        let settings = raw.shaded(bps(&self.tree, &raw.shot)?);
         Step::new(developer, DEVELOPER)?.run(&settings, &[self.whole(raw.buffer)], &parts(&developed))?;
         let controls = still(&self.tree, &raw.shot, picture)?;
         Step::new(finisher, FINISHER)?.run(&controls, &parts(&developed)[..picture.passes], &parts(&photo))?;
@@ -283,7 +309,7 @@ impl Developer {
         let (first, last) = (&frames[0].shot, &frames[frames.len() - 1].shot);
         let settings = |job: Job| {
             Ok(match job {
-                Job::Develop(i) => merged::raw(tree, &frames[i].shot, frames[i].shot.contrast)?,
+                Job::Develop(i) => frames[i].shaded(merged::raw(tree, &frames[i].shot, frames[i].shot.contrast)?),
                 Job::Prefilter => merged::prefilter(tree, first, count, picture)?,
                 Job::Mix(i, warp) => merged::merge(tree, &frames[i].shot, (i as u32, count), &warp, picture)?,
                 Job::Clean => merged::clean(tree, last)?,

@@ -717,6 +717,9 @@ fn all_pixels(job: &Job, backend: &mut CamssBackend) -> io::Result<Raw> {
         tuning: job.tuning.clone(),
         line_ns: range.line_ns,
         shown: aim(job.controls, job.area, size, job.mode).0,
+        // ponytail: photos with all pixels keep the shading of the tuning until a recording shows what the
+        // original measures for them.
+        shading: None,
     })
 }
 
@@ -1073,7 +1076,9 @@ impl<C: HardwareIspBackend, I: SoftIsp<Error = io::Error> + Send + 'static> Runn
             };
             self.photos.look(session.as_ref().map_or_else(own, |s| service(s.decision())));
         }
-        self.photos.advance(capture, &mut started.control, Taken { tuning, line_ns, shown }, |stops| {
+        let shading = session.as_ref().and_then(Session::photo_shading);
+        let taken = Taken { tuning, line_ns, shown, shading };
+        self.photos.advance(capture, &mut started.control, taken, |stops| {
             let session = session.as_mut().ok_or_else(|| io::Error::other("no control service"))?;
             session.series(stops)
         })?;

@@ -13,8 +13,7 @@
 //! tuning, which are not free, so they do not run by default.
 //!
 //! One part of the original is missing here: it corrects the lens shading of red and blue by the
-//! colours of the scene. For the viewfinder a service can do it, see `shading_gains` in
-//! `IspSettings`. Photos go without.
+//! colours of the scene. A service can do it, see `shading_gains` in `IspSettings`.
 //!
 //! The names of the parts (ANR, TF, LTM, ...) are Qualcomm's.
 
@@ -66,6 +65,19 @@ pub struct Shot {
     /// The colour matrix, row by row, and the first tone curve, if not those of the tuning.
     pub matrix: Option<[f32; 9]>,
     pub tones: Option<[u32; 128]>,
+}
+
+/// The gains against the lens's darker edges at the points where the hardware wants them. All
+/// lengths are in pixels of the readout.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShadingMesh {
+    /// From one point to the next there are `cells` of these.
+    pub cell: [u32; 2],
+    pub cells: u32,
+    /// How far the first point is outside of the readout.
+    pub outside: [u32; 2],
+    /// 17 columns and 13 rows for each of R, Gr, Gb and B.
+    pub gains: Vec<f32>,
 }
 
 /// Colour temperature in kelvin of light that needs this white balance, for a usual sensor.

@@ -3,7 +3,7 @@
 use crate::{
     focus_service::{FocusService, Shot},
     service::{ExposureService, PhotoExposure, Wishes},
-    shading_service::{Cells, ShadingService},
+    shading_service::{Cells, PhotoShading, ShadingService},
     SAME_APP,
 };
 use parfocal_3a::{ControlLoop, Decision, FocusState};
@@ -195,6 +195,11 @@ impl Session {
     /// out some frames.
     pub fn shading_gains(&self, frame: u32) -> Option<&[f32]> {
         self.gains.iter().rev().find(|(from, _)| *from <= frame).map(|(_, gains)| &gains[..])
+    }
+
+    /// For the lens shading of a photo that is taken now.
+    pub fn photo_shading(&self) -> Option<PhotoShading> {
+        Some(self.shading.as_ref()?.photo(&self.cells.back()?.1))
     }
 
     fn sharpen(

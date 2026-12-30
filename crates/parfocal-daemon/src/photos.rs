@@ -1,7 +1,7 @@
 //! Photos while a stream runs. Its newest raw frames wait here, so that a photo shows the moment
 //! when somebody asked for it. A thread develops it, and the stream goes on.
 
-use crate::stream::isp_settings;
+use crate::{shading_service::PhotoShading, stream::isp_settings};
 use parfocal_3a::{light_index, ControlLoop, Decision, Processing, Tuning};
 use parfocal_pipeline::{
     choice::{Choice, Plan, Scene, Wish},
@@ -144,6 +144,7 @@ pub(crate) struct Taken<'a> {
     pub tuning: Option<&'a Tuning>,
     pub line_ns: f64,
     pub shown: Rect,
+    pub shading: Option<PhotoShading>,
 }
 
 impl Photos {
@@ -288,6 +289,7 @@ impl Photos {
             tuning: taken.tuning.cloned(),
             line_ns: taken.line_ns,
             shown: taken.shown,
+            shading: taken.shading,
         };
         let (data, merged) = (self.tuning.clone().unwrap_or_default(), self.merged.clone());
         let develop = move || reply(photo.develop(&data, merged.as_deref(), enlarge));
@@ -403,14 +405,15 @@ pub(crate) struct Raw {
     pub tuning: Option<Tuning>,
     pub line_ns: f64,
     pub shown: Rect,
+    pub shading: Option<PhotoShading>,
 }
 
 impl Raw {
     /// `stock` is the manufacturer's tuning for this size, and `merged` that for several frames.
     pub fn develop(self, stock: &[u8], merged: Option<&[u8]>, enlarge: bool) -> io::Result<Photo> {
-        let Self { frames, plan, format: raw, tuning, line_ns, mut shown } = self;
+        let Self { frames, plan, format: raw, tuning, line_ns, mut shown, shading } = self;
         let whole = Rect { left: 0, top: 0, width: raw.width, height: raw.height };
-        let raws: Vec<_> = frames
+        let mut raws: Vec<_> = frames
             .iter()
             .map(|(_, buffer, used)| (buffer, isp_settings(tuning.as_ref(), used, line_ns, (whole, None))))
             .collect();
@@ -423,6 +426,15 @@ impl Raw {
             let Rect { left, top, width, height } = shown;
             shown = Rect { left: 2 * left, top: 2 * top, width: 2 * width, height: 2 * height };
         }
+        // One correction for all frames, by the scene when the photo was asked for.
+        let used_first = raws.first().map(|(_, settings)| settings);
+        let gains = shading.zip(used_first).and_then(|(shading, settings)| {
+            let lux = settings.light?.lux;
+            let mesh = developer.shading_mesh(settings).map_err(io::Error::other);
+            let gains = mesh.and_then(|mesh| shading.correct(lux, &mesh));
+            gains.inspect_err(|e| eprintln!("a photo with the lens shading of the tuning: {e}")).ok()
+        });
+        raws.iter_mut().for_each(|(_, settings)| settings.shading_gains = gains.as_deref());
         let made = developer.make(&raws, &plan).map_err(io::Error::other)?;
         Ok(Photo {
             picture: copy(&made.picture, format)?,

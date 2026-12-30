@@ -6,7 +6,7 @@ use super::{
     ife::{black_offset, blend_curves, global_tone, rounded, CURVE},
     maths::{blend, pair_of, require},
     video::Controls,
-    Refused, Result, Shot, Tree,
+    Refused, Result, ShadingMesh, Shot, Tree,
 };
 
 /// Control numbers of the driver's `qcom-icp-bps.h`.
@@ -41,6 +41,23 @@ const WHITE: f64 = 16383.0;
 const COLUMNS: usize = 17;
 const ROWS: usize = 13;
 const MESH: usize = COLUMNS * ROWS;
+
+/// The lens shading that `bps` uses for this light.
+pub fn shading_mesh(tree: &Tree, lux: f64, cct: f64) -> Result<ShadingMesh> {
+    let tree = tree.get("bps")?;
+    let size: [f64; 2] = exactly(tree.get("size")?.numbers()?, "size of the picture")?;
+    let size = size.map(|v| v as i64);
+    let grid = Grid::of(size)?;
+    let gains = grid.mesh(tree, lux, cct, size, 1)?;
+    Ok(grid.with(gains))
+}
+
+/// Put other gains in the place of the lens shading of `bps`.
+pub fn change_shading(controls: &mut Controls, gains: &[f32]) {
+    for (_, data) in controls.iter_mut().filter(|(id, _)| *id == LSC) {
+        *data = words(gains.iter().map(|gain| shading_gain(*gain)));
+    }
+}
 
 /// The controls in the order in which they have to be set.
 pub fn bps(tree: &Tree, shot: &Shot) -> Result<Controls> {
@@ -266,6 +283,13 @@ impl Grid {
         let [width, height] = whole.map(|v| (v / 2 - 1) as f32);
         let view = View { scale, offset, cell: [width * 0.0625, height / 12.0] };
         Ok(mesh(tree, lux, cct)?.iter().flat_map(|mesh| self.resample(mesh, &view)).collect())
+    }
+
+    /// These gains at the points of this grid.
+    pub fn with(&self, gains: Vec<f32>) -> ShadingMesh {
+        // The hardware counts pixels of one colour.
+        let pixels = |lengths: [i64; 2]| lengths.map(|v| 2 * v as u32);
+        ShadingMesh { cell: pixels(self.part), cells: 1 << self.level, outside: pixels(self.start), gains }
     }
 
     pub fn of(size: [i64; 2]) -> Result<Self> {

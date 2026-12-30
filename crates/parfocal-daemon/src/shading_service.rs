@@ -6,7 +6,7 @@ use crate::{
     service::{connect, unknown, Fields, Wire},
 };
 use parfocal_pipeline::ShadingMesh;
-use std::{io, path::Path};
+use std::{io, path::Path, sync::Arc, thread, time::Duration};
 
 /// Points of the mesh for each colour, and values for all of them.
 const MESH: [u32; 2] = [17, 13];
@@ -20,7 +20,8 @@ const BITS: u32 = 14;
 const WHITE: u32 = (1 << BITS) - 1;
 
 /// The brightness of the cells in a frame.
-pub(crate) struct Cells(Vec<u8>);
+#[derive(Clone)]
+pub(crate) struct Cells(Arc<[u8]>);
 
 impl Cells {
     /// From the driver's statistics.
@@ -31,9 +32,36 @@ impl Cells {
     }
 }
 
+/// What it takes to correct the lens shading of one photo.
+#[derive(Clone)]
+pub(crate) struct PhotoShading {
+    path: Arc<Path>,
+    readout: [u32; 2],
+    light: (f32, f32),
+    cells: Cells,
+}
+
+impl PhotoShading {
+    /// Wait for the corrected gains. Photos have a mesh of their own, and do not depend on the
+    /// frames before.
+    pub fn correct(&self, lux: f32, mesh: &ShadingMesh) -> io::Result<Vec<f32>> {
+        let mut service = ShadingService::connect(&self.path, self.readout.into(), self.light)?;
+        let darkest = darkest(lux, self.light);
+        service.wire.send(request(self.readout, darkest, &self.cells, mesh, false), 4 + 4 * GAINS);
+        loop {
+            // The wire gives up on a service that hangs.
+            if let Some((_, gains)) = service.receive()? {
+                return Ok(gains);
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
 /// A session with a service for lens shading.
 pub(crate) struct ShadingService {
     wire: Wire,
+    path: Arc<Path>,
     readout: [u32; 2],
     /// See `shading_light` in the tuning.
     light: (f32, f32),
@@ -45,7 +73,12 @@ impl ShadingService {
     pub fn connect(path: &Path, readout: (u32, u32), light: (f32, f32)) -> io::Result<Self> {
         let mut wire = Wire::new(connect(path)?)?;
         wire.send(b"C\0\0\0\0".to_vec(), 0);
-        Ok(Self { wire, readout: [readout.0, readout.1], light, frame: 0 })
+        Ok(Self { wire, path: path.into(), readout: readout.into(), light, frame: 0 })
+    }
+
+    /// For a photo of the scene in `cells`.
+    pub fn photo(&self, cells: &Cells) -> PhotoShading {
+        PhotoShading { path: self.path.clone(), readout: self.readout, light: self.light, cells: cells.clone() }
     }
 
     /// The service still works on an earlier frame, so this one would be late.
@@ -56,7 +89,7 @@ impl ShadingService {
     /// Correct `mesh`, which the tuning has for this light, with what a frame shows.
     pub fn submit(&mut self, frame: u32, lux: f32, cells: &Cells, mesh: &ShadingMesh) {
         self.frame = frame;
-        self.wire.send(request(self.readout, darkest(lux, self.light), cells, mesh), 4 + 4 * GAINS);
+        self.wire.send(request(self.readout, darkest(lux, self.light), cells, mesh, true), 4 + 4 * GAINS);
     }
 
     /// Corrected gains, and the frame that they come from.
@@ -80,7 +113,8 @@ fn darkest(lux: f32, (bright, dark): (f32, f32)) -> u8 {
     (1.0 + 3.0 * share + 0.5) as u8
 }
 
-fn request(readout: [u32; 2], darkest: u8, cells: &Cells, mesh: &ShadingMesh) -> Vec<u8> {
+/// `slowly`: change little from frame to frame.
+fn request(readout: [u32; 2], darkest: u8, cells: &Cells, mesh: &ShadingMesh, slowly: bool) -> Vec<u8> {
     let longs = |values: &[u32]| values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>();
     // Cells of whole pixel pairs.
     let cell = [0, 1].map(|i| (readout[i] / CELLS[i]) & !1);
@@ -93,11 +127,10 @@ fn request(readout: [u32; 2], darkest: u8, cells: &Cells, mesh: &ShadingMesh) ->
     out.extend([darkest; 16]);
     out.extend([0, 3, 0]);
     out.extend([0.4f32, 1.0, 1.0].iter().flat_map(|v| v.to_le_bytes()));
-    // Change slowly from frame to frame.
-    out.extend([1, 0, 0, 0]);
+    out.extend([slowly.into(), 0, 0, 0]);
 
     out.extend(longs(&[0, CELLS[0] * CELLS[1], BITS, WHITE, WHITE, WHITE, WHITE]));
-    out.extend(&cells.0);
+    out.extend(&cells.0[..]);
     out.resize(out.len() + ROOM - cells.0.len(), 0);
     out.extend(mesh.gains.iter().flat_map(|v| v.to_le_bytes()));
     out
@@ -107,7 +140,11 @@ fn request(readout: [u32; 2], darkest: u8, cells: &Cells, mesh: &ShadingMesh) ->
 mod tests {
     use super::*;
     use crate::service::tests::serve;
+    use parfocal_3a::Light;
+    use parfocal_pipeline::{developer::Developer, IspSettings};
+    use parfocal_v4l2::{BayerOrder, PixelFormat, Rect};
     use std::{
+        env, fs,
         io::{Read, Write},
         thread,
         time::Duration,
@@ -166,7 +203,77 @@ mod tests {
         assert_eq!(ask(7, 150.0).unwrap(), (7, vec![1.5; GAINS]));
         assert_eq!(ask(8, 300.0).unwrap_err().kind(), io::ErrorKind::InvalidData);
         server.join().unwrap();
+
+        // A photo has its own connection, and nothing to do with the frames before.
+        let (path, server) = serve("photo-shading", move |mut client| {
+            let mut request = vec![0; 5 + REQUEST];
+            client.read_exact(&mut request).unwrap();
+            assert_eq!((&request[..6], request[5 + 5 + 77]), (&b"C\0\0\0\0P"[..], 4));
+            assert_eq!(request[5 + 5 + 108..][..4], [0; 4]);
+            client.write_all(&answer(0, 1.5)).unwrap();
+        });
+        let service = PhotoShading { path: path.into(), ..service.photo(&cells) };
+        assert_eq!(service.correct(300.0, &mesh).unwrap(), vec![1.5; GAINS]);
+        server.join().unwrap();
         assert_eq!([200.0, 203.3, 203.4, 215.0, 220.0].map(|lux| darkest(lux, (200.0, 220.0))), [1, 1, 2, 3, 4]);
         assert_eq!(darkest(150.0, (0.0, 0.0)), 4);
+    }
+
+    /// The gains that the original gave the hardware for photos, from the same light and cells.
+    #[test]
+    #[ignore = "needs a Galaxy A52 with the service, and recorded photos"]
+    fn photos_as_recorded() {
+        let root = env::var("PARFOCAL_SHADING").expect("PARFOCAL_SHADING has to name the recordings");
+        let files = fs::read_dir(root).unwrap().map(|entry| entry.unwrap().path());
+        let mut wrong = vec![];
+        for file in files.filter(|path| path.extension().is_some_and(|e| e == "shade")) {
+            let data = fs::read(&file).unwrap();
+            let (fields, (cells, want)) = (Fields(&data), data[24..].split_at(768 * CELL));
+            let [lux, temperature_k, bright, dark] = [0, 4, 16, 20].map(|i| fields.float(i));
+            let (width, height) = (fields.long(8), fields.long(12));
+            let stride = (width * 5 / 4).next_multiple_of(16);
+            let tree = fs::read(file.with_extension("tree")).unwrap();
+            // The driver knows each size with the order of its sensor only.
+            let open = |order: BayerOrder| {
+                let raw = PixelFormat { width, height, fourcc: order.packed(), stride, size: stride * height };
+                Developer::open(&tree, None, raw)
+            };
+            let (developer, _) = open(BayerOrder::GRBG).or_else(|_| open(BayerOrder::RGGB)).unwrap();
+            let settings = IspSettings {
+                black_level: [0.0; 4],
+                exposure_ns: 1e7,
+                gain: 1.0,
+                digital_gain: 1.0,
+                white_balance: [1.0; 3],
+                light: Some(Light {
+                    gain: 1.0,
+                    lux,
+                    temperature_k,
+                    contrast: 1.0,
+                    matrix: None,
+                    tones: None,
+                    notes: None,
+                }),
+                colour_matrix: [[0.0; 3]; 3],
+                lens_shading: None,
+                shading_gains: None,
+                crop: Rect { left: 0, top: 0, width, height },
+                meter: None,
+                focus: None,
+            };
+            let photo = PhotoShading {
+                path: Path::new("/run/a52q-3a/tintless.sock").into(),
+                readout: [width, height],
+                light: (bright, dark),
+                cells: Cells(cells.into()),
+            };
+            let gains = photo.correct(lux, &developer.shading_mesh(&settings).unwrap()).unwrap();
+            let codes = gains.iter().map(|gain| (gain * 1024.0 + 0.5) as i64);
+            let off = codes.zip(want.chunks_exact(4)).map(|(code, w)| code.abs_diff(Fields(w).long(0).into()));
+            let off = off.max().unwrap();
+            println!("{}: at most {off} of 1024 off", file.display());
+            wrong.extend((off > 0).then_some(file));
+        }
+        assert!(wrong.is_empty(), "{wrong:?}");
     }
 }

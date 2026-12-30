@@ -16,6 +16,8 @@ use parfocal_discovery::{Camera, MediaGraph};
 use parfocal_v4l2::{BayerOrder, ControlInfo, DmaBuf, Frame, PixelFormat, Rect};
 use std::{fmt, os::fd::BorrowedFd};
 
+pub use stock::ShadingMesh;
+
 #[derive(Debug)]
 pub enum Error {
     Kernel(parfocal_v4l2::Error),
@@ -189,19 +191,6 @@ pub struct IspSettings<'a> {
     pub meter: Option<Rect>,
     /// Where to measure contrast if not in the middle or in `meter`.
     pub focus: Option<&'a FocusWindows>,
-}
-
-/// The gains against the lens's darker edges at the points where the hardware wants them. All
-/// lengths are in pixels of the readout.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ShadingMesh {
-    /// From one point to the next there are `cells` of these.
-    pub cell: [u32; 2],
-    pub cells: u32,
-    /// How far the first point is outside of the readout.
-    pub outside: [u32; 2],
-    /// 17 columns and 13 rows for each of R, Gr, Gb and B.
-    pub gains: Vec<f32>,
 }
 
 /// Windows for measuring contrast, in units of the hardware.

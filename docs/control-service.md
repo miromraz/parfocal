@@ -155,4 +155,6 @@ bytes with the first five:
 | 4 × 221 × f32 | the gains of the tuning for red, green, green and blue, row by row |
 
 The answer is `u32 status` and the corrected gains in the same order, from 1 to 8. parfocal uses
-them together with the exposure and the white balance that were decided from the same frame.
+them together with the exposure and the white balance that were decided from the same frame. For a
+photo it asks on a new connection, with the newest measurements and the gains of the photo's tuning.
+Photos with all pixels of the sensor keep the gains of the tuning.

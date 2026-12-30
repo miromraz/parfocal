@@ -6,9 +6,8 @@ use super::{
     bps::{shading_gain, Grid},
     colour::{colour_matrix, gamma15},
     maths::{blend, blend_rows, pair_of, require},
-    Refused, Result, Shot, Tree,
+    Refused, Result, ShadingMesh, Shot, Tree,
 };
-use crate::ShadingMesh;
 
 /// The processor works with 14 bits.
 const WHITE: f32 = 16383.0;
@@ -118,15 +117,7 @@ fn lens_shading(ife: &Tree, lux: f64, cct: f64, readout: (u32, u32)) -> Result<O
 
 /// The lens shading that `ife` uses for this light.
 pub fn shading_mesh(tree: &Tree, lux: f64, cct: f64, readout: (u32, u32)) -> Result<Option<ShadingMesh>> {
-    let found = lens_shading(tree.get("ife")?, lux, cct, readout)?;
-    // The hardware counts pixels of one colour.
-    let pixels = |lengths: [i64; 2]| lengths.map(|v| 2 * v as u32);
-    Ok(found.map(|(grid, gains)| ShadingMesh {
-        cell: pixels(grid.part),
-        cells: 1 << grid.level,
-        outside: pixels(grid.start),
-        gains,
-    }))
+    Ok(lens_shading(tree.get("ife")?, lux, cct, readout)?.map(|(grid, gains)| grid.with(gains)))
 }
 
 /// Put other gains in the block of `ife` for lens shading.
