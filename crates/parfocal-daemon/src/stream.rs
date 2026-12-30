@@ -365,10 +365,13 @@ impl SoftIspCamera {
 
     /// How many buffers for raw frames the stream should have.
     fn raws(&self) -> u32 {
+        // The stream goes on with five while a program has the others.
+        let lending = if self.lending > 0 { self.lending + 5 } else { 0 };
         match self.photo_mode {
-            _ if !self.photos_wanted || (self.stock.photos.is_none() && self.lending == 0) => 0,
-            Wish::Night if self.stock.merged.is_some() => NIGHT_RAWS + self.lending,
-            _ => RAWS + self.lending,
+            _ if !self.photos_wanted => 0,
+            _ if self.stock.photos.is_none() => lending,
+            Wish::Night if self.stock.merged.is_some() => NIGHT_RAWS.max(lending),
+            _ => RAWS.max(lending),
         }
     }
 
