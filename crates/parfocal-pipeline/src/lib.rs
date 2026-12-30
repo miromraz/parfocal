@@ -221,9 +221,10 @@ pub trait HardwareIspBackend: PipelineBackend {
     /// hardware does what [`IspSettings`] says. Call it before `configure_streams`.
     fn set_tuning(&mut self, data: &[u8]) -> Result<()>;
 
-    /// The number of the newest frame from the sensor, once for each. The hardware can still
-    /// be busy with its picture, and the time to change settings has already come.
-    fn captured(&mut self) -> Option<u32>;
+    /// The number of the newest frame from the sensor and when that started, once for each. The
+    /// hardware can still be busy with its picture, and the time to change settings has
+    /// already come.
+    fn captured(&mut self) -> Option<(u32, i64)>;
 
     /// Change the settings. They take effect with the second frame from now, or later when
     /// the driver is busy. So call this for every frame, also without a change.

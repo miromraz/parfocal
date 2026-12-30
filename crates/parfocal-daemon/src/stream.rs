@@ -736,7 +736,7 @@ impl Ready {
         let digital_gain = initial.digital_gain.or(self.digital_gain);
         let asked = FrameControls { digital_gain, ..controls(initial) };
         let taken = backend.set_controls(&asked).map_err(io::Error::other)?;
-        self.control.accepted(settings(&taken, initial));
+        self.control.accepted(settings(&taken, initial), 0.0);
         Ok(())
     }
 }
@@ -824,6 +824,14 @@ fn capture(
 }
 
 /// Fractions of full scale.
+/// CLOCK_MONOTONIC, like the times of frames.
+pub fn now_ns() -> i64 {
+    let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: `now` is a valid timespec for the call to fill in.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
+    now.tv_sec * 1_000_000_000 + now.tv_nsec
+}
+
 fn black_level(tuning: Option<&Tuning>) -> [f32; 4] {
     tuning.map_or([0.0; 4], |t| t.black_level.map(|b| f32::from(b) / ((1u32 << t.bit_depth) - 1) as f32))
 }
@@ -1006,13 +1014,17 @@ impl<C: HardwareIspBackend, I: SoftIsp<Error = io::Error> + Send + 'static> Runn
         }
         // Soon, because the sensor's delay counts from the newest frame. Several can wait
         // here when the caller was busy.
-        let newest = capture.captured();
+        let captured = capture.captured();
+        let newest = captured.map(|(sequence, _)| sequence);
+        let since = |start: i64| now_ns().saturating_sub(start).max(0) as f64;
         if session.is_none() && newest.is_some_and(|sequence| sequence >= PHOTO_FRAMES) {
             started.control.unfollow();
         }
-        if let Some(asked) = newest.and_then(|sequence| started.control.frame_done(sequence)) {
-            let taken = capture.set_controls(&controls(asked)).map_err(io::Error::other)?;
-            started.control.accepted(settings(&taken, asked));
+        if let Some((sequence, start)) = captured {
+            if let Some(asked) = started.control.frame_done(sequence, since(start)) {
+                let taken = capture.set_controls(&controls(asked)).map_err(io::Error::other)?;
+                started.control.accepted(settings(&taken, asked), since(start));
+            }
         }
         if let (true, Some(newest)) = (started.processed, newest) {
             // Both the sensor and the image processor show new settings in the second frame.
@@ -1360,7 +1372,7 @@ mod tests {
         writes: Vec<FrameControls>,
         fail_queue: bool,
         statistics: VecDeque<FrameStats>,
-        captured: Option<u32>,
+        captured: Option<(u32, i64)>,
         /// Digital gains that the image processor was told.
         gains: Vec<f32>,
     }
@@ -1423,7 +1435,7 @@ mod tests {
             vec![]
         }
         fn handle_frame_done(&mut self) -> parfocal_pipeline::Result<Option<Frame>> {
-            self.captured = self.ready.back().copied().or(self.captured);
+            self.captured = self.ready.back().map(|sequence| (*sequence, now_ns())).or(self.captured);
             Ok(self.ready.pop_front().map(|sequence| Frame {
                 index: sequence % CAPTURE_BUFFERS,
                 sequence,
@@ -1441,7 +1453,7 @@ mod tests {
         fn set_tuning(&mut self, _: &[u8]) -> parfocal_pipeline::Result<()> {
             unreachable!()
         }
-        fn captured(&mut self) -> Option<u32> {
+        fn captured(&mut self) -> Option<(u32, i64)> {
             self.captured.take()
         }
         fn set_isp(&mut self, settings: &IspSettings) -> parfocal_pipeline::Result<()> {

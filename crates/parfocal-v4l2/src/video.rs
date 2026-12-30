@@ -193,7 +193,8 @@ pub struct Frame {
     pub index: u32,
     /// The driver's frame counter. A gap means dropped frames.
     pub sequence: u32,
-    /// Capture time in the clock the driver uses, `CLOCK_MONOTONIC` for camera drivers.
+    /// In the clock the driver uses, `CLOCK_MONOTONIC` for camera drivers. Drivers differ in
+    /// whether that is the start or the end of the frame.
     pub timestamp_ns: i64,
     pub bytes_used: u32,
     /// The driver marked the content as damaged.

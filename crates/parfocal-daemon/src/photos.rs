@@ -194,12 +194,11 @@ impl Photos {
             }
         }
         let Some(mut series) = self.series.take_if(|s| s.missing.is_empty() || s.late()) else { return Ok(()) };
-        if !series.missing.is_empty() {
-            eprintln!("a photo of one frame, because {} others did not come", series.missing.len());
-            control.series([]);
-            series.plan = Plan::single();
-        }
         self.lent = series.frames.iter().map(|(frame, _)| frame.index).collect();
+        if !series.missing.is_empty() {
+            control.series([]);
+            series.shorten();
+        }
         let Series { wanted: Wanted { reply, enlarge, .. }, plan, frames, .. } = series;
         let mut buffers: Vec<_> = buffers.into_iter().map(Some).collect();
         let photo = Raw {
@@ -277,6 +276,19 @@ impl Photos {
 impl Series {
     fn late(&self) -> bool {
         self.since.elapsed() > PATIENCE && !self.frames.is_empty()
+    }
+
+    /// Make do with the frames that are there and have the usual exposure, which come first.
+    fn shorten(&mut self) {
+        let usual = self.frames[0].1.series;
+        let count = match self.frames.iter().take_while(|(_, used)| used.series == usual).count() {
+            5.. => 5,
+            3.. => 3,
+            _ => 1,
+        };
+        eprintln!("a photo of {count} frames, because {} others did not come", self.missing.len());
+        self.frames.truncate(count);
+        self.plan = if count > 1 { Plan::equal(Kind::Merged, count) } else { Plan::single() };
     }
 
     /// Returns a frame that the photo does not need.
