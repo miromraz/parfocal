@@ -9,8 +9,8 @@ mod sysfs;
 pub use graph::{Bridge, Camera, Entity, MediaGraph};
 pub use monitor::Monitor;
 pub use profile::{
-    BackendKind, BridgeRule, ModuleRule, ModuleSelector, Platform, Profiles, ResolvedCamera, SoftIspMode, Tier,
-    TuningFile,
+    BackendKind, BridgeRule, ControlService, FocusSocket, ModuleRule, ModuleSelector, Platform, Profiles,
+    ResolvedCamera, SoftIspMode, Tier, TuningFile,
 };
 pub use sysfs::{Device, Facing, I2cAddress, OfNode, Roots};
 

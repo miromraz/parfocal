@@ -119,6 +119,8 @@ fn raw_frames_beside_the_pictures() {
             lens_shading: None,
             crop: Rect { left: 0, top: 0, width, height },
             meter: None,
+            light: None,
+            focus: None,
         };
         for index in 0..backend.allocate_dmabufs(4).unwrap().len() as u32 {
             backend.queue_request(index, &FrameControls::default()).unwrap();
@@ -291,6 +293,8 @@ fn photos_from_raw_frames() {
             lens_shading: None,
             crop: Rect { left: 0, top: 0, width: mode.size.0, height: mode.size.1 },
             meter: None,
+            light: None,
+            focus: None,
         };
         let raws: Vec<_> = frames.iter().map(|(i, stops)| (&buffers[*i as usize], settings(*stops))).collect();
         let light: Vec<f64> = brightness(raws[0].0, &format, format.width as usize / 4 * 5)

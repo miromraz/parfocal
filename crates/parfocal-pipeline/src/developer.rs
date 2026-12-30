@@ -7,7 +7,7 @@ use crate::{
     helper::{Helper, Light},
     ipe::existing,
     photo::{check, processors, rehearse, send, DEVELOPER, FINISHER, NV12, PYRAMID},
-    stock::{bps::bps, merged, still::still, video::Controls, Picture, Shot, Tree},
+    stock::{bps::bps, lens::Lens, merged, still::still, video::Controls, Picture, Shot, Tree},
     titan170::shot,
     Error, IspSettings, Result,
 };
@@ -66,6 +66,8 @@ const MERGED: FourCc = code(b"QMMG");
 pub struct Developer {
     tree: Tree,
     merged: Option<Tree>,
+    /// Straightens the lines that the lens bends.
+    lens: Option<Lens>,
     raw: PixelFormat,
     picture: Picture,
     format: PixelFormat,
@@ -105,7 +107,8 @@ impl Developer {
         let (_, _, developed, format) = processors(raw, 1)?;
         let picture = Picture { width: raw.width, height: raw.height, passes: developed.len() };
         rehearse(&tree, picture)?;
-        Ok((Self { tree, merged, raw, picture, format, scale: 1 }, format))
+        let lens = Lens::new(&tree)?;
+        Ok((Self { tree, merged, lens, raw, picture, format, scale: 1 }, format))
     }
 
     /// Make photos of twice the width and height from now on. Returns their format.
@@ -119,6 +122,20 @@ impl Developer {
     /// taken with. If anything fails, the photo is made from fewer of them, and the log says so.
     /// This blocks until the photo is finished. All other memory is free again then.
     pub fn make(&mut self, frames: &[(&DmaBuf, IspSettings)], plan: &Plan) -> Result<DmaBuf> {
+        let photo = self.develop(frames, plan)?;
+        let Some(lens) = &self.lens else { return Ok(photo) };
+        let straight = DmaBuf::allocate(self.format.size as usize)?;
+        let size = (self.format.width, self.format.height);
+        let mut picture = vec![0; self.format.size as usize];
+        // SAFETY: the processors are finished with one, and nobody else knows the other.
+        unsafe {
+            lens.straighten(size, self.format.stride as usize, &photo.map()?, &mut picture)?;
+            straight.write(&picture)?;
+        }
+        Ok(straight)
+    }
+
+    fn develop(&mut self, frames: &[(&DmaBuf, IspSettings)], plan: &Plan) -> Result<DmaBuf> {
         let raw = |&(buffer, ref s): &(_, IspSettings)| Raw {
             buffer,
             shot: shot(s),

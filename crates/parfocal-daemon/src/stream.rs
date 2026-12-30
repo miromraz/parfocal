@@ -2,13 +2,17 @@
 //! develops raw frames, or only converts what a hardware image processor made of them.
 
 use crate::{
-    photos::{Photos, Raw, Size, Taken, RAWS},
+    photos::{self, Photos, Raw, Size, Taken, NIGHT_RAWS, RAWS},
+    session::{self, Kept, Session},
     CameraStream, Controls, Mode, Part, Reply, SAME_APP,
 };
-use parfocal_3a::{ControlLoop, Exposure, FocusState, Manual, Processing, Reached, SensorRange, Settings, Tuning};
-use parfocal_discovery::{Camera, MediaGraph};
+use parfocal_3a::{
+    ControlLoop, Decision, Exposure, FocusState, Manual, Processing, Reached, SensorRange, Settings, Tuning,
+};
+use parfocal_discovery::{Camera, ControlService, MediaGraph};
 use parfocal_pipeline::{
     camss::{CamssBackend, CamssDevice},
+    choice::{Plan, Scene, Wish},
     developer::enough_light,
     Error, FrameControls, HardwareIspBackend, IspSettings, PipelineBackend, SensorState, StreamConfig, StreamUse,
 };
@@ -46,19 +50,24 @@ const GPU_STUCK: Duration = Duration::from_secs(1);
 /// Frames in the ISP at once.
 const PROCESSING: usize = 2;
 const RESTARTS: u32 = 3;
+/// Keep a photo's exposure from a control service for this many frames. Without statistics for
+/// the service, our own control has to do it if the stream lasts longer.
+const PHOTO_FRAMES: u32 = 30;
 /// A camera that was just closed can need this long to let go of shared hardware.
 const CLOSING: Duration = Duration::from_millis(2500);
 
 /// Opens the media device when the first camera starts and closes it after the last one.
-#[derive(Debug)]
 pub struct SharedDevice {
     path: PathBuf,
     open: RefCell<Weak<CamssDevice>>,
+    /// The last viewfinder's session, for a photo that follows. Services take one client at a
+    /// time, whatever the camera.
+    kept: RefCell<Kept>,
 }
 
 impl SharedDevice {
     pub fn new(path: PathBuf) -> Rc<Self> {
-        Rc::new(Self { path, open: RefCell::default() })
+        Rc::new(Self { path, open: RefCell::default(), kept: RefCell::default() })
     }
 
     fn get(&self) -> io::Result<Arc<CamssDevice>> {
@@ -78,17 +87,25 @@ pub struct StockTuning {
     pictures: Option<Arc<[u8]>>,
     video: Option<Arc<[u8]>>,
     photos: Option<Arc<[u8]>>,
+    merged: Option<Arc<[u8]>>,
     all_pixels: Option<Arc<[u8]>>,
 }
 
 impl StockTuning {
     /// They lie beside our tuning file: `NAME.tree`, `NAME-video.tree` for recordings,
-    /// `NAME-photo.tree`, and `NAME-photo-full.tree` for photos with all pixels of a sensor
-    /// that has four of them for each colour filter.
+    /// `NAME-photo.tree`, `NAME-photo-merged.tree` for photos of several frames, and
+    /// `NAME-photo-full.tree` for those with all pixels of a sensor that has four of them for
+    /// each colour filter.
     pub fn beside(tuning: &Path) -> Self {
         let name = tuning.file_stem().unwrap_or_default().to_string_lossy();
         let read = |what: &str| fs::read(tuning.with_file_name(format!("{name}{what}.tree"))).ok().map(Arc::from);
-        Self { pictures: read(""), video: read("-video"), photos: read("-photo"), all_pixels: read("-photo-full") }
+        Self {
+            pictures: read(""),
+            video: read("-video"),
+            photos: read("-photo"),
+            merged: read("-photo-merged"),
+            all_pixels: read("-photo-full"),
+        }
     }
 
     /// How the hardware makes pictures of this size, if it can, and the settings for that.
@@ -143,12 +160,16 @@ pub struct SoftIspCamera {
     /// Use the hardware image processor where there is one.
     pub processor: bool,
     pub stock: StockTuning,
+    /// Programs that decide the exposure instead of our own control.
+    pub services: Vec<ControlService>,
     /// The last exposure was a choice of an app or the user.
     manual_exposure: bool,
     /// A focus request that came while no control loop was there.
     focus_wanted: bool,
     /// Keep raw frames for photos.
     photos_wanted: bool,
+    /// What kind of photo the app is set to.
+    photo_mode: Wish,
     /// Until when `chosen` and `photos_wanted` count. PipeWire can end and start a stream while
     /// it negotiates, and an app does it between two pictures.
     expires: Option<Instant>,
@@ -197,6 +218,7 @@ struct Parts<C, I> {
     isp: I,
     capture: C,
     started: Started,
+    session: Option<Session>,
 }
 
 /// What `capture` found out about the stream it started.
@@ -237,9 +259,11 @@ impl SoftIspCamera {
             stopped: None,
             processor: true,
             stock: StockTuning::default(),
+            services: vec![],
             manual_exposure: false,
             focus_wanted: false,
             photos_wanted: false,
+            photo_mode: Wish::default(),
             expires: None,
             running: None,
             leaving: None,
@@ -302,7 +326,10 @@ impl SoftIspCamera {
 
     pub fn trigger_focus(&mut self) {
         match self.running.as_mut().and_then(|r| r.parts.as_mut()) {
-            Some(parts) => parts.started.control.trigger_focus(),
+            Some(parts) => {
+                parts.started.control.trigger_focus();
+                parts.session.iter_mut().for_each(Session::trigger_focus);
+            }
             None => {
                 self.focus_wanted = true;
                 // Whatever happens to that request, an older result no longer fits.
@@ -313,8 +340,17 @@ impl SoftIspCamera {
         }
     }
 
-    /// Get raw frames for photos beside the stream, or beside the next one.
-    pub fn prepare_photos(&mut self) -> io::Result<()> {
+    /// Choose the kind of photos, and get raw frames for them beside the stream, or beside the
+    /// next one.
+    pub fn prepare_photos(&mut self, mode: Wish) -> io::Result<()> {
+        self.photo_mode = mode;
+        if let Some(r) = &mut self.running {
+            r.photos.mode = mode;
+        }
+        self.keep_raws()
+    }
+
+    fn keep_raws(&mut self) -> io::Result<()> {
         self.photos_wanted = true;
         self.expires = None;
         // While a start goes on, `process` does this after it.
@@ -326,10 +362,10 @@ impl SoftIspCamera {
 
     /// How many buffers for raw frames the stream should have.
     fn raws(&self) -> u32 {
-        if self.photos_wanted && self.stock.photos.is_some() {
-            RAWS
-        } else {
-            0
+        match self.photo_mode {
+            _ if !self.photos_wanted || self.stock.photos.is_none() => 0,
+            Wish::Night if self.stock.merged.is_some() => NIGHT_RAWS,
+            _ => RAWS,
         }
     }
 
@@ -354,7 +390,7 @@ impl SoftIspCamera {
         }
         r.photos.ask(reply, false);
         // Without the frames, this photo comes after a restart.
-        if let Err(e) = self.prepare_photos() {
+        if let Err(e) = self.keep_raws() {
             eprintln!("{}: {e}", self.camera.id);
         }
     }
@@ -378,10 +414,10 @@ impl SoftIspCamera {
             let Some(r) = &mut self.running else { return Ok(vec![]) };
             r.control(|c| c.set_manual(all));
             if mem::take(&mut self.focus_wanted) {
-                r.control(ControlLoop::trigger_focus);
+                self.trigger_focus();
             }
             if self.photos_wanted {
-                self.prepare_photos()?;
+                self.keep_raws()?;
             }
         }
         let Some(r) = &mut self.running else { return Ok(vec![]) };
@@ -422,7 +458,7 @@ impl SoftIspCamera {
             }
             Ok(false) => {
                 r.photos.ask(reply, true);
-                self.prepare_photos()
+                self.keep_raws()
             }
             Err(e) => {
                 reply(Err(io::Error::other(e)));
@@ -446,7 +482,10 @@ impl SoftIspCamera {
             return Err(e);
         }
         // A restart that still runs is as good as another one.
-        if let Some(Parts { isp, mut capture, started }) = r.parts.take() {
+        if let Some(Parts { isp, mut capture, started, session }) = r.parts.take() {
+            if let Some(session) = session.filter(|_| photo.is_some()) {
+                *self.device.kept.borrow_mut() = session.keep();
+            }
             self.reached = Some((started.control.reached(), started.line_ns));
             r.first_sequence = r.next_sequence;
             r.photos.forget_frames();
@@ -498,6 +537,8 @@ impl SoftIspCamera {
             hardware: hardware.filter(|_| self.processor),
             stock,
             raws: self.raws(),
+            services: self.services.clone(),
+            kept: self.device.kept.borrow().clone(),
             cancelled,
         }
     }
@@ -540,6 +581,8 @@ struct Job {
     stock: Option<Arc<[u8]>>,
     /// Buffers for raw frames beside the pictures.
     raws: u32,
+    services: Vec<ControlService>,
+    kept: Kept,
     cancelled: Arc<AtomicBool>,
 }
 
@@ -549,12 +592,13 @@ impl Job {
             eprintln!("{}: {e}, going on without it", self.camera.id);
         }
         backend.keep_raw(self.raws);
+        backend.set_readouts(session::readouts(&self.services), session::focuses(&self.services));
         let deadline = Instant::now() + CLOSING;
         let mut retried = false;
         let mut hardware = self.hardware;
         loop {
             let e = match capture(&mut backend, &mut isp, &self, hardware) {
-                Ok(started) => return Ok(Parts { isp, capture: backend, started }),
+                Ok((started, session)) => return Ok(Parts { isp, capture: backend, started, session }),
                 Err(e) => e,
             };
             backend.teardown().map_err(io::Error::other)?;
@@ -605,7 +649,7 @@ impl AllPixels {
         // The next start tries again and reports it.
         let _ = backend.teardown();
         let develop = move || {
-            let photo = raw.and_then(|raw| raw.develop(&stock, false));
+            let photo = raw.and_then(|raw| raw.develop(&stock, None, false));
             drop(alone);
             reply(photo);
         };
@@ -618,7 +662,10 @@ impl AllPixels {
 /// One raw frame with all pixels, in the light that the stream had.
 fn all_pixels(job: &Job, backend: &mut CamssBackend) -> io::Result<Raw> {
     let size = (2 * job.area.0, 2 * job.area.1);
-    let Ready { config, range, control, .. } = ready(backend, job, StreamUse::Preview { min_size: size }, true)?;
+    let mut ready = ready(backend, job, StreamUse::Preview { min_size: size }, true)?;
+    ready.expose_like_viewfinder(job);
+    ready.write(backend)?;
+    let Ready { config, range, control, .. } = ready;
     let format = config.format;
     if config.bayer.is_none() || (format.width, format.height) != size {
         return Err(io::Error::new(io::ErrorKind::Unsupported, "the sensor has no mode with all pixels"));
@@ -642,11 +689,11 @@ fn all_pixels(job: &Job, backend: &mut CamssBackend) -> io::Result<Raw> {
             None => thread::sleep(Duration::from_millis(2)),
         }
     };
+    let buffer = buffers.into_iter().nth(frame.index as usize).ok_or(io::ErrorKind::NotFound)?;
     Ok(Raw {
-        frame,
-        buffer: buffers.into_iter().nth(frame.index as usize).ok_or(io::ErrorKind::NotFound)?,
+        frames: vec![(frame, buffer, control.processing(frame.sequence))],
+        plan: Plan::single(),
         format,
-        used: control.processing(frame.sequence),
         tuning: job.tuning.clone(),
         line_ns: range.line_ns,
         shown: aim(job.controls, job.area, size, job.mode).0,
@@ -660,13 +707,38 @@ fn hardware_fits(mode: Mode) -> bool {
     width <= 4096 && width % 16 == 0 && height % 8 == 0
 }
 
-/// A configured stream before it starts. The sensor has its first settings.
+/// A configured stream before it starts.
 struct Ready {
     config: StreamConfig,
     /// Width and height of the readout.
     raw: (u32, u32),
     range: SensorRange,
     control: ControlLoop,
+    /// The driver's default.
+    digital_gain: Option<i32>,
+}
+
+impl Ready {
+    /// As a control service wants a photo of what its last viewfinder showed.
+    fn expose_like_viewfinder(&mut self, job: &Job) {
+        // The session ends here at the latest.
+        let Some(mut last) = session::take(&job.kept) else { return };
+        match last.photo(self.range.line_ns) {
+            Ok(exposure) => self.control.follow(exposure),
+            Err(e) => eprintln!("{}: the control service has no exposure for a photo: {e}", job.camera.id),
+        }
+    }
+
+    /// Give the sensor its first settings.
+    fn write(&mut self, backend: &mut CamssBackend) -> io::Result<()> {
+        let initial = self.control.initial();
+        // The last program may have left some digital gain. The driver's default is none.
+        let digital_gain = initial.digital_gain.or(self.digital_gain);
+        let asked = FrameControls { digital_gain, ..controls(initial) };
+        let taken = backend.set_controls(&asked).map_err(io::Error::other)?;
+        self.control.accepted(settings(&taken, initial));
+        Ok(())
+    }
 }
 
 /// `filtered`: the noise filters of the manufacturer's tuning run, on which its plan for the
@@ -697,12 +769,8 @@ fn ready(backend: &mut CamssBackend, job: &Job, stream: StreamUse, filtered: boo
     let mut control = ControlLoop::new(range, tuning.as_ref(), (frame_ns, slowest), start)
         .ok_or_else(|| io::Error::other("the sensor's control ranges make no sense"))?;
     control.set_manual(job.manual);
-    // The last program may have left some digital gain. The driver's default is none.
     let digital_gain = state.digital_gain.map(|g| g.default);
-    let initial = control.initial();
-    let taken = backend.set_controls(&FrameControls { digital_gain, ..controls(initial) }).map_err(io::Error::other)?;
-    control.accepted(settings(&taken, initial));
-    Ok(Ready { config, raw, range, control })
+    Ok(Ready { config, raw, range, control, digital_gain })
 }
 
 /// Configure and start capture, and point the GPU at the new buffers.
@@ -711,13 +779,23 @@ fn capture(
     isp: &mut VulkanIsp,
     job: &Job,
     hardware: Option<StreamUse>,
-) -> io::Result<Started> {
+) -> io::Result<(Started, Option<Session>)> {
     job.check()?;
     let mode = job.mode;
     let size = (mode.format.width, mode.format.height);
     let processed = hardware.is_some();
     let stream = hardware.unwrap_or(StreamUse::Preview { min_size: size });
-    let Ready { config, raw, range, control } = ready(backend, job, stream, processed && job.stock.is_some())?;
+    let mut ready = ready(backend, job, stream, processed && job.stock.is_some())?;
+    let session = if matches!(hardware, Some(StreamUse::Processed { .. })) {
+        drop(session::take(&job.kept));
+        let Ready { raw, range, control, .. } = &mut ready;
+        Session::open(&job.camera.id, &job.services, *raw, range.line_ns, size == VIDEO, control)
+    } else {
+        ready.expose_like_viewfinder(job);
+        None
+    };
+    ready.write(backend)?;
+    let Ready { config, raw, range, control, .. } = ready;
     let aim = aim(job.controls, job.area, raw, mode);
     let buffers = backend.allocate_dmabufs(CAPTURE_BUFFERS).map_err(io::Error::other)?;
     let count = buffers.len() as u32;
@@ -742,7 +820,7 @@ fn capture(
     // The slowest step, and it cannot be interrupted.
     job.check()?;
     backend.start().map_err(io::Error::other)?;
-    Ok(Started { control, line_ns: range.line_ns, processed, raw, aim, size: bytes })
+    Ok((Started { control, line_ns: range.line_ns, processed, raw, aim, size: bytes }, session))
 }
 
 /// Fractions of full scale.
@@ -762,10 +840,12 @@ pub(crate) fn isp_settings<'a>(
         gain: used.exposure.gain,
         digital_gain: used.digital_gain,
         white_balance: used.white_balance,
+        light: used.light,
         colour_matrix: used.colour_matrix,
         lens_shading: tuning.and_then(|t| t.lens_shading.as_ref()),
         crop,
         meter,
+        focus: None,
     }
 }
 
@@ -783,6 +863,7 @@ fn sensor_range(config: &StreamConfig, state: &SensorState) -> Option<SensorRang
         exposure_step: state.exposure_lines.step,
         vblank_step: state.vblank.step,
         gain_step: state.analogue_gain.step,
+        digital_gain: state.digital_gain.map(|g| g.default),
         focus: state.focus.map(|f| (f.min, f.max, f.default)),
     })
 }
@@ -791,7 +872,7 @@ fn controls(s: Settings) -> FrameControls {
     FrameControls {
         exposure_lines: Some(s.exposure_lines),
         analogue_gain: Some(s.gain_code),
-        digital_gain: None, // The ISP does this without the sensor's delay.
+        digital_gain: s.digital_gain,
         vblank: Some(s.vblank),
         focus: s.focus,
     }
@@ -803,6 +884,7 @@ fn settings(taken: &FrameControls, asked: Settings) -> Settings {
         vblank: taken.vblank.unwrap_or(asked.vblank),
         exposure_lines: taken.exposure_lines.unwrap_or(asked.exposure_lines),
         gain_code: taken.analogue_gain.unwrap_or(asked.gain_code),
+        digital_gain: taken.digital_gain,
         focus: taken.focus,
     }
 }
@@ -904,7 +986,7 @@ impl<C, I> Running<C, I> {
 impl<C: HardwareIspBackend, I: SoftIsp<Error = io::Error> + Send + 'static> Running<C, I> {
     fn advance(&mut self, tuning: Option<&Tuning>, finished: &mut Vec<Finished>) -> io::Result<()> {
         self.collect(finished)?;
-        let Some(Parts { isp, capture, started }) = &mut self.parts else { return Ok(()) };
+        let Some(Parts { isp, capture, started, session }) = &mut self.parts else { return Ok(()) };
         if self.processing.front().is_some_and(|p| p.since.elapsed() > GPU_STUCK) {
             return Err(io::Error::new(io::ErrorKind::TimedOut, "the GPU does not finish"));
         }
@@ -918,9 +1000,16 @@ impl<C: HardwareIspBackend, I: SoftIsp<Error = io::Error> + Send + 'static> Runn
                 started.control.measured(&stats, &used);
             }
         }
+        let exchanged = session.as_mut().map(|s| s.advance(&mut started.control, capture, started.aim));
+        if let Some(Err(e)) = exchanged {
+            session.take().into_iter().for_each(|s| s.fail(&mut started.control, &e));
+        }
         // Soon, because the sensor's delay counts from the newest frame. Several can wait
         // here when the caller was busy.
         let newest = capture.captured();
+        if session.is_none() && newest.is_some_and(|sequence| sequence >= PHOTO_FRAMES) {
+            started.control.unfollow();
+        }
         if let Some(asked) = newest.and_then(|sequence| started.control.frame_done(sequence)) {
             let taken = capture.set_controls(&controls(asked)).map_err(io::Error::other)?;
             started.control.accepted(settings(&taken, asked));
@@ -928,19 +1017,39 @@ impl<C: HardwareIspBackend, I: SoftIsp<Error = io::Error> + Send + 'static> Runn
         if let (true, Some(newest)) = (started.processed, newest) {
             // Both the sensor and the image processor show new settings in the second frame.
             let used = started.control.processing(newest + 2);
-            capture.set_isp(&isp_settings(tuning, &used, started.line_ns, started.aim)).map_err(io::Error::other)?;
+            let focus = session.as_ref().and_then(Session::windows);
+            let settings = IspSettings { focus, ..isp_settings(tuning, &used, started.line_ns, started.aim) };
+            capture.set_isp(&settings).map_err(io::Error::other)?;
         }
-        let taken = Taken { tuning, line_ns: started.line_ns, shown: started.aim.0 };
-        self.photos.advance(capture, |sequence| started.control.processing(sequence), taken)?;
+        let (line_ns, shown) = (started.line_ns, started.aim.0);
+        if let Some(newest) = newest {
+            let zoom = (started.raw.0 as f32 / shown.width as f32).min(started.raw.1 as f32 / shown.height as f32);
+            let own = || photos::scene(&started.control.processing(newest), line_ns, zoom);
+            let service = |d: &Decision| Scene {
+                lux: d.light.lux,
+                gain: d.light.gain,
+                contrast: d.light.contrast,
+                bright: d.bright,
+                zoom,
+            };
+            self.photos.look(session.as_ref().map_or_else(own, |s| service(s.decision())));
+        }
+        self.photos.advance(capture, &mut started.control, Taken { tuning, line_ns, shown }, |stops| {
+            let session = session.as_mut().ok_or_else(|| io::Error::other("no control service"))?;
+            session.series(stops)
+        })?;
         let (good, bad): (Vec<_>, Vec<_>) =
             frames.into_iter().partition(|f| !f.corrupt && f.bytes_used >= started.size);
         if !good.is_empty() {
             self.last_frame = Instant::now();
         }
+        // The viewfinder pauses while a photo needs other exposures.
+        let (hidden, good): (Vec<_>, Vec<_>) =
+            good.into_iter().partition(|f| started.control.processing(f.sequence).series.is_some());
         // Skip the oldest frames while the GPU is behind or clients hold every buffer.
         let room = (PROCESSING - self.processing.len()).min(self.free.len());
         let skip = good.len().saturating_sub(room);
-        for frame in bad.iter().chain(&good[..skip]) {
+        for frame in bad.iter().chain(&hidden).chain(&good[..skip]) {
             requeue(capture, frame)?;
         }
         for &frame in &good[skip..] {
@@ -966,7 +1075,7 @@ impl<C: HardwareIspBackend, I: SoftIsp<Error = io::Error> + Send + 'static> Runn
 
     /// Take finished frames from the ISP.
     fn collect(&mut self, finished: &mut Vec<Finished>) -> io::Result<()> {
-        let Some(Parts { isp, capture, started }) = &mut self.parts else { return Ok(()) };
+        let Some(Parts { isp, capture, started, .. }) = &mut self.parts else { return Ok(()) };
         while let Some(stats) = isp.finish()? {
             let Submitted { frame, output: buffer, used, .. } =
                 self.processing.pop_front().ok_or_else(|| io::Error::other("the ISP finished an unknown frame"))?;
@@ -1000,7 +1109,7 @@ impl<C: HardwareIspBackend, I: SoftIsp<Error = io::Error> + Send + 'static> Runn
 
     /// Close the hardware. Returns what the control loop found out and the line time.
     fn close(self) -> (Option<(Reached, f64)>, io::Result<()>) {
-        let Some(Parts { isp, mut capture, started }) = self.parts else { return (None, Ok(())) };
+        let Some(Parts { isp, mut capture, started, .. }) = self.parts else { return (None, Ok(())) };
         let stopped = capture.teardown().map_err(io::Error::other);
         if !self.processing.is_empty() {
             // The ISP waits for its work when it is dropped, forever if the GPU hangs. It
@@ -1025,7 +1134,7 @@ impl CameraStream for SoftIspCamera {
             self.reached = automatic.map(|(r, line_ns)| (r.exposure.into(), line_ns));
         }
         if self.expires.take().is_some_and(|at| at < Instant::now()) {
-            (self.chosen, self.photos_wanted) = ((None, None), false);
+            (self.chosen, self.photos_wanted, self.photo_mode) = ((None, None), false, Wish::default());
         }
         let mut isp = VulkanIsp::new()?;
         let outputs = isp.allocate_output(OUTPUT_BUFFERS, mode.format)?;
@@ -1047,7 +1156,7 @@ impl CameraStream for SoftIspCamera {
             free: (0..outputs.len() as u32).collect(),
             outputs,
             processing: VecDeque::new(),
-            photos: Photos::new(self.stock.photos.clone()),
+            photos: Photos::new(&self.stock.photos, &self.stock.merged, self.photo_mode),
             all_pixels: None,
             raws,
             used: None,
@@ -1098,6 +1207,9 @@ impl CameraStream for SoftIspCamera {
             self.leaving = thread::Builder::new().name("parfocal-stop".into()).spawn(wait).ok();
             return;
         }
+        if let Some(session) = r.parts.as_mut().and_then(|p| p.session.take()) {
+            *self.device.kept.borrow_mut() = session.keep();
+        }
         let drained = r.drain();
         let (reached, stopped) = r.close();
         self.reached = reached.or(self.reached);
@@ -1121,7 +1233,7 @@ impl Drop for SoftIspCamera {
 mod tests {
     use super::*;
     use parfocal_3a::FrameStats;
-    use parfocal_pipeline::ControlTiming;
+    use parfocal_pipeline::{ControlTiming, PhaseFrame, RawStatistics};
     use parfocal_v4l2::{BayerOrder, PixelFormat};
     use std::sync::mpsc;
 
@@ -1140,8 +1252,13 @@ mod tests {
     #[test]
     fn each_size_gets_its_processors() {
         let tree = |name: &str| Some(Arc::from(name.as_bytes()));
-        let all =
-            StockTuning { pictures: tree("pictures"), video: tree("video"), photos: tree("photos"), all_pixels: None };
+        let all = StockTuning {
+            pictures: tree("pictures"),
+            video: tree("video"),
+            photos: tree("photos"),
+            merged: None,
+            all_pixels: None,
+        };
         let plan =
             |stock: &StockTuning, w, h| stock.plan(Mode { format: output_format(w, h, NV12).unwrap(), fps: (30, 1) });
         let size = (1440, 1080);
@@ -1337,6 +1454,18 @@ mod tests {
         fn take_statistics(&mut self) -> parfocal_pipeline::Result<Option<FrameStats>> {
             Ok(self.statistics.pop_front())
         }
+        fn take_raw_statistics(&mut self) -> Option<RawStatistics> {
+            None
+        }
+        fn set_readouts(&mut self, _: Vec<(u32, u32)>, _: bool) {
+            unreachable!()
+        }
+        fn take_phase(&mut self, _: u32) -> parfocal_pipeline::Result<Option<PhaseFrame>> {
+            Ok(None)
+        }
+        fn has_phase(&self) -> bool {
+            false
+        }
     }
 
     impl SoftIsp for FakeIsp {
@@ -1383,6 +1512,7 @@ mod tests {
             exposure_step: 1,
             vblank_step: 1,
             gain_step: 1,
+            digital_gain: None,
             focus: None,
         };
         let frame_ns = (1e9 / 30.0, SLOW_FRAME_NS);
@@ -1391,6 +1521,7 @@ mod tests {
             parts: Some(Parts {
                 isp: FakeIsp { works: true, ..Default::default() },
                 capture: FakeCapture::default(),
+                session: None,
                 started: Started {
                     control: ControlLoop::new(range, None, frame_ns, None).unwrap(),
                     line_ns: range.line_ns,

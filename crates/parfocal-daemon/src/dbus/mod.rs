@@ -10,6 +10,7 @@ use crate::{CameraDescription, Daemon, Part, PipeWireFrontend, Reply, Size, Soft
 use camera::Camera;
 use parfocal_3a::Manual;
 use parfocal_discovery::{Profiles, Roots};
+use parfocal_pipeline::choice::Wish;
 use photos::Photos;
 use std::{
     collections::HashMap,
@@ -38,7 +39,7 @@ enum Command {
     Focus(String, u64),
     Show(String, u64, Option<Part>),
     FocusOn(String, u64, Option<Part>),
-    Prepare(String, u64),
+    Prepare(String, u64, Wish),
     Photo(String, u64, Size, Reply),
     Prefer(String, Option<u64>, u64),
     Reconnect(SyncSender<Update>),
@@ -230,8 +231,8 @@ impl Bus {
                 Command::FocusOn(id, n, part) if daemon.incarnation(&id) == Some(n) => {
                     daemon.camera(&id).unwrap().focus_on(part);
                 }
-                Command::Prepare(id, n) if daemon.incarnation(&id) == Some(n) => {
-                    if let Err(e) = daemon.camera(&id).unwrap().prepare_photos() {
+                Command::Prepare(id, n, mode) if daemon.incarnation(&id) == Some(n) => {
+                    if let Err(e) = daemon.camera(&id).unwrap().prepare_photos(mode) {
                         eprintln!("{id}: {e}");
                     }
                 }

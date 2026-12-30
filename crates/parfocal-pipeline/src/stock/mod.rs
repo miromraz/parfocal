@@ -23,8 +23,6 @@ pub mod block;
 pub mod bps;
 pub mod colour;
 pub mod ife;
-// Only until the photo engine calls it.
-#[allow(dead_code)]
 pub mod lens;
 pub mod ltm;
 pub mod maths;

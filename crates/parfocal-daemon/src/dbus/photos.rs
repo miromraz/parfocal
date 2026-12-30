@@ -1,5 +1,6 @@
 use super::{Command, Requests};
 use crate::{Photo, Size};
+use parfocal_pipeline::{choice::Wish, developer::Kind};
 use std::{collections::HashMap, io};
 use zbus::{
     fdo,
@@ -17,9 +18,22 @@ pub(super) struct Photos {
 #[zbus::interface(name = "local.parfocal.Parfocal1.Photos")]
 impl Photos {
     /// Keep raw frames ready, for the next stream if none runs, until it was off for two seconds. They
-    /// take about 100 MB. Without this, the first photo restarts the stream.
-    fn prepare(&self) -> fdo::Result<()> {
-        self.requests.send(Command::Prepare(self.id.clone(), self.incarnation))
+    /// take about 200 MB. Without this, the first photo restarts the stream.
+    ///
+    /// The option `Mode` chooses the kind of the photos: `auto`, `hdr` for high dynamic range,
+    /// `plain` for none of it, or `night`, which takes 100 MB more.
+    fn prepare(&self, options: HashMap<String, Value<'_>>) -> fdo::Result<()> {
+        let mut mode = Wish::Automatic;
+        for (name, value) in &options {
+            mode = match (&name[..], value.downcast_ref::<&str>()) {
+                ("Mode", Ok("auto")) => Wish::Automatic,
+                ("Mode", Ok("hdr")) => Wish::HighDynamicRange,
+                ("Mode", Ok("plain")) => Wish::Plain,
+                ("Mode", Ok("night")) => Wish::Night,
+                _ => return Err(fdo::Error::InvalidArgs(format!("unknown option {name}: {value}"))),
+            };
+        }
+        self.requests.send(Command::Prepare(self.id.clone(), self.incarnation, mode))
     }
 
     /// Take a photo of this moment while the stream goes on. Returns NV12 data without
@@ -42,7 +56,7 @@ impl Photos {
         self.requests.send(Command::Photo(self.id.clone(), self.incarnation, size, reply))?;
         let gone = || io::Error::new(io::ErrorKind::NotConnected, "the stream ended");
         let photo = rx.recv().await.unwrap_or_else(|_| Err(gone()));
-        let Photo { picture, format, shown, exposure_us, gain, frames, enlarged, timestamp_ns } =
+        let Photo { picture, format, shown, exposure_us, gain, frames, kind, enlarged, timestamp_ns } =
             photo.map_err(|e| match e.kind() {
                 io::ErrorKind::Unsupported => fdo::Error::NotSupported(e.to_string()),
                 io::ErrorKind::ResourceBusy => fdo::Error::LimitsExceeded(e.to_string()),
@@ -55,6 +69,16 @@ impl Photos {
             ("ExposureTime", exposure_us.into()),
             ("Gain", f64::from(gain).into()),
             ("Frames", frames.into()),
+            (
+                "Kind",
+                match kind {
+                    Kind::Single => "single",
+                    Kind::Merged => "merged",
+                    Kind::Hdr | Kind::LowLightHdr => "hdr",
+                    Kind::Night => "night",
+                }
+                .into(),
+            ),
             ("Enlarged", enlarged.into()),
             ("Timestamp", timestamp_ns.into()),
         ]);

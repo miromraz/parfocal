@@ -2,10 +2,10 @@
 //! when somebody asked for it. A thread develops it, and the stream goes on.
 
 use crate::stream::isp_settings;
-use parfocal_3a::{Processing, Tuning};
+use parfocal_3a::{light_index, ControlLoop, Decision, Processing, Tuning};
 use parfocal_pipeline::{
-    choice::Plan,
-    developer::Developer,
+    choice::{Choice, Plan, Scene, Wish},
+    developer::{Developer, Kind},
     HardwareIspBackend,
 };
 use parfocal_softisp::output_format;
@@ -17,11 +17,20 @@ use std::{
     os::fd::{FromRawFd, OwnedFd},
     sync::Arc,
     thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
 
-/// Buffers for raw frames, and how many of them the driver needs to miss none.
-pub(crate) const RAWS: u32 = 5;
+/// Buffers for raw frames: a photo takes up to seven of them, and one for the night twelve.
+/// The driver needs some to miss none.
+pub(crate) const RAWS: u32 = 7 + CAPTURING as u32;
+pub(crate) const NIGHT_RAWS: u32 = 12 + CAPTURING as u32;
 const CAPTURING: usize = 3;
+/// Merged photos want this many frames from before the shutter.
+const HELD: usize = 5;
+/// After this time a photo gets made from the frames that are there.
+const PATIENCE: Duration = Duration::from_secs(10);
+/// How many frames later than asked an exposure can show.
+const LATE: u32 = 6;
 
 /// A finished photo with all that the sensor sees.
 #[derive(Debug)]
@@ -35,6 +44,7 @@ pub struct Photo {
     pub exposure_us: f64,
     pub gain: f32,
     pub frames: u32,
+    pub kind: Kind,
     /// Made twice as wide and high after the noise was gone.
     pub enlarged: bool,
     /// Start of the frame, in CLOCK_MONOTONIC.
@@ -54,17 +64,44 @@ pub enum Size {
     Full,
 }
 
+/// A photo that somebody waits for.
+struct Wanted {
+    reply: Reply,
+    enlarge: bool,
+}
+
+/// Raw frames for a photo, while they come.
+struct Series {
+    wanted: Wanted,
+    plan: Plan,
+    /// Exposures other than the stream's. The number of a frame says which one it has.
+    exposures: Vec<Decision>,
+    /// The exposures that the photo still needs, in the order of the plan.
+    missing: VecDeque<Option<u8>>,
+    frames: Vec<(Frame, Processing)>,
+    since: Instant,
+    /// The newest frame when the exposures were asked for.
+    asked: Option<u32>,
+}
+
 #[derive(Default)]
 pub(crate) struct Photos {
     tuning: Option<Arc<[u8]>>,
-    wanted: Option<(Reply, bool)>,
+    /// For photos of several frames.
+    merged: Option<Arc<[u8]>>,
+    choice: Option<Choice>,
+    /// What the app is set to.
+    pub mode: Wish,
+    scene: Option<Scene>,
+    wanted: Option<Wanted>,
+    series: Option<Series>,
     /// Somebody else has it while a photo with all pixels is in the works, which needs a lot of
     /// memory.
     alone: Arc<()>,
     /// Oldest first.
     held: VecDeque<(Frame, Processing)>,
-    /// The raw frame that the thread reads.
-    lent: Option<u32>,
+    /// The raw frames that the thread reads.
+    lent: Vec<u32>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -76,17 +113,21 @@ pub(crate) struct Taken<'a> {
 }
 
 impl Photos {
-    pub fn new(tuning: Option<Arc<[u8]>>) -> Self {
-        Self { tuning, ..Default::default() }
+    /// `tuning` is for photos of one frame, and `merged` for the others.
+    pub fn new(tuning: &Option<Arc<[u8]>>, merged: &Option<Arc<[u8]>>, mode: Wish) -> Self {
+        let choice = merged.as_ref().map(|data| Choice::new(data)).transpose();
+        let choice = choice.inspect_err(|e| eprintln!("photos of one frame only: {e}")).ok().flatten();
+        Self { tuning: tuning.clone(), merged: merged.clone(), choice, mode, ..Default::default() }
     }
 
     pub fn busy(&self) -> bool {
-        self.wanted.is_some() || self.worker.is_some() || Arc::strong_count(&self.alone) > 1
+        let waits = self.wanted.is_some() || self.series.is_some();
+        waits || self.worker.is_some() || Arc::strong_count(&self.alone) > 1
     }
 
     /// `enlarge`: with twice the width and height. The caller checks `busy`.
     pub fn ask(&mut self, reply: Reply, enlarge: bool) {
-        self.wanted = Some((reply, enlarge));
+        self.wanted = Some(Wanted { reply, enlarge });
     }
 
     /// This is busy until the result is gone.
@@ -97,87 +138,211 @@ impl Photos {
     /// The stream starts over with other buffers. A photo in the thread still gets finished.
     pub fn forget_frames(&mut self) {
         self.held.clear();
-        self.lent = None;
+        self.lent.clear();
+        if let Some(series) = self.series.take() {
+            self.wanted = Some(series.wanted);
+        }
     }
 
+    /// The scene of the newest frame, for the choice of the next photo.
+    pub fn look(&mut self, scene: Scene) {
+        if self.scene.replace(scene) != Some(scene) {
+            self.choice.iter_mut().for_each(|choice| drop(choice.frame(&scene, self.mode)));
+        }
+    }
+
+    /// `expose` says how to expose photos with these corrections in stops.
     pub fn advance(
         &mut self,
         capture: &mut impl HardwareIspBackend,
-        used: impl Fn(u32) -> Processing,
+        control: &mut ControlLoop,
         taken: Taken,
+        expose: impl FnOnce(&[f32]) -> io::Result<Vec<Decision>>,
     ) -> io::Result<()> {
         if self.worker.take_if(|w| w.is_finished()).is_some() {
-            if let Some(index) = self.lent.take() {
+            for index in self.lent.drain(..) {
                 capture.give_raw(index).map_err(io::Error::other)?;
             }
         }
+        let Some((raw, _, buffers)) = capture.raw_frames() else {
+            if let Some(Wanted { reply, .. }) = self.wanted.take() {
+                reply(Err(io::Error::new(io::ErrorKind::Unsupported, "no raw frames beside this stream")));
+            }
+            return Ok(());
+        };
+        let buffers = buffers.iter().map(DmaBuf::try_clone).collect::<Result<Vec<_>, _>>().map_err(io::Error::other)?;
+        if let Some(wanted) = self.wanted.take() {
+            let room = buffers.len().saturating_sub(CAPTURING + self.lent.len());
+            self.begin(wanted, room, control, expose);
+        }
         while let Some(frame) = capture.take_raw().map_err(io::Error::other)? {
-            self.held.push_back((frame, used(frame.sequence)));
-            if self.held.len() + CAPTURING + usize::from(self.lent.is_some()) > RAWS as usize {
+            let used = control.processing(frame.sequence);
+            let unused = match &mut self.series {
+                Some(series) => series.take(frame, used, control),
+                None => Some((frame, used)),
+            };
+            match unused {
+                Some((frame, used)) if used.series.is_none() => self.held.push_back((frame, used)),
+                Some((frame, _)) => capture.give_raw(frame.index).map_err(io::Error::other)?,
+                None => {}
+            }
+            let collected = self.series.as_ref().map_or(0, |series| series.frames.len());
+            let others = CAPTURING + self.lent.len() + collected;
+            while self.held.len() > HELD.min(buffers.len().saturating_sub(others)) {
                 let oldest = self.held.pop_front().map(|(frame, _)| frame.index);
                 oldest.map_or(Ok(()), |index| capture.give_raw(index)).map_err(io::Error::other)?;
             }
         }
-        if self.wanted.is_none() {
-            return Ok(());
+        let Some(mut series) = self.series.take_if(|s| s.missing.is_empty() || s.late()) else { return Ok(()) };
+        if !series.missing.is_empty() {
+            eprintln!("a photo of one frame, because {} others did not come", series.missing.len());
+            control.series([]);
+            series.plan = Plan::single();
         }
-        let Some((raw, _, buffers)) = capture.raw_frames() else {
-            let (reply, _) = self.wanted.take().unwrap();
-            reply(Err(io::Error::new(io::ErrorKind::Unsupported, "no raw frames beside this stream")));
-            return Ok(());
-        };
-        let Some((frame, used)) = self.held.pop_back() else { return Ok(()) };
-        let buffer = buffers[frame.index as usize].try_clone().map_err(io::Error::other)?;
-        let (reply, enlarge) = self.wanted.take().unwrap();
+        self.lent = series.frames.iter().map(|(frame, _)| frame.index).collect();
+        let Series { wanted: Wanted { reply, enlarge, .. }, plan, frames, .. } = series;
+        let mut buffers: Vec<_> = buffers.into_iter().map(Some).collect();
         let photo = Raw {
-            frame,
-            buffer,
+            frames: frames
+                .into_iter()
+                .filter_map(|(f, used)| Some((f, buffers[f.index as usize].take()?, used)))
+                .collect(),
+            plan,
             format: raw,
-            used,
             tuning: taken.tuning.cloned(),
             line_ns: taken.line_ns,
             shown: taken.shown,
         };
-        let data = self.tuning.clone().unwrap_or_default();
-        self.lent = Some(frame.index);
-        self.worker = Some(
-            thread::Builder::new().name("parfocal-photo".into()).spawn(move || reply(photo.develop(&data, enlarge)))?,
-        );
+        let (data, merged) = (self.tuning.clone().unwrap_or_default(), self.merged.clone());
+        let develop = move || reply(photo.develop(&data, merged.as_deref(), enlarge));
+        self.worker = Some(thread::Builder::new().name("parfocal-photo".into()).spawn(develop)?);
         Ok(())
+    }
+
+    /// Choose the kind of the photo, and collect its frames from now on. There are buffers for
+    /// `room` of them.
+    fn begin(
+        &mut self,
+        wanted: Wanted,
+        room: usize,
+        control: &mut ControlLoop,
+        expose: impl FnOnce(&[f32]) -> io::Result<Vec<Decision>>,
+    ) {
+        let manual = control.manual();
+        let manual = manual.exposure_us.is_some() || manual.gain.is_some();
+        let mut plan = |wish| {
+            let choice = self.choice.as_mut().zip(self.scene.as_ref()).filter(|_| !manual);
+            choice.map_or_else(Plan::single, |(choice, scene)| choice.frame(scene, wish))
+        };
+        // The libraries for high dynamic range do not take enlarged pictures.
+        let mut chosen = plan(if wanted.enlarge && self.mode != Wish::Night { Wish::Plain } else { self.mode });
+        let mut stops: Vec<f32> = vec![];
+        for stop in chosen.exposures().into_iter().flatten() {
+            if !stops.contains(&stop) {
+                stops.push(stop);
+            }
+        }
+        let mut exposures = vec![];
+        if !stops.is_empty() {
+            match expose(&stops) {
+                Ok(found) => exposures = found,
+                Err(e) => {
+                    // ponytail: only a control service knows these exposures. Without one, take them from
+                    // `ControlLoop` when a phone without a service gets a library for them.
+                    eprintln!("no exposures for high dynamic range: {e}");
+                    chosen = plan(Wish::Plain);
+                }
+            }
+        }
+        if chosen.kind == Kind::Night && chosen.exposures().len() > room {
+            chosen = Plan::equal(Kind::Night, room);
+        }
+        let number = |stop: Option<f32>| stop.and_then(|s| stops.iter().position(|v| *v == s)).map(|i| i as u8);
+        let missing: VecDeque<_> = match chosen.exposures() {
+            all if exposures.is_empty() => all.iter().map(|_| None).collect(),
+            all => all.into_iter().map(number).collect(),
+        };
+        let mut series =
+            Series { wanted, plan: chosen, exposures, missing, frames: vec![], since: Instant::now(), asked: None };
+        // The newest one shows the moment when somebody asked.
+        if series.plan.before || series.plan.kind == Kind::Single {
+            let old = self.held.len().saturating_sub(series.missing.len());
+            series.frames = self.held.split_off(old).into();
+            series.missing.drain(..series.frames.len());
+        }
+        self.series = Some(series);
     }
 }
 
-/// A raw frame and all that a photo of it needs.
+impl Series {
+    fn late(&self) -> bool {
+        self.since.elapsed() > PATIENCE && !self.frames.is_empty()
+    }
+
+    /// Returns a frame that the photo does not need.
+    fn take(&mut self, frame: Frame, used: Processing, control: &mut ControlLoop) -> Option<(Frame, Processing)> {
+        if self.missing.front() == Some(&used.series) {
+            self.missing.pop_front();
+            self.frames.push((frame, used));
+            return None;
+        }
+        // Ask for the exposures, and once more for those that got lost.
+        let left = self.missing.len() as u32;
+        if self.missing.iter().any(Option::is_some) && self.asked.is_none_or(|n| frame.sequence > n + left + LATE) {
+            self.asked = Some(frame.sequence);
+            let exposure = |number: u8| Some((number, *self.exposures.get(usize::from(number))?));
+            control.series(self.missing.iter().flatten().filter_map(|number| exposure(*number)));
+        }
+        Some((frame, used))
+    }
+}
+
+/// What the choice of a photo looks at, without a control service.
+pub(crate) fn scene(used: &Processing, line_ns: f64, zoom: f32) -> Scene {
+    let gain = used.exposure.gain * used.digital_gain;
+    let lux = light_index(f64::from(used.exposure.lines) * line_ns, gain.into()) as f32;
+    // ponytail: nothing measures the range of the scene here, so only the user chooses more of it.
+    Scene { lux, gain, contrast: 1.0, bright: None, zoom }
+}
+
+/// Raw frames and all that a photo of them needs.
 pub(crate) struct Raw {
-    pub frame: Frame,
-    pub buffer: DmaBuf,
+    /// In the order of the plan.
+    pub frames: Vec<(Frame, DmaBuf, Processing)>,
+    pub plan: Plan,
     pub format: PixelFormat,
-    pub used: Processing,
     pub tuning: Option<Tuning>,
     pub line_ns: f64,
     pub shown: Rect,
 }
 
 impl Raw {
-    /// `stock` is the manufacturer's tuning for this size.
-    pub fn develop(self, stock: &[u8], enlarge: bool) -> io::Result<Photo> {
-        let Self { frame, buffer, format: raw, used, tuning, line_ns, mut shown } = self;
+    /// `stock` is the manufacturer's tuning for this size, and `merged` that for several frames.
+    pub fn develop(self, stock: &[u8], merged: Option<&[u8]>, enlarge: bool) -> io::Result<Photo> {
+        let Self { frames, plan, format: raw, tuning, line_ns, mut shown } = self;
         let whole = Rect { left: 0, top: 0, width: raw.width, height: raw.height };
-        let settings = isp_settings(tuning.as_ref(), &used, line_ns, (whole, None));
-        let (mut developer, mut format) = Developer::open(stock, None, raw).map_err(io::Error::other)?;
+        let raws: Vec<_> = frames
+            .iter()
+            .map(|(_, buffer, used)| (buffer, isp_settings(tuning.as_ref(), used, line_ns, (whole, None))))
+            .collect();
+        // The one that decides what the photo shows.
+        let last = plan.before || plan.kind == Kind::Single;
+        let (frame, _, used) = if last { frames.last() } else { frames.first() }.ok_or(io::ErrorKind::NotFound)?;
+        let (mut developer, mut format) = Developer::open(stock, merged, raw).map_err(io::Error::other)?;
         if enlarge {
             format = developer.enlarge().map_err(io::Error::other)?;
             let Rect { left, top, width, height } = shown;
             shown = Rect { left: 2 * left, top: 2 * top, width: 2 * width, height: 2 * height };
         }
-        let picture = developer.make(&[(&buffer, settings)], &Plan::single()).map_err(io::Error::other)?;
+        let picture = developer.make(&raws, &plan).map_err(io::Error::other)?;
         Ok(Photo {
             picture: copy(&picture, format)?,
             format: output_format(format.width, format.height, format.fourcc)?,
             shown,
             exposure_us: f64::from(used.exposure.lines) * line_ns / 1000.0,
             gain: used.exposure.gain * used.digital_gain,
-            frames: 1,
+            frames: frames.len() as u32,
+            kind: plan.kind,
             enlarged: enlarge,
             timestamp_ns: frame.timestamp_ns,
         })

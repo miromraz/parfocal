@@ -4,12 +4,13 @@
 
 use crate::{
     ipe::{Ipe, Program},
+    phase::{self, Phase},
     photo::Photo,
     raws::{self, Raws},
     stock::Tree,
     titan170::{self, Stock, Titan170, Windows},
-    ControlTiming, Error, FrameControls, HardwareIspBackend, IspSettings, PipelineBackend, Result, SensorMode,
-    SensorState, StreamConfig, StreamUse,
+    ControlTiming, Error, FrameControls, HardwareIspBackend, IspSettings, PhaseFrame, PipelineBackend, RawStatistics,
+    Result, SensorMode, SensorState, StreamConfig, StreamUse,
 };
 use parfocal_3a::FrameStats;
 use parfocal_discovery::{Camera, MediaGraph};
@@ -205,6 +206,7 @@ struct Active {
     photo: Option<Photo>,
     /// Raw frames beside the processed ones.
     raws: Option<Raws>,
+    phase: Option<Phase>,
     /// Newest frame from the sensor that nobody asked for yet.
     captured: Option<u32>,
     /// What the last frame showed.
@@ -220,6 +222,10 @@ pub struct CamssBackend {
     ipe_failed: bool,
     /// Buffers for raw frames beside the processed ones, or 0.
     keep_raw: u32,
+    /// Sizes to choose from for processed pictures.
+    readouts: Vec<(u32, u32)>,
+    /// Capture phase images, too.
+    phase: bool,
 }
 
 /// Frames for the image processor to fill, while a second one works on others.
@@ -229,7 +235,7 @@ const PHOTOS: u32 = 3;
 
 impl CamssBackend {
     pub fn new(device: Arc<CamssDevice>) -> Self {
-        Self { device, active: None, tuning: None, ipe_failed: false, keep_raw: 0 }
+        Self { device, active: None, tuning: None, ipe_failed: false, keep_raw: 0, readouts: vec![], phase: false }
     }
 
     /// The caller cleans up through `teardown`, also after an error.
@@ -246,7 +252,7 @@ impl CamssBackend {
         } else {
             Output::Raw
         };
-        let (route, beside) = {
+        let (route, beside, focus) = {
             // Held until the links are set, so that no other stream puts them back meanwhile.
             let mut in_use = self.device.in_use();
             // Another program may have changed links since the graph was read.
@@ -265,7 +271,10 @@ impl CamssBackend {
             if pixels.is_some() && beside.is_none() {
                 eprintln!("{}: no free path for raw frames beside the pictures", camera.id);
             }
-            let sinks = route.iter().chain(beside.iter().flatten()).map(|l| l.sink.entity);
+            let focus = Some(()).filter(|()| self.phase && output == Output::Processed);
+            let focus = focus.and_then(|()| phase::links(graph, &route, &in_use)).unwrap_or_default();
+            let all = [&route[..], &focus[..]].concat();
+            let sinks = all.iter().chain(beside.iter().flatten()).map(|l| l.sink.entity);
             let entities: Vec<u32> = [camera.sensor].into_iter().chain(sinks).collect();
             in_use.extend(&entities);
             self.active = Some(Active {
@@ -278,14 +287,15 @@ impl CamssBackend {
                 ipe: None,
                 photo: None,
                 raws: None,
+                phase: None,
                 captured: None,
                 windows: None,
             });
-            let steps = conflicts(graph, &route).map(|l| (l, false));
-            for (link, enable) in steps.chain(route.iter().filter(|l| !l.enabled()).map(|l| (l, true))) {
+            let steps = conflicts(graph, &all).map(|l| (l, false));
+            for (link, enable) in steps.chain(all.iter().filter(|l| !l.enabled()).map(|l| (l, true))) {
                 self.device.media.setup_link(link, enable)?;
             }
-            (route, beside)
+            (route, beside, focus)
         };
         let graph = &graph;
         let Some(active) = &mut self.active else { unreachable!("set above") };
@@ -305,6 +315,10 @@ impl CamssBackend {
         let whole = modes.iter().map(|m| m.1).reduce(around);
         if output == Output::Processed {
             modes.retain(|(format, _)| titan170::accepts(*format));
+            let chosen = |format: &MbusFormat| self.readouts.contains(&(format.width, format.height));
+            if modes.iter().any(|(format, _)| chosen(format)) {
+                modes.retain(|(format, _)| chosen(format));
+            }
         }
         // The format of the last stage's output.
         let delivered = |format: MbusFormat| match stream {
@@ -320,6 +334,18 @@ impl CamssBackend {
             return Err(Error::Unsupported(format!("sensor offered {format} and set {chosen}")));
         }
         propagate(&stages, Which::Active, format, delivered(format))?;
+
+        if !focus.is_empty() {
+            // Contrast is enough to focus, and a picture matters more.
+            match Phase::open(graph, &focus, (format.width, format.height)) {
+                Ok(phase) => active.phase = Some(phase),
+                Err(e) => {
+                    eprintln!("{}: no phase images: {e}", camera.id);
+                    // The receiver starts everything that is linked.
+                    self.device.media.setup_link(&focus[0], false)?;
+                }
+            }
+        }
 
         let missing = |what: &str| Error::Unsupported(format!("{what} node is missing"));
         let node = route.last().and_then(|l| graph.entities.get(&l.sink.entity)?.devnode.as_ref());
@@ -554,6 +580,7 @@ impl PipelineBackend for CamssBackend {
         }
         let active = self.active.as_mut().ok_or_else(not_ready)?;
         active.raws.as_mut().map_or(Ok(()), Raws::start)?;
+        active.phase.as_mut().map_or(Ok(()), Phase::start)?;
         let pool = active.pool.as_mut().ok_or_else(not_ready)?;
         if active.ipe.is_some() || active.photo.is_some() {
             (0..pool.buffers().len() as u32).try_for_each(|index| pool.queue(index, None))?;
@@ -566,8 +593,10 @@ impl PipelineBackend for CamssBackend {
         active
             .flat_map(|a| {
                 let pool = a.pool.iter().map(|p| p.as_fd());
-                let others = a.ipe.iter().flat_map(Ipe::poll_fds).chain(a.photo.iter().flat_map(Photo::poll_fds));
-                pool.chain(others).chain(a.raws.iter().map(Raws::fd))
+                pool.chain(a.ipe.iter().flat_map(Ipe::poll_fds))
+                    .chain(a.photo.iter().flat_map(Photo::poll_fds))
+                    .chain(a.raws.iter().map(Raws::fd))
+                    .chain(a.phase.iter().map(Phase::poll_fd))
             })
             .collect()
     }
@@ -575,6 +604,7 @@ impl PipelineBackend for CamssBackend {
     fn handle_frame_done(&mut self) -> Result<Option<Frame>> {
         let active = self.active.as_mut().ok_or_else(not_ready)?;
         let pool = active.pool.as_ref().ok_or_else(not_ready)?;
+        active.phase.as_mut().map_or(Ok(()), Phase::advance)?;
         if let Some(photo) = &mut active.photo {
             while let Some(frame) = pool.dequeue()? {
                 active.captured = Some(frame.sequence);
@@ -614,8 +644,9 @@ impl PipelineBackend for CamssBackend {
         (active.ipe, active.photo) = (None, None);
         let stopped = active.pool.as_mut().map_or(Ok(()), |p| p.stop().map_err(Error::from));
         let stopped = stopped.and(active.isp.as_mut().map_or(Ok(()), Titan170::stop));
+        let stopped = stopped.and(active.phase.as_mut().map_or(Ok(()), Phase::stop));
         // Links cannot change while a node or subdevice still streams.
-        (active.isp, active.raws) = (None, None);
+        (active.isp, active.raws, active.phase) = (None, None, None);
         (active.pool, active.node, active.lens, active.sensor) = (None, None, None, None);
         let released = self.device.release(&active.entities);
         stopped.and(released)
@@ -676,6 +707,22 @@ impl HardwareIspBackend for CamssBackend {
             Some(photo) => Ok(photo.take_statistics()),
             None => self.isp()?.take_statistics(),
         }
+    }
+
+    fn take_raw_statistics(&mut self) -> Option<RawStatistics> {
+        self.active.as_mut()?.isp.as_mut()?.take_raw_statistics()
+    }
+
+    fn set_readouts(&mut self, sizes: Vec<(u32, u32)>, phase: bool) {
+        (self.readouts, self.phase) = (sizes, phase);
+    }
+
+    fn take_phase(&mut self, sequence: u32) -> Result<Option<PhaseFrame>> {
+        self.active.as_mut().and_then(|a| a.phase.as_mut()).map_or(Ok(None), |p| p.take(sequence))
+    }
+
+    fn has_phase(&self) -> bool {
+        self.active.as_ref().is_some_and(|a| a.phase.is_some())
     }
 }
 
