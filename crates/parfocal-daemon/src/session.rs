@@ -5,7 +5,7 @@ use crate::{
     focus_service::{FocusService, Shot},
     service::{ExposureService, PhotoExposure, Wishes},
     shading_service::{Cells, ShadingService},
-    SAME_APP,
+    Part, SAME_APP,
 };
 use parfocal_3a::{ControlLoop, Decision, FocusState};
 use parfocal_discovery::ControlService;
@@ -141,6 +141,11 @@ impl Session {
         if let Err(e) = shown.and_then(|shown| detector.submit(frame, shown)) {
             self.lose_faces(&e);
         }
+    }
+
+    /// Those in the newest pictures, as parts of the readout.
+    pub fn faces(&self) -> &[Part] {
+        &self.faces.found
     }
 
     fn take_faces(&mut self) {

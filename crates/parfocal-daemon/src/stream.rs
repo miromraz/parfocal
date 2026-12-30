@@ -406,7 +406,7 @@ impl SoftIspCamera {
             r.all_pixels = Some(reply);
             return;
         }
-        r.photos.ask(reply, false);
+        r.photos.ask(reply, false, r.faces());
         // Without the frames, this photo comes after a restart.
         if let Err(e) = self.keep_raws() {
             eprintln!("{}: {e}", self.camera.id);
@@ -461,6 +461,7 @@ impl SoftIspCamera {
     /// Take the photo with all pixels that somebody waits for, or in little light a normal one
     /// that gets enlarged, like the original.
     fn take_all_pixels(&mut self) -> io::Result<()> {
+        let (controls, area) = (self.controls(), self.area);
         let Some(r) = &mut self.running else { return Ok(()) };
         let (Some(Parts { started, .. }), Some(used), Some(stock)) = (&r.parts, &r.used, &self.stock.all_pixels) else {
             return Ok(());
@@ -469,13 +470,18 @@ impl SoftIspCamera {
         let settings = isp_settings(self.tuning.as_ref(), used, started.line_ns, started.aim);
         match enough_light(stock, &settings) {
             Ok(true) => {
-                let photo = AllPixels { stock: stock.clone(), alone: r.photos.reserve(), reply };
+                // This readout can have another shape. The same picture shows both.
+                let size = all_pixels_size(area);
+                let target = (aim(controls, area, size, r.mode).0, size);
+                let faces = r.faces().into_iter().filter_map(|f| moved(f, (started.aim.0, started.raw), target));
+                let photo =
+                    AllPixels { stock: stock.clone(), alone: r.photos.reserve(), faces: faces.collect(), reply };
                 // The next photo may be a normal one, and this restart gives it raw frames for free.
                 self.photos_wanted = true;
                 self.restart_after(Some(photo))
             }
             Ok(false) => {
-                r.photos.ask(reply, true);
+                r.photos.ask(reply, true, r.faces());
                 self.keep_raws()
             }
             Err(e) => {
@@ -658,14 +664,16 @@ impl Job {
 struct AllPixels {
     stock: Arc<[u8]>,
     alone: Arc<()>,
+    /// As parts of the photo.
+    faces: Vec<Part>,
     reply: Reply,
 }
 
 impl AllPixels {
     /// This returns with the hardware free for the next stream. A thread develops the photo.
     fn take(self, job: &Job, backend: &mut CamssBackend) {
-        let Self { stock, alone, reply } = self;
-        let raw = all_pixels(job, backend);
+        let Self { stock, alone, faces, reply } = self;
+        let raw = all_pixels(job, backend, faces);
         // The next start tries again and reports it.
         let _ = backend.teardown();
         let develop = move || {
@@ -679,9 +687,14 @@ impl AllPixels {
     }
 }
 
+/// `area` is the largest size of the other modes.
+fn all_pixels_size(area: (u32, u32)) -> (u32, u32) {
+    (2 * area.0, 2 * area.1)
+}
+
 /// One raw frame with all pixels, in the light that the stream had.
-fn all_pixels(job: &Job, backend: &mut CamssBackend) -> io::Result<Raw> {
-    let size = (2 * job.area.0, 2 * job.area.1);
+fn all_pixels(job: &Job, backend: &mut CamssBackend, faces: Vec<Part>) -> io::Result<Raw> {
+    let size = all_pixels_size(job.area);
     let mut ready = ready(backend, job, StreamUse::Preview { min_size: size }, true)?;
     ready.expose_like_viewfinder(job);
     ready.write(backend)?;
@@ -717,6 +730,7 @@ fn all_pixels(job: &Job, backend: &mut CamssBackend) -> io::Result<Raw> {
         tuning: job.tuning.clone(),
         line_ns: range.line_ns,
         shown: aim(job.controls, job.area, size, job.mode).0,
+        faces,
     })
 }
 
@@ -1010,7 +1024,28 @@ fn meter(window: Part, (app, area): (Rect, (u32, u32)), (shown, raw): (Rect, (u3
     inside(pixels([x, y, w, h], raw, METER), shown)
 }
 
+/// A part of one readout as a part of another one, or `None` if that does not have it. The parts
+/// `from.0` and `to.0` show the same.
+fn moved(part: Part, from: (Rect, (u32, u32)), to: (Rect, (u32, u32))) -> Option<Part> {
+    let side = |start: f64, length: f64, from: (i32, u32, u32), to: (i32, u32, u32)| {
+        let scale = f64::from(to.1) / f64::from(from.1);
+        let at = |v: f64| (f64::from(to.0) + (v * f64::from(from.2) - f64::from(from.0)) * scale) / f64::from(to.2);
+        let (begin, end) = (at(start).clamp(0.0, 1.0), at(start + length).clamp(0.0, 1.0));
+        (end > begin).then_some((begin, end - begin))
+    };
+    let ((a, (aw, ah)), (b, (bw, bh))) = (from, to);
+    let (left, width) = side(part[0], part[2], (a.left, a.width, aw), (b.left, b.width, bw))?;
+    let (top, height) = side(part[1], part[3], (a.top, a.height, ah), (b.top, b.height, bh))?;
+    Some([left, top, width, height])
+}
+
 impl<C, I> Running<C, I> {
+    /// Those in the newest pictures, as parts of the readout.
+    fn faces(&self) -> Vec<Part> {
+        let session = self.parts.as_ref().and_then(|p| p.session.as_ref());
+        session.map_or(vec![], |s| s.faces().to_vec())
+    }
+
     /// Change the control loop, unless capture still starts and has none.
     fn control(&mut self, change: impl FnOnce(&mut ControlLoop)) {
         if let Some(parts) = &mut self.parts {
@@ -1386,6 +1421,33 @@ mod tests {
                 assert!(r.width.abs_diff(r.height) <= 4, "{r:?} is not square");
             }
         }
+    }
+
+    #[test]
+    fn a_face_is_at_the_same_place_in_a_photo_with_all_pixels() {
+        let (area, all) = ((4624, 3468), (9248, 6936));
+        // A square of 1000 pixels in the middle, and what is left of one at the right edge. The
+        // wide readout is a little too low for 1088 lines, which moves the edges by 14 pixels.
+        for (raw, target) in [((4624, 2604), VIDEO), ((4624, 3468), (1440, 1080)), ((4624, 3468), VIDEO)] {
+            for zoom in [1.0, 2.0] {
+                let crop = Some([0.5 - 0.5 / zoom, 0.5 - 0.5 / zoom, 1.0 / zoom, 1.0 / zoom]);
+                let (from, to) = ((view(crop, raw, target), raw), (view(crop, all, target), all));
+                let (w, h) = (f64::from(raw.0), f64::from(raw.1));
+                for (x, pixels) in [(1812.0, 1000.0), (4124.0, 500.0)] {
+                    let face = [x / w, (h / 2.0 - 500.0) / h, 1000.0 / w, 1000.0 / h];
+                    let got = moved(face, from, to).unwrap();
+                    let want = [x / 4624.0, 1234.0 / 3468.0, pixels / 4624.0, 1000.0 / 3468.0];
+                    assert!(
+                        got.iter().zip(want).all(|(a, b)| (a - b).abs() < 4e-3),
+                        "{raw:?} {zoom}: {got:?} {want:?}"
+                    );
+                }
+            }
+        }
+        // The readout for photos can also be the smaller one.
+        let whole = |(width, height)| Rect { left: 0, top: 0, width, height };
+        let top = Rect { left: 0, top: 434, ..whole((4624, 2600)) };
+        assert_eq!(moved([0.1, 0.0, 0.1, 0.1], (top, area), (whole((4624, 2600)), (4624, 2600))), None);
     }
 
     #[test]

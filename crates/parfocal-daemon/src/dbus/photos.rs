@@ -1,5 +1,5 @@
 use super::{Command, Requests};
-use crate::{Photo, RawFrame, RawFrames, Size};
+use crate::{Part, Photo, RawFrame, RawFrames, Size};
 use parfocal_pipeline::{choice::Wish, developer::Kind};
 use std::{collections::HashMap, io};
 use zbus::{
@@ -57,7 +57,8 @@ impl Photos {
     /// Take a photo of this moment while the stream goes on. Returns NV12 data without
     /// padding and facts about it. With the option `Full` (a boolean), it has all pixels of a
     /// sensor that has four of them for each colour filter, and the stream pauses. In little
-    /// light it is a normal photo that was enlarged, and the fact `Enlarged` is true.
+    /// light it is a normal photo that was enlarged, and the fact `Enlarged` is true. The fact
+    /// `Faces` has left, top, width and height of each, as fractions of the photo.
     async fn take(&self, options: HashMap<String, Value<'_>>) -> fdo::Result<(Fd<'static>, Facts)> {
         let mut size = Size::Normal;
         for (name, value) in &options {
@@ -70,7 +71,7 @@ impl Photos {
         let reply = Box::new(move |photo| drop(tx.try_send(photo)));
         self.requests.send(Command::Photo(self.id.clone(), self.incarnation, size, reply))?;
         let photo = rx.recv().await.unwrap_or_else(|_| Err(gone()));
-        let Photo { picture, format, shown, exposure_us, gain, frames, kind, enlarged, timestamp_ns } =
+        let Photo { picture, format, shown, exposure_us, gain, frames, kind, enlarged, faces, timestamp_ns } =
             photo.map_err(failure)?;
         let facts = HashMap::from([
             ("Width", format.width.into()),
@@ -90,10 +91,15 @@ impl Photos {
                 .into(),
             ),
             ("Enlarged", enlarged.into()),
+            ("Faces", places(faces)),
             ("Timestamp", timestamp_ns.into()),
         ]);
         Ok((picture.into(), facts))
     }
+}
+
+fn places(parts: Vec<Part>) -> Value<'static> {
+    parts.into_iter().map(<(f64, f64, f64, f64)>::from).collect::<Vec<_>>().into()
 }
 
 fn gone() -> io::Error {
@@ -131,4 +137,20 @@ fn lent(frame: RawFrame) -> (Fd<'static>, Facts) {
     }
     used.focus.map(|focus| facts.insert("FocusPosition", focus.into()));
     (buffer.into(), facts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn faces_have_one_type_also_without_any() {
+        for faces in [vec![], vec![[0.1, 0.2, 0.3, 0.4]]] {
+            let count = faces.len();
+            let value = places(faces);
+            assert_eq!(value.value_signature().to_string(), "a(dddd)");
+            let got: Vec<(f64, f64, f64, f64)> = value.try_into().unwrap();
+            assert_eq!(got, [(0.1, 0.2, 0.3, 0.4)][..count]);
+        }
+    }
 }

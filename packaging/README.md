@@ -126,7 +126,10 @@ Cameras also implement `local.parfocal.Parfocal1.Photos`.
 the sensor sees, while the stream goes on. The descriptor is a file with NV12
 data without padding. The facts are `Width`, `Height`, `Shown` (the part that
 the stream shows, in pixels), `ExposureTime`, `Gain`, `Frames`, `Kind`,
-`Enlarged` and `Timestamp`. An unknown option is an error.
+`Enlarged`, `Timestamp` and `Faces`: `a(dddd)`, left, top, width and height of
+each face in the stream at that moment, as fractions of the photo. It is empty
+without faces, and on phones without a service that finds them. An unknown
+option is an error.
 
 `Prepare({})` keeps raw frames ready for photos, which takes about 200 MB.
 Without that, the first photo restarts the stream. Its option `Mode` chooses

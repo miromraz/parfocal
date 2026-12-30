@@ -21,7 +21,6 @@ const RESULT: usize = 496;
 pub(crate) struct Faces {
     /// `A3D3`, the message for the services for exposure and focus.
     pub message: Vec<u8>,
-    #[cfg_attr(not(test), expect(dead_code, reason = "nobody takes it yet"))]
     /// As parts of the readout.
     pub found: Vec<Part>,
 }
