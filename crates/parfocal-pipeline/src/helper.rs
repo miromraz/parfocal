@@ -76,6 +76,24 @@ impl Helper {
         call(b'E', &[merged], 20).map(drop)
     }
 
+    /// The faces in the pictures that `hdr` merges next, as fractions of them. For photos in the
+    /// night the original's library does not use them.
+    pub fn faces(&mut self, light: &Light, picture: PixelFormat, faces: &[[f64; 4]]) -> Result<()> {
+        let (width, height) = (f64::from(picture.width), f64::from(picture.height));
+        // The detector has no more.
+        for [left, top, w, h] in faces.iter().take(10) {
+            let sides = [left * width, top * height, (left + w) * width, (top + h) * height].map(|v| v as u32);
+            // The helper ends on any other, and there would be no photo.
+            if sides[0] < sides[2] && sides[1] < sides[3] && sides[2] <= picture.width && sides[3] <= picture.height {
+                let mut request = [0; WORDS];
+                (request[0], request[15]) = (b'P'.into(), light.camera);
+                request[1..5].copy_from_slice(&sides);
+                self.call::<File>(&request, &[], Duration::from_secs(2))?;
+            }
+        }
+        Ok(())
+    }
+
     /// Merge pictures with these corrections of the exposure in stops into `photo`. The first
     /// one is the reference.
     pub fn hdr(
@@ -210,5 +228,23 @@ mod tests {
             .call::<File>(&request, &[], Duration::from_secs(5))
             .is_err_and(|e| e.to_string().contains("answers 7")));
         assert_eq!(server.join().unwrap()[8..12], 1600u32.to_ne_bytes());
+    }
+
+    #[test]
+    fn faces_have_the_helpers_layout() {
+        let (ours, mut theirs) = UnixStream::pair().unwrap();
+        let mut helper = Helper(ours);
+        let light = Light { camera: 2, seconds: 0.01, iso: 100.0, white_balance: [1.0; 2], lux: 200 };
+        let photo = PixelFormat { width: 4624, height: 3468, fourcc: parfocal_v4l2::FourCc(0), stride: 4672, size: 0 };
+        // Two in the photo, one of them at its corner, and one that is less than a pixel.
+        let faces = [[0.25, 0.5, 0.125, 0.25], [0.1, 0.1, 1e-6, 0.1], [0.75, 0.75, 0.25, 0.25]];
+        theirs.write_all(&[0; 2 * 4 * WORDS]).unwrap();
+        helper.faces(&light, photo, &faces).unwrap();
+        drop(helper);
+        let mut got = vec![];
+        theirs.read_to_end(&mut got).unwrap();
+        let words: Vec<_> = got.chunks_exact(4).map(|b| u32::from_ne_bytes(b.try_into().unwrap())).collect();
+        let want = |sides: [u32; 4]| [&[u32::from(b'P')], &sides[..], &[0; 10], &[2]].concat();
+        assert_eq!(words, [want([1156, 1734, 1734, 2601]), want([3468, 2601, 4624, 3468])].concat());
     }
 }

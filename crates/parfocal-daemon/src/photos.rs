@@ -1,7 +1,7 @@
 //! Photos while a stream runs. Its newest raw frames wait here, so that a photo shows the moment
 //! when somebody asked for it. A thread develops it, and the stream goes on.
 
-use crate::{shading_service::PhotoShading, stream::isp_settings};
+use crate::{shading_service::PhotoShading, stream::isp_settings, Part};
 use parfocal_3a::{light_index, ControlLoop, Decision, Processing, Tuning};
 use parfocal_pipeline::{
     choice::{Choice, Plan, Scene, Wish},
@@ -51,6 +51,8 @@ pub struct Photo {
     pub kind: Kind,
     /// Made twice as wide and high after the noise was gone.
     pub enlarged: bool,
+    /// Faces that the stream showed when somebody asked for the photo, as parts of it.
+    pub faces: Vec<Part>,
     /// Start of the frame, in CLOCK_MONOTONIC.
     pub timestamp_ns: i64,
 }
@@ -96,6 +98,8 @@ pub enum Size {
 struct Wanted {
     reply: Reply,
     enlarge: bool,
+    /// As parts of the readout.
+    faces: Vec<Part>,
 }
 
 /// Raw frames for a photo, while they come.
@@ -161,8 +165,8 @@ impl Photos {
     }
 
     /// `enlarge`: with twice the width and height. The caller checks `busy`.
-    pub fn ask(&mut self, reply: Reply, enlarge: bool) {
-        self.wanted = Some(Wanted { reply, enlarge });
+    pub fn ask(&mut self, reply: Reply, enlarge: bool, faces: Vec<Part>) {
+        self.wanted = Some(Wanted { reply, enlarge, faces });
     }
 
     /// Lend the newest raw frames to another program.
@@ -277,7 +281,7 @@ impl Photos {
             control.series([]);
             series.shorten();
         }
-        let Series { wanted: Wanted { reply, enlarge, .. }, plan, frames, .. } = series;
+        let Series { wanted: Wanted { reply, enlarge, faces }, plan, frames, .. } = series;
         let mut buffers: Vec<_> = buffers.into_iter().map(Some).collect();
         let photo = Raw {
             frames: frames
@@ -290,6 +294,7 @@ impl Photos {
             line_ns: taken.line_ns,
             shown: taken.shown,
             shading: taken.shading,
+            faces,
         };
         let (data, merged) = (self.tuning.clone().unwrap_or_default(), self.merged.clone());
         let develop = move || reply(photo.develop(&data, merged.as_deref(), enlarge));
@@ -406,12 +411,13 @@ pub(crate) struct Raw {
     pub line_ns: f64,
     pub shown: Rect,
     pub shading: Option<PhotoShading>,
+    pub faces: Vec<Part>,
 }
 
 impl Raw {
     /// `stock` is the manufacturer's tuning for this size, and `merged` that for several frames.
     pub fn develop(self, stock: &[u8], merged: Option<&[u8]>, enlarge: bool) -> io::Result<Photo> {
-        let Self { frames, plan, format: raw, tuning, line_ns, mut shown, shading } = self;
+        let Self { frames, plan, format: raw, tuning, line_ns, mut shown, shading, faces } = self;
         let whole = Rect { left: 0, top: 0, width: raw.width, height: raw.height };
         let mut raws: Vec<_> = frames
             .iter()
@@ -435,6 +441,7 @@ impl Raw {
             gains.inspect_err(|e| eprintln!("a photo with the lens shading of the tuning: {e}")).ok()
         });
         raws.iter_mut().for_each(|(_, settings)| settings.shading_gains = gains.as_deref());
+        developer.faces.clone_from(&faces);
         let made = developer.make(&raws, &plan).map_err(io::Error::other)?;
         Ok(Photo {
             picture: copy(&made.picture, format)?,
@@ -445,6 +452,7 @@ impl Raw {
             frames: made.frames as u32,
             kind: made.kind,
             enlarged: enlarge,
+            faces,
             timestamp_ns: frame.timestamp_ns,
         })
     }

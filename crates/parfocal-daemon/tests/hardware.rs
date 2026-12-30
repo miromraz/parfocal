@@ -332,7 +332,7 @@ fn closing_during_the_start() {
 
 /// Photos beside a stream, the first one without any preparation. The stream has no gap at the
 /// others. With PARFOCAL_FULL, they have all pixels, and it has. PARFOCAL_MODE is hdr, plain or
-/// night.
+/// night. PARFOCAL_ZOOM shows the middle so many times larger.
 #[test]
 #[ignore = "needs a phone with Qualcomm's converters and the manufacturer's tuning"]
 fn photos_beside_a_stream() {
@@ -342,7 +342,14 @@ fn photos_beside_a_stream() {
             continue;
         }
         let modes = output_modes(&sizes);
-        camera.start(*modes.iter().find(|m| m.format.width == 1440).unwrap_or(&modes[0])).unwrap();
+        let wanted = std::env::var("PARFOCAL_SIZE").unwrap_or("1440x1080".into());
+        let size = |m: &&Mode| wanted == format!("{}x{}", m.format.width, m.format.height);
+        camera.start(*modes.iter().find(size).unwrap_or(&modes[0])).unwrap();
+        if let Ok(zoom) = std::env::var("PARFOCAL_ZOOM") {
+            let part = 1.0 / zoom.parse::<f64>().unwrap();
+            let start = (1.0 - part) / 2.0;
+            camera.control(Controls { crop: Some([start, start, part, part]), ..Default::default() }, false);
+        }
         let mut last = None;
         let size = if std::env::var_os("PARFOCAL_FULL").is_some() { Size::Full } else { Size::Normal };
         match std::env::var("PARFOCAL_MODE").as_deref() {
@@ -396,7 +403,7 @@ fn photos_beside_a_stream() {
             };
             let (at, shown) = asked.unwrap();
             println!(
-                "{name} photo {round}: {:?} of {}, {}x{} (enlarged: {}) after {} ms, {} ms from the last picture, longest gap {} ms, {:.0} us x{:.2}",
+                "{name} photo {round}: {:?} of {}, {}x{} (enlarged: {}) after {} ms, {} ms from the last picture, longest gap {} ms, {:.0} us x{:.2}, faces {:.3?}",
                 photo.kind,
                 photo.frames,
                 photo.format.width,
@@ -407,6 +414,7 @@ fn photos_beside_a_stream() {
                 longest / 1_000_000,
                 photo.exposure_us,
                 photo.gain,
+                photo.faces,
             );
             if let (Ok(out), 2) = (std::env::var("PARFOCAL_OUT"), round) {
                 let (w, h) = (photo.format.width, photo.format.height);

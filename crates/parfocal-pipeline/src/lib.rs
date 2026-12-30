@@ -262,6 +262,9 @@ pub trait HardwareIspBackend: PipelineBackend {
     /// apply, and hardware that cannot enlarge delivers more than a deep zoom needs.
     fn locate(&mut self, sequence: u32, part: Rect) -> Result<Rect>;
 
+    /// The part of the readout that fills the picture of a frame.
+    fn shown(&mut self, sequence: u32) -> Result<Rect>;
+
     /// Measurements of a finished frame, only from the part that `set_isp` asked for last.
     fn take_statistics(&mut self) -> Result<Option<FrameStats>>;
 

@@ -1,6 +1,7 @@
 # Control services
 
-A program outside parfocal can decide exposure, white balance, focus and lens shading. On the
+A program outside parfocal can decide exposure, white balance, focus and lens shading, and find
+faces. On the
 Galaxy A52 this is a wrapper around the libraries of the phone's Android camera, so that a
 picture is exposed exactly as the manufacturer does it. parfocal contains nothing of these
 libraries, and works without a service.
@@ -129,6 +130,14 @@ The driver's code is not limited by the service. parfocal keeps it inside `lens_
 profile and reports the position where the lens really is. `start` in the profile is the pair of
 position and code that a new session begins with.
 
+### Faces for both
+
+`A3D3` goes to the sockets for exposure and for focus, has no answer and holds for all later
+statistics. The 496 bytes behind the name are the result of the service that finds faces, see below.
+parfocal sends every result, also the one without faces after a face is gone. A touch wins over a
+face: the service for exposure then has the part of `A3C1`, and that for focus the one of `A3C2`.
+parfocal sends this only if the profile names a service for faces, so older services never get it.
+
 ### Lens shading
 
 A lens darkens the edges of the picture, and not every colour alike. How much depends on the
@@ -158,3 +167,37 @@ The answer is `u32 status` and the corrected gains in the same order, from 1 to 
 them together with the exposure and the white balance that were decided from the same frame. For a
 photo it asks on a new connection, with the newest measurements and the gains of the photo's tuning.
 Photos with all pixels of the sensor keep the gains of the tuning.
+
+### Faces
+
+This service finds faces in the viewfinder and in recordings. It sends no greeting. parfocal gives
+it the newest picture whenever it is idle, and no frame waits for it. Without it there are no faces.
+
+`A3D1` hands over the brightness of a picture:
+
+| Type | Content |
+|-|-|
+| u32 | sequence number of the frame |
+| 2 × u32 | width and height of the copy, 320×240 at most |
+| i32 | how the phone is held in degrees, or -1, which parfocal always sends |
+| 2 × u32 | width and height of the readout |
+| 4 × i32 | left, top, width and height of the part of the readout that the picture shows |
+| 2 × u32 | width and height of what the places in the answer count in, here again the readout |
+| u8 for each pixel | the brightness, line by line without gaps |
+
+The answer is `A3D2`, 688 bytes:
+
+| Type | Content |
+|-|-|
+| u32 | sequence number of the frame |
+| u32 | 1 if the service left it out and repeats the last faces |
+| u32 | the time that it took in microseconds, only for logs |
+| 496 × u8 | the result for the services that decide exposure and focus |
+| u32 | how many faces there are for apps, 10 at most |
+| 10 × 4 × i32 | left, top, right and bottom of each |
+| 10 × u8, 2 × u8 | how sure the service is, from 1 to 100. Then zeros. |
+
+The result has `u64` number of the frame, `u32` count, and twice 10 faces: as found, and calmed down
+over time. Each face is 6 × `u32`: a number that stays with it, how sure the service is, left, top,
+width and height. Then come four zeros. A result with a count over 10 or a place over 16384 counts
+as one without faces.
