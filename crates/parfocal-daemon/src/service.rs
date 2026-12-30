@@ -15,6 +15,8 @@ use std::{
 
 /// A service that takes longer is broken. The first answer can take a third of a second.
 const TIMEOUT: Duration = Duration::from_secs(2);
+/// For the greeting. A service that systemd starts now has its libraries to load first.
+const STARTING: Duration = Duration::from_secs(8);
 /// Bytes of the statistics that a service takes, all blocks up to this type.
 const STATISTICS: usize = 302_216;
 const LAST_BLOCK: u16 = 0x8004;
@@ -52,6 +54,7 @@ impl Wire {
     pub fn new(mut socket: UnixStream) -> io::Result<Self> {
         let (requests, jobs) = mpsc::channel::<Job>();
         let (results, answers) = mpsc::channel();
+        socket.set_read_timeout(Some(TIMEOUT))?;
         let own = socket.try_clone()?;
         thread::Builder::new().name("parfocal-control".into()).spawn(move || {
             for Job { before, request, answer: length } in jobs {
@@ -115,7 +118,7 @@ impl Drop for Wire {
 
 pub(crate) fn connect(path: &Path) -> io::Result<UnixStream> {
     let socket = UnixStream::connect(path)?;
-    socket.set_read_timeout(Some(TIMEOUT))?;
+    socket.set_read_timeout(Some(STARTING))?;
     socket.set_write_timeout(Some(TIMEOUT))?;
     Ok(socket)
 }
