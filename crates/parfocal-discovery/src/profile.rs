@@ -90,6 +90,8 @@ pub struct ControlService {
     pub readout: (u32, u32),
     /// Only for streams with this many frames per second. Without it, for those up to 30.
     pub fps: Option<u32>,
+    /// Without it, our own control decides.
+    #[serde(default)]
     pub exposure: PathBuf,
     /// Used for recordings instead.
     pub exposure_video: Option<PathBuf>,

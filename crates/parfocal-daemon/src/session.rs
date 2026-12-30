@@ -70,7 +70,7 @@ impl Session {
         control: &mut ControlLoop,
         shading_light: Option<(f32, f32)>,
     ) -> Option<Self> {
-        let service = services.iter().find(|s| s.readout == readout)?;
+        let service = services.iter().find(|s| s.readout == readout && !s.exposure.as_os_str().is_empty())?;
         let video = recorded.is_some();
         let uhd = service.exposure_uhd.as_ref().filter(|_| recorded.is_some_and(|size| size.0 > readout.0));
         let path = uhd.or(service.exposure_video.as_ref().filter(|_| video)).unwrap_or(&service.exposure);

@@ -257,7 +257,9 @@ impl CamssBackend {
         let (mut stream, mut program) = (stream, None);
         // This driver delivers the whole readout. Others cut out the shape of the program.
         let whole_readout = graph.bridge.compatible().iter().any(|c| c == "qcom,sm7150-camss");
-        let ready = self.tuning.is_some() && !self.ipe_failed && Ipe::exists();
+        // Slow motion does without the second processor. Samsung has other noise settings for that,
+        // which nobody can export yet.
+        let ready = self.tuning.is_some() && !self.ipe_failed && self.fps <= 60 && Ipe::exists();
         let output = if let StreamUse::Processed { size } = &mut stream {
             if !whole_readout {
                 let modes = sensor_modes(&open_sensor(&graph, camera)?)?.into_iter().map(|m| m.0);
@@ -363,6 +365,9 @@ impl CamssBackend {
         let chosen = sensor.set_format(0, Which::Active, format)?;
         if chosen != format {
             return Err(Error::Unsupported(format!("sensor offered {format} and set {chosen}")));
+        }
+        if self.fps > 30 && output == Output::Processed {
+            speed_up(&sensor, format, self.fps)?;
         }
         let last = delivered(format);
         propagate(&stages, Which::Active, format, last)?;
@@ -471,6 +476,26 @@ fn not_ready() -> Error {
 const NV12: FourCc = FourCc(u32::from_le_bytes(*b"NV12"));
 /// `MEDIA_BUS_FMT_YUYV8_1_5X8`, the bus code for NV12 between the pixel path and its node.
 const YUYV8_1_5X8: u32 = 0x2004;
+
+/// Choose another link frequency if the sensor does not reach `fps` with the usual one. The
+/// driver takes only those that `format` has a mode for.
+fn speed_up(sensor: &Subdev, format: MbusFormat, fps: u32) -> Result<()> {
+    let reaches = || -> Result<bool> {
+        let (blank, least) = (sensor.control(control::HBLANK)?.value, sensor.control(control::VBLANK)?.min);
+        let frame = (i64::from(format.width) + i64::from(blank)) * (i64::from(format.height) + i64::from(least));
+        Ok(sensor.pixel_rate()? >= frame * i64::from(fps) / 100 * 99)
+    };
+    if reaches()? {
+        return Ok(());
+    }
+    let menu = sensor.control(control::LINK_FREQ)?;
+    for index in menu.min..=menu.max {
+        if sensor.set_controls(&[(control::LINK_FREQ, index)], None).is_ok() && reaches()? {
+            return Ok(());
+        }
+    }
+    Err(Error::Unsupported(format!("the sensor has no {fps} frames per second in {format}")))
+}
 
 /// The smallest rectangle around both.
 fn around(a: Rect, b: Rect) -> Rect {
