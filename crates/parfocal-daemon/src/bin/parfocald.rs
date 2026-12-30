@@ -27,21 +27,30 @@ use std::{
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-const USAGE: &str = "usage: parfocald [--data DIR]\n\n--data DIR   profile directory (default /usr/share/parfocal)\n";
+const USAGE: &str = "usage: parfocald [--data DIR] [--mains HZ]
+
+--data DIR   profile directory (default /usr/share/parfocal)
+--mains HZ   frequency of the mains, 50 or 60, so that lamps make no bands in the picture
+             (default 50, 0 for no protection)
+";
 
 fn main() -> ExitCode {
     let mut data = PathBuf::from("/usr/share/parfocal");
+    let mut mains_hz = Some(50);
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match (arg.as_str(), args.next()) {
             ("--data", Some(dir)) => data = dir.into(),
+            ("--mains", Some(hz)) if ["0", "50", "60"].contains(&hz.as_str()) => {
+                mains_hz = hz.parse().ok().filter(|hz| *hz > 0);
+            }
             _ => {
                 eprint!("{USAGE}");
                 return ExitCode::from(2);
             }
         }
     }
-    match run(&data) {
+    match run(&data, mains_hz) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("parfocald: {e}");
@@ -75,7 +84,7 @@ struct Scan {
     messages: Vec<String>,
 }
 
-fn find_cameras(profiles: &Profiles, devices: &mut Devices) -> Result<Scan> {
+fn find_cameras(profiles: &Profiles, mains_hz: Option<u32>, devices: &mut Devices) -> Result<Scan> {
     let roots = Roots::default();
     let board = roots.board_compatible()?;
     let mut scan = Scan::default();
@@ -136,6 +145,7 @@ fn find_cameras(profiles: &Profiles, devices: &mut Devices) -> Result<Scan> {
             let mut camera = SoftIspCamera::new(device.clone(), graph.clone(), camera, tuning, area);
             camera.stock = resolved.tuning.map_or_else(StockTuning::default, |t| StockTuning::beside(&t.path));
             camera.services = resolved.services;
+            camera.mains_hz = mains_hz;
             scan.found.push((new, camera));
         }
     }
@@ -148,7 +158,7 @@ extern "C" fn stop(_: libc::c_int) {
     STOP.store(true, Ordering::Relaxed);
 }
 
-fn run(data: &std::path::Path) -> Result<()> {
+fn run(data: &std::path::Path, mains_hz: Option<u32>) -> Result<()> {
     // Let the camera and torch owners clean up on shutdown.
     for signal in [libc::SIGINT, libc::SIGTERM] {
         // SAFETY: the handler only stores to a static atomic.
@@ -164,7 +174,7 @@ fn run(data: &std::path::Path) -> Result<()> {
     let mut frontend = PipeWireFrontend::new(move |event| handler.borrow_mut().handle(event))?;
     #[cfg(feature = "dbus")]
     let mut bus = parfocal_daemon::dbus::Bus::start(&profiles);
-    let mut cameras = Cameras::default();
+    let mut cameras = Cameras { mains_hz, ..Default::default() };
     let (mut look, mut looks) = (Some(Instant::now()), 0);
     while !STOP.load(Ordering::Relaxed) {
         if look.is_some_and(|at| at <= Instant::now()) {
@@ -239,6 +249,7 @@ fn publish(frontend: &mut PipeWireFrontend, id: &str, f: &Finished) -> io::Resul
 
 #[derive(Default)]
 struct Cameras {
+    mains_hz: Option<u32>,
     published: Vec<Published>,
     devices: Devices,
     /// What the last scan complained about. A repeated scan prints only what is new.
@@ -254,7 +265,7 @@ impl Cameras {
         daemon: &Rc<RefCell<Daemon<SoftIspCamera>>>,
         frontend: &mut PipeWireFrontend,
     ) -> Result<bool> {
-        let Scan { mut found, unknown, mut messages } = find_cameras(profiles, &mut self.devices)?;
+        let Scan { mut found, unknown, mut messages } = find_cameras(profiles, self.mains_hz, &mut self.devices)?;
         let mut complete = unknown.is_empty();
         let (keep, gone): (_, Vec<_>) =
             self.published.drain(..).partition(|old| stays(old, found.iter().map(|(new, _)| new), &unknown));

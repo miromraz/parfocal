@@ -241,6 +241,13 @@ impl ControlLoop {
         Some(new)
     }
 
+    /// Expose for whole flashes of lamps at this mains frequency. Call it before `initial`.
+    pub fn avoid_bands(&mut self, mains_hz: u32) {
+        self.exposure.avoid_bands(mains_hz, self.range.line_ns);
+        self.want = self.exposure.split(self.want.total());
+        self.start_over();
+    }
+
     fn limits(range: &SensorRange, frame_ns: (f64, f64), gain: (f32, f32)) -> Option<ExposureLimits> {
         let height = i32::try_from(range.height).ok()?;
         let lines = |ns: f64| {
