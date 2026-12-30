@@ -165,9 +165,15 @@ mod tests {
     #[ignore = "needs recordings, see the module stock"]
     fn writes_the_recorded_photos() {
         let root = env::var("PARFOCAL_MERGED").expect("PARFOCAL_MERGED has to name the recordings");
-        for (name, width, height) in
-            [("main", 4624, 3468), ("uw", 4000, 3000), ("front", 3264, 2448), ("macro", 2576, 1932)]
-        {
+        for (name, (width, height)) in [
+            ("main", (4624, 3468)),
+            // Two of 5 frames from the main camera. For one, the app read out fewer pixels.
+            ("dark", (4624, 3468)),
+            ("small", (4000, 3000)),
+            ("uw", (4000, 3000)),
+            ("front", (3264, 2448)),
+            ("macro", (2576, 1932)),
+        ] {
             let picture = Picture { width, height, passes: 4 };
             let file = |end: &str| Path::new(&root).join(format!("{name}.{end}"));
             let tree = Tree::parse(&fs::read(file("tree")).unwrap()).unwrap();
