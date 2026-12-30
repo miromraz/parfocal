@@ -6,7 +6,7 @@ mod photo;
 mod stock;
 mod titan170;
 
-use parfocal_3a::{FrameStats, LensShading};
+use parfocal_3a::{FrameStats, LensShading, Light};
 use parfocal_discovery::{Camera, MediaGraph};
 use parfocal_v4l2::{BayerOrder, ControlInfo, DmaBuf, Frame, PixelFormat, Rect};
 use std::{fmt, os::fd::BorrowedFd};
@@ -171,6 +171,8 @@ pub struct IspSettings<'a> {
     pub gain: f32,
     pub digital_gain: f32,
     pub white_balance: [f32; 3],
+    /// The light, if a service measured it. Otherwise it is estimated from the values above.
+    pub light: Option<Light>,
     /// White-balanced sensor RGB to linear sRGB.
     pub colour_matrix: [[f32; 3]; 3],
     pub lens_shading: Option<&'a LensShading>,

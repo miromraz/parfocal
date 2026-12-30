@@ -2,12 +2,14 @@
 //! it never opens a device, so every algorithm can be tested without hardware.
 
 mod control;
+mod decision;
 mod exposure;
 mod focus;
 mod tuning;
 mod white_balance;
 
 pub use control::{ControlLoop, Manual, Processing, Reached, SensorRange, Settings};
+pub use decision::{Decision, Light};
 pub use exposure::{Exposure, ExposureLimits, MeanLumaExposure};
 pub use focus::{ContrastFocus, FocusState};
 pub use tuning::{light_index, ColourMatrix, ExposurePlan, GainModel, LensRange, LensShading, Tuning, TuningError};

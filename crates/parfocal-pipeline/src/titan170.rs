@@ -262,6 +262,16 @@ fn container(blocks: &[&Vec<u8>]) -> Vec<u8> {
 /// The light that these settings are for.
 pub(crate) fn shot(s: &IspSettings) -> Shot {
     let white_balance = s.white_balance.map(f64::from);
+    if let Some(light) = s.light {
+        return Shot {
+            gain: light.gain.into(),
+            lux: light.lux.into(),
+            temperature_k: light.temperature_k.into(),
+            contrast: light.contrast.into(),
+            digital_gain: s.digital_gain.into(),
+            white_balance,
+        };
+    }
     Shot {
         gain: f64::from(s.gain).max(1.0),
         lux: light_index(s.exposure_ns, s.gain.into()),
@@ -479,6 +489,7 @@ mod tests {
             gain: 2.0,
             digital_gain: 1.0,
             white_balance: [2.0, 1.0, 1.5],
+            light: None,
             colour_matrix: [[1.5, -0.25, -0.25], [-0.5, 2.0, -0.5], [0.0, -1.0, 2.0]],
             lens_shading: None,
             crop,

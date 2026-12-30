@@ -1,6 +1,6 @@
 use crate::{
-    AutoFocus, AutoWhiteBalance, ContrastFocus, Exposure, ExposureLimits, FocusState, FrameStats, GainModel, GreyWorld,
-    MeanLumaExposure, Tuning,
+    AutoFocus, AutoWhiteBalance, ContrastFocus, Decision, Exposure, ExposureLimits, FocusState, FrameStats, GainModel,
+    GreyWorld, Light, MeanLumaExposure, Tuning,
 };
 use std::collections::VecDeque;
 
@@ -17,6 +17,8 @@ pub struct SensorRange {
     pub vblank_step: i32,
     pub gain_code: (i32, i32),
     pub gain_step: i32,
+    /// The code for no digital gain, if the sensor has that.
+    pub digital_gain: Option<i32>,
     /// Lowest, highest and default lens position. `None` means fixed focus. It is only
     /// used together with the calibrated range in the tuning file.
     pub focus: Option<(i32, i32, i32)>,
@@ -28,6 +30,8 @@ pub struct Settings {
     pub vblank: i32,
     pub exposure_lines: i32,
     pub gain_code: i32,
+    /// Our own control leaves this gain to the ISP, which has no delay.
+    pub digital_gain: Option<i32>,
     pub focus: Option<i32>,
 }
 
@@ -39,6 +43,8 @@ pub struct Processing {
     pub digital_gain: f32,
     pub white_balance: [f32; 3],
     pub colour_matrix: [[f32; 3]; 3],
+    /// From a service outside.
+    pub light: Option<Light>,
     /// Counts changes of the measured part, see `view_changed`.
     view: u32,
 }
@@ -104,6 +110,11 @@ pub struct ControlLoop {
     requested: Option<Settings>,
     /// Oldest first.
     written: VecDeque<Written>,
+    /// Decisions from outside whose time has not come, and the one in force.
+    coming: VecDeque<Decision>,
+    decision: Option<Decision>,
+    /// A service outside moves the lens.
+    guided: Option<FocusState>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -113,6 +124,8 @@ struct Written {
     /// That frame was a long one.
     long: bool,
     settings: Settings,
+    /// Where the settings come from, if not from our own control.
+    decision: Option<Decision>,
 }
 
 impl ControlLoop {
@@ -210,9 +223,13 @@ impl ControlLoop {
             steady: 0,
             requested: None,
             written: VecDeque::new(),
+            coming: VecDeque::new(),
+            decision: None,
+            guided: None,
         };
         // Written before the stream starts, so every frame has them.
-        new.written.push_back(Written { after: i64::MIN / 2, long: false, settings: new.settings() });
+        let settings = new.settings();
+        new.written.push_back(Written { after: i64::MIN / 2, long: false, settings, decision: None });
         Some(new)
     }
 
@@ -248,8 +265,74 @@ impl ControlLoop {
     }
 
     fn gains(&self) -> [f32; 3] {
+        self.manual_gains().or(self.white_balance.gains).unwrap_or([1.0; 3])
+    }
+
+    fn manual_gains(&self) -> Option<[f32; 3]> {
         let valid = |g: f32| if g.is_finite() { g.clamp(0.1, 8.0) } else { 1.0 };
-        self.manual.white_balance.map(|m| m.map(valid)).or(self.white_balance.gains).unwrap_or([1.0; 3])
+        self.manual.white_balance.map(|m| m.map(valid))
+    }
+
+    /// Take exposure and white balance from a service outside instead of deciding them here.
+    /// A decision before `initial` is in force from the start. Manual values still win.
+    pub fn follow(&mut self, decision: Decision) {
+        // Our own control can take over from here at any time.
+        self.white_balance.gains = Some(decision.white_balance);
+        self.whole = true;
+        self.steady = if decision.settled { self.steady.saturating_add(1) } else { 0 };
+        if self.manual_exposure() {
+            self.decision = Some(decision);
+            return;
+        }
+        let gain = decision.gain * decision.isp_gain;
+        self.want = self.exposure.limits().nearest(Exposure { lines: decision.exposure_lines, gain });
+        if self.requested.is_none() {
+            self.decision = Some(decision);
+            self.start_over();
+        } else {
+            self.coming.push_back(decision);
+        }
+    }
+
+    /// The service is gone. Our own control goes on from its last values.
+    pub fn unfollow(&mut self) {
+        self.coming.clear();
+        self.decision = None;
+    }
+
+    /// Take the lens position from a service outside.
+    pub fn follow_focus(&mut self, position: i32, state: FocusState) {
+        if let (Some((min, max, _)), None) = (self.range.focus, self.manual.focus) {
+            self.want_focus = Some(position.clamp(min, max));
+        }
+        self.guided = Some(state);
+        if self.requested.is_none() {
+            self.start_over();
+        }
+    }
+
+    pub fn unfollow_focus(&mut self) {
+        if let (Some(FocusState::Focused), Some(position), Some(focus)) =
+            (self.guided.take(), self.want_focus, &mut self.focus)
+        {
+            focus.resume((position, true));
+        }
+    }
+
+    /// The user or an app chose the exposure, or a part of it.
+    fn manual_exposure(&self) -> bool {
+        let m = &self.manual;
+        m.exposure_us.is_some() || m.gain.is_some() || m.lock_time != m.lock_gain
+    }
+
+    /// The decision to carry out.
+    fn outside(&self) -> Option<Decision> {
+        self.decision.filter(|_| !self.manual_exposure())
+    }
+
+    /// Nothing was written yet, so change what every frame will have.
+    fn start_over(&mut self) {
+        (self.written[0].settings, self.written[0].decision) = (self.settings(), self.outside());
     }
 
     /// Call this when the ISP measures another part of the picture from the next frame on.
@@ -289,13 +372,14 @@ impl ControlLoop {
             focus.once = manual.focus_once;
         }
         if self.requested.is_none() {
-            self.written[0].settings = self.settings();
+            self.start_over();
         }
     }
 
     /// `None` without automatic focus.
     pub fn focus_state(&self) -> Option<FocusState> {
-        self.focus.as_ref().filter(|_| self.manual.focus.is_none()).map(ContrastFocus::state)
+        let own = self.focus.as_ref().filter(|_| self.manual.focus.is_none())?;
+        Some(self.guided.unwrap_or_else(|| own.state()))
     }
 
     /// Search for the best focus again.
@@ -312,6 +396,15 @@ impl ControlLoop {
 
     fn settings(&self) -> Settings {
         let r = &self.range;
+        if let Some(d) = self.outside() {
+            return Settings {
+                vblank: (d.frame_lines as i32).saturating_sub(r.height as i32).clamp(r.vblank.0, r.vblank.1),
+                exposure_lines: d.exposure_lines as i32,
+                gain_code: (d.gain_code as i32).clamp(r.gain_code.0, r.gain_code.1),
+                digital_gain: r.digital_gain.map(|_| d.digital_gain_code as i32),
+                focus: self.want_focus,
+            };
+        }
         let limits = self.exposure.limits();
         let hold_gain = self.manual.gain.is_some() || (self.manual.lock_gain && !self.manual.lock_time);
         // A longer shutter can overexpose. Fill the missing fraction with gain, or take the
@@ -335,7 +428,7 @@ impl ControlLoop {
             let last = f64::from(max.abs_diff(min) / r.gain_step as u32);
             (f64::from(min) + steps.clamp(0.0, last) * step) as i32
         };
-        Settings { vblank, exposure_lines: lines, gain_code, focus: self.want_focus }
+        Settings { vblank, exposure_lines: lines, gain_code, digital_gain: r.digital_gain, focus: self.want_focus }
     }
 
     /// Call after writing `initial` or `frame_done`, with the values the driver accepted.
@@ -350,47 +443,72 @@ impl ControlLoop {
 
     /// The newest settings that frame `sequence` can show, for a setting with `delay`.
     fn shown(&self, sequence: u32, delay: u32) -> Settings {
-        self.visible(sequence, |_| delay)
+        self.visible(sequence, |_| delay).settings
     }
 
-    fn visible(&self, sequence: u32, delay: impl Fn(&Written) -> u32) -> Settings {
+    fn visible(&self, sequence: u32, delay: impl Fn(&Written) -> u32) -> Written {
         let visible = |w: &&Written| w.after + i64::from(delay(w)) <= i64::from(sequence);
-        self.written.iter().rev().find(visible).or(self.written.front()).map_or_else(|| self.settings(), |w| w.settings)
+        // The first one is never taken away without another behind it.
+        *self.written.iter().rev().find(visible).unwrap_or(&self.written[0])
     }
 
     /// The same for the sensor, whose delay can depend on the frame time.
-    fn sensor(&self, sequence: u32, delay: u32) -> Settings {
+    fn sensor(&self, sequence: u32, delay: u32) -> Written {
         self.visible(sequence, |w| self.long_frame_delay.filter(|_| w.long).unwrap_or(delay))
     }
 
     /// The exposure that frame `sequence` was taken with.
     fn used(&self, sequence: u32) -> Exposure {
         Exposure {
-            lines: self.sensor(sequence, self.delays.0).exposure_lines as u32,
-            gain: self.model.gain(self.sensor(sequence, self.delays.1).gain_code),
+            lines: self.sensor(sequence, self.delays.0).settings.exposure_lines as u32,
+            gain: self.model.gain(self.sensor(sequence, self.delays.1).settings.gain_code),
         }
+    }
+
+    /// Exposure lines and gain code that frame `sequence` was taken with.
+    pub fn applied(&self, sequence: u32) -> (i32, i32) {
+        let gain = self.sensor(sequence, self.delays.1).settings.gain_code;
+        (self.sensor(sequence, self.delays.0).settings.exposure_lines, gain)
     }
 
     /// Frame `sequence` is complete. Write the returned settings now.
     pub fn frame_done(&mut self, sequence: u32) -> Option<Settings> {
-        let new = self.settings();
+        let blank = self.sensor(sequence, self.delays.0).settings.vblank - self.range.vblank.0;
+        let long = f64::from(blank) * self.range.line_ns > Self::WRITE_NS;
+        let shows = sequence + self.long_frame_delay.filter(|_| long).unwrap_or(self.delays.0);
+        while let Some(next) = self.coming.front().copied().filter(|d| d.frame <= shows) {
+            self.decision = Some(next);
+            self.coming.pop_front();
+        }
+        let (new, decision) = (self.settings(), self.outside());
         let previous = self.requested.replace(new).unwrap_or(self.written[0].settings);
-        if previous == new {
+        if previous == new && self.written.back().is_some_and(|w| w.decision == decision) {
             return None;
         }
-        let blank = self.sensor(sequence, self.delays.0).vblank - self.range.vblank.0;
-        let long = f64::from(blank) * self.range.line_ns > Self::WRITE_NS;
-        self.written.push_back(Written { after: sequence.into(), long, settings: new });
+        let settings = if previous == new { self.written.back().map_or(new, |w| w.settings) } else { new };
+        self.written.push_back(Written { after: sequence.into(), long, settings, decision });
         // `processing` can ask for the four frames of a backlog.
         if self.written.len() > self.delays.0.max(self.delays.1).max(Self::LENS_DELAY) as usize + 4 + 1 {
             self.written.pop_front();
         }
-        Some(new)
+        Some(new).filter(|_| previous != new)
     }
 
     /// Call this when the frame goes to the ISP, before many more settings are written.
     pub fn processing(&self, sequence: u32) -> Processing {
+        let focus = self.shown(sequence, Self::LENS_DELAY).focus;
         let exposure = self.used(sequence);
+        if let Some(d) = self.sensor(sequence, self.delays.0).decision {
+            return Processing {
+                exposure: Exposure { gain: d.gain, ..exposure },
+                focus,
+                digital_gain: d.isp_gain,
+                white_balance: self.manual_gains().unwrap_or(d.white_balance).map(|g| g * d.predictive),
+                colour_matrix: self.matrix,
+                light: Some(d.light),
+                view: self.view,
+            };
+        }
         // Fills in for whatever the sensor does not provide yet or cannot provide.
         let missing = match self.manual.gain {
             Some(_) => self.want.gain / exposure.gain,
@@ -398,10 +516,11 @@ impl ControlLoop {
         };
         Processing {
             exposure,
-            focus: self.shown(sequence, Self::LENS_DELAY).focus,
+            focus,
             digital_gain: missing.clamp(1.0, Self::DIGITAL_GAIN),
             white_balance: self.gains(),
             colour_matrix: self.matrix,
+            light: None,
             view: self.view,
         }
     }
@@ -414,6 +533,24 @@ impl ControlLoop {
         if used.view != self.view {
             return;
         }
+        if self.outside().is_none() {
+            self.expose(mean, used);
+        }
+        // One object is rarely grey, so it counts only while nothing better is known.
+        if self.decision.is_none() && (!self.manual.spot || !self.whole) {
+            self.white_balance.update(stats);
+            self.whole |= !self.manual.spot && self.white_balance.gains.is_some();
+        }
+        let written = self.requested.map_or(self.written[0].settings.focus, |r| r.focus);
+        let own = self.manual.focus.is_none() && self.guided.is_none();
+        if let (Some(focus), Some(position), true) = (&mut self.focus, used.focus, own) {
+            if focus.ready(self.steady >= Self::FOCUS_AFTER) {
+                self.want_focus = focus.update(stats, position, written.unwrap_or(position)).or(self.want_focus);
+            }
+        }
+    }
+
+    fn expose(&mut self, mean: f32, used: &Processing) {
         let manual = &self.manual;
         let hold_time = manual.lock_time || manual.exposure_us.is_some();
         let hold_gain = manual.lock_gain || manual.gain.is_some();
@@ -431,17 +568,6 @@ impl ControlLoop {
                 self.want = new;
             }
         }
-        // One object is rarely grey, so it counts only while nothing better is known.
-        if !self.manual.spot || !self.whole {
-            self.white_balance.update(stats);
-            self.whole |= !self.manual.spot && self.white_balance.gains.is_some();
-        }
-        let written = self.requested.map_or(self.written[0].settings.focus, |r| r.focus);
-        if let (Some(focus), Some(position), None) = (&mut self.focus, used.focus, self.manual.focus) {
-            if focus.ready(self.steady >= Self::FOCUS_AFTER) {
-                self.want_focus = focus.update(stats, position, written.unwrap_or(position)).or(self.want_focus);
-            }
-        }
     }
 }
 
@@ -457,6 +583,7 @@ mod tests {
         exposure_step: 1,
         vblank_step: 1,
         gain_step: 1,
+        digital_gain: None,
         exposure_margin: 10,
         vblank: (92, 64389),
         gain_code: (0, 448),
@@ -959,5 +1086,85 @@ mod tests {
             control.measured(&stats(sequence, if sequence % 2 == 0 { 12 } else { 24 }), &used);
         }
         assert_ne!(control.initial().focus, Some(1817));
+    }
+
+    /// As a service sends it for the statistics of `sequence`, with a delay of four frames.
+    fn decision(sequence: u32, lines: u32) -> Decision {
+        Decision {
+            sequence,
+            frame: sequence + 4,
+            frame_lines: 5000,
+            exposure_lines: lines,
+            gain_code: 256,
+            digital_gain_code: 0,
+            exposure_ns: 0,
+            gain: 2.0,
+            isp_gain: 1.5,
+            predictive: 1.1,
+            white_balance: [1.8, 1.0, 2.2],
+            light: Light { gain: 1.7, lux: 250.0, temperature_k: 4000.0, contrast: 1.2 },
+            settled: true,
+        }
+    }
+
+    #[test]
+    fn decisions_from_outside_show_in_their_frame() {
+        // The exposure of each frame when the sensor needs `delay` frames.
+        for delay in [2, 3] {
+            let mut control = ControlLoop::new(RANGE, Some(&tuning(delay, delay)), FRAME_NS, None).unwrap();
+            control.follow(decision(0, 100));
+            let mut frames = vec![control.initial().exposure_lines; 40];
+            assert_eq!(frames[0], 100);
+            for n in 0..30 {
+                // The first one is late, all others come before the next frame.
+                match n {
+                    0 => {}
+                    6 => (1..6).for_each(|s| control.follow(decision(s, 1000 + s))),
+                    _ if n > 6 => control.follow(decision(n - 1, 1000 + n - 1)),
+                    _ => {}
+                }
+                if let Some(next) = control.frame_done(n) {
+                    assert_eq!((next.vblank, next.gain_code), (5000 - 1136, 256));
+                    frames[(n + delay) as usize..].fill(next.exposure_lines);
+                }
+                let used = control.processing(n);
+                assert_eq!((used.exposure.lines as i32, n), (frames[n as usize], n));
+                assert_eq!(control.applied(n), (frames[n as usize], 256));
+                assert_eq!((used.exposure.gain, used.digital_gain, used.light), (2.0, 1.5, Some(decision(0, 1).light)));
+                control.measured(&stats(n, 90), &used);
+            }
+            assert_eq!(frames[5], 100);
+            assert!((12..30).all(|n| frames[n] == 1000 + n as i32 - 4), "delay {delay}: {frames:?}");
+        }
+    }
+
+    #[test]
+    fn manual_values_and_our_control_replace_a_service() {
+        let mut control = ControlLoop::new(RANGE, Some(&tuning(2, 2)), FRAME_NS, None).unwrap();
+        control.follow(decision(0, 1000));
+        control.follow_focus(5000, FocusState::Scanning);
+        assert_eq!((control.initial().focus, control.focus_state()), (Some(4095), Some(FocusState::Scanning)));
+        // Locks are the service's business, but not a single one.
+        control.set_manual(Manual { lock_time: true, lock_gain: true, ..Default::default() });
+        assert!(control.processing(0).light.is_some());
+        control.set_manual(Manual { gain: Some(4.0), white_balance: Some([2.0, 1.0, 3.0]), ..Default::default() });
+        let used = control.processing(0);
+        assert_eq!((used.exposure.gain, used.exposure.lines, used.light), (4.0, 1000, None));
+        assert_eq!(used.white_balance, [2.0, 1.0, 3.0]);
+        control.set_manual(Manual::default());
+        assert_eq!(control.processing(0).exposure.gain, 2.0);
+        control.unfollow();
+        control.follow_focus(1234, FocusState::Focused);
+        control.unfollow_focus();
+        assert_eq!(control.focus_state(), Some(FocusState::Scanning), "no frame has shown it yet");
+        let next = control.frame_done(1).unwrap_or(control.initial());
+        // The gain of the image processor is now part of our own.
+        assert!((1000..=3010).contains(&next.exposure_lines) && next.focus == Some(1234), "{next:?}");
+        assert_eq!(control.processing(9).white_balance, [1.8, 1.0, 2.2]);
+        control.set_manual(Manual { gain: Some(4.0), ..Default::default() });
+        control.follow_focus(5000, FocusState::Focused);
+        control.set_manual(Manual { focus: Some(77), ..Default::default() });
+        control.follow_focus(5000, FocusState::Focused);
+        assert_eq!((control.initial().focus, control.focus_state()), (Some(77), None));
     }
 }

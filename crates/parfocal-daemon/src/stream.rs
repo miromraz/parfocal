@@ -510,10 +510,8 @@ fn capture(
         isp.import_processed(buffers, config.format)?;
         frame * 3 / 2
     };
-    // The last program may have left some digital gain. The driver's default is none.
-    let digital_gain = state.digital_gain.map(|g| g.default);
     let initial = control.initial();
-    let taken = backend.set_controls(&FrameControls { digital_gain, ..controls(initial) }).map_err(io::Error::other)?;
+    let taken = backend.set_controls(&controls(initial)).map_err(io::Error::other)?;
     control.accepted(settings(&taken, initial));
     if processed {
         backend
@@ -546,6 +544,7 @@ fn isp_settings<'a>(
         gain: used.exposure.gain,
         digital_gain: used.digital_gain,
         white_balance: used.white_balance,
+        light: used.light,
         colour_matrix: used.colour_matrix,
         lens_shading: tuning.and_then(|t| t.lens_shading.as_ref()),
         crop,
@@ -567,6 +566,7 @@ fn sensor_range(config: &StreamConfig, state: &SensorState) -> Option<SensorRang
         exposure_step: state.exposure_lines.step,
         vblank_step: state.vblank.step,
         gain_step: state.analogue_gain.step,
+        digital_gain: state.digital_gain.map(|g| g.default),
         focus: state.focus.map(|f| (f.min, f.max, f.default)),
     })
 }
@@ -575,7 +575,7 @@ fn controls(s: Settings) -> FrameControls {
     FrameControls {
         exposure_lines: Some(s.exposure_lines),
         analogue_gain: Some(s.gain_code),
-        digital_gain: None, // The ISP does this without the sensor's delay.
+        digital_gain: s.digital_gain,
         vblank: Some(s.vblank),
         focus: s.focus,
     }
@@ -587,6 +587,7 @@ fn settings(taken: &FrameControls, asked: Settings) -> Settings {
         vblank: taken.vblank.unwrap_or(asked.vblank),
         exposure_lines: taken.exposure_lines.unwrap_or(asked.exposure_lines),
         gain_code: taken.analogue_gain.unwrap_or(asked.gain_code),
+        digital_gain: taken.digital_gain,
         focus: taken.focus,
     }
 }
@@ -1156,6 +1157,7 @@ mod tests {
             exposure_step: 1,
             vblank_step: 1,
             gain_step: 1,
+            digital_gain: None,
             focus: None,
         };
         let frame_ns = (1e9 / 30.0, SLOW_FRAME_NS);

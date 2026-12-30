@@ -4,10 +4,12 @@ mod daemon;
 #[cfg(feature = "dbus")]
 pub mod dbus;
 mod pw;
+mod service;
 mod stream;
 
 pub use daemon::{CameraStream, Daemon};
 pub use pw::PipeWireFrontend;
+pub use service::{ExposureService, PhotoExposure, Wishes, PHOTOS};
 pub use stream::{largest, output_modes, Finished, SharedDevice, SoftIspCamera, Status, StockTuning};
 
 use parfocal_discovery::Facing;

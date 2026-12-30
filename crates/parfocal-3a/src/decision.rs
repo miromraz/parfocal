@@ -1,0 +1,36 @@
+/// What a service outside decided about exposure and white balance, see `ControlLoop::follow`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Decision {
+    /// The frame whose statistics led to it.
+    pub sequence: u32,
+    /// The first frame that should show it.
+    pub frame: u32,
+    /// For the sensor driver, in its units.
+    pub frame_lines: u32,
+    pub exposure_lines: u32,
+    pub gain_code: u32,
+    pub digital_gain_code: u32,
+    pub exposure_ns: u64,
+    /// Gain of the sensor, analogue and digital together.
+    pub gain: f32,
+    /// Gain that the image processor adds.
+    pub isp_gain: f32,
+    /// A further gain after the statistics, on the way to a new exposure.
+    pub predictive: f32,
+    pub white_balance: [f32; 3],
+    pub light: Light,
+    /// The exposure fits the scene.
+    pub settled: bool,
+}
+
+/// What the image processor's own settings depend on.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Light {
+    /// The gain that noise filters should count with.
+    pub gain: f32,
+    /// See [`light_index`](crate::light_index).
+    pub lux: f32,
+    pub temperature_k: f32,
+    /// How many times longer the shadows are exposed than the highlights.
+    pub contrast: f32,
+}
