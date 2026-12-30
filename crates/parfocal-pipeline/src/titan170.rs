@@ -7,10 +7,10 @@
 use crate::{
     stock::{
         block::Block,
-        ife::{ife, LENS_SHADING},
+        ife::{change_shading, ife, shading_mesh, LENS_SHADING},
         temperature, Shot, Tree,
     },
-    Error, FocusWindows, IspSettings, RawStatistics, Result,
+    Error, FocusWindows, IspSettings, RawStatistics, Result, ShadingMesh,
 };
 use parfocal_3a::{light_index, FrameStats, LensShading};
 use parfocal_v4l2::{BayerOrder, FourCc, MbusFormat, MetaQueue, Rect};
@@ -130,9 +130,11 @@ impl Titan170 {
             None => encode(settings),
         });
         // The manufacturer's tuning can have its own, which changes with the light.
-        let shaded = blocks.iter().any(|block| block.starts_with(&LENS_SHADING.to_le_bytes()));
-        if let Some(shading) = settings.lens_shading.filter(|_| !shaded) {
-            blocks.push(mesh(shading, self.readout, self.view));
+        let shaded = blocks.iter_mut().find(|block| block.starts_with(&LENS_SHADING.to_le_bytes()));
+        match (shaded, settings.shading_gains, settings.lens_shading) {
+            (Some(block), Some(gains), _) => change_shading(block, gains),
+            (None, _, Some(shading)) => blocks.push(mesh(shading, self.readout, self.view)),
+            _ => {}
         }
         let changed: Vec<&Vec<u8>> = blocks.iter().filter(|b| !self.sent.contains(b)).collect();
         if !changed.is_empty() && self.settings.send(&container(&changed))? {
@@ -140,6 +142,11 @@ impl Titan170 {
             self.sent = blocks;
         }
         Ok(())
+    }
+
+    pub fn shading_mesh(&self, lux: f32, temperature_k: f32) -> Option<ShadingMesh> {
+        let tree = &self.stock.as_ref()?.tree;
+        shading_mesh(tree, lux.into(), temperature_k.into(), self.readout).ok()?
     }
 
     /// Find out which updates took effect.
@@ -521,6 +528,7 @@ mod tests {
             focus: None,
             colour_matrix: [[1.5, -0.25, -0.25], [-0.5, 2.0, -0.5], [0.0, -1.0, 2.0]],
             lens_shading: None,
+            shading_gains: None,
             crop,
             meter: None,
         }

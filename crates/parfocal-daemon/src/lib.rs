@@ -8,6 +8,7 @@ mod photos;
 mod pw;
 mod service;
 mod session;
+mod shading_service;
 mod stream;
 
 pub use daemon::{CameraStream, Daemon};

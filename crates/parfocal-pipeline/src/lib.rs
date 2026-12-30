@@ -181,12 +181,27 @@ pub struct IspSettings<'a> {
     /// White-balanced sensor RGB to linear sRGB.
     pub colour_matrix: [[f32; 3]; 3],
     pub lens_shading: Option<&'a LensShading>,
+    /// Gains to use instead of those from [`HardwareIspBackend::shading_mesh`].
+    pub shading_gains: Option<&'a [f32]>,
     /// The part to show, with the shape of the picture.
     pub crop: Rect,
     /// The part to measure instead of all that `crop` shows.
     pub meter: Option<Rect>,
     /// Where to measure contrast if not in the middle or in `meter`.
     pub focus: Option<&'a FocusWindows>,
+}
+
+/// The gains against the lens's darker edges at the points where the hardware wants them. All
+/// lengths are in pixels of the readout.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShadingMesh {
+    /// From one point to the next there are `cells` of these.
+    pub cell: [u32; 2],
+    pub cells: u32,
+    /// How far the first point is outside of the readout.
+    pub outside: [u32; 2],
+    /// 17 columns and 13 rows for each of R, Gr, Gb and B.
+    pub gains: Vec<f32>,
 }
 
 /// Windows for measuring contrast, in units of the hardware.
@@ -229,6 +244,11 @@ pub trait HardwareIspBackend: PipelineBackend {
     /// Change the settings. They take effect with the second frame from now, or later when
     /// the driver is busy. So call this for every frame, also without a change.
     fn set_isp(&mut self, settings: &IspSettings) -> Result<()>;
+
+    /// The lens shading in the manufacturer's tuning for a light index and a colour temperature.
+    fn shading_mesh(&self, _lux: f32, _temperature_k: f32) -> Option<ShadingMesh> {
+        None
+    }
 
     /// Also deliver the sensor's raw frames while [`StreamUse::Processed`] runs, in this many
     /// buffers. 0 is the default and means none. Call it before `configure_streams`.

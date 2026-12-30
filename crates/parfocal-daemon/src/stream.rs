@@ -797,7 +797,8 @@ fn capture(
     let session = if matches!(hardware, Some(StreamUse::Processed { .. })) {
         drop(session::take(&job.kept));
         let Ready { raw, range, control, .. } = &mut ready;
-        Session::open(&job.camera.id, &job.services, *raw, range.line_ns, size == VIDEO, control)
+        let light = job.tuning.as_ref().and_then(|t| t.shading_light);
+        Session::open(&job.camera.id, &job.services, *raw, range.line_ns, size == VIDEO, control, light)
     } else {
         ready.expose_like_viewfinder(job);
         None
@@ -859,6 +860,7 @@ pub(crate) fn isp_settings<'a>(
         light: used.light,
         colour_matrix: used.colour_matrix,
         lens_shading: tuning.and_then(|t| t.lens_shading.as_ref()),
+        shading_gains: None,
         crop,
         meter,
         focus: None,
@@ -1038,7 +1040,9 @@ impl<C: HardwareIspBackend, I: SoftIsp<Error = io::Error> + Send + 'static> Runn
             // Both the sensor and the image processor show new settings in the second frame.
             let used = started.control.processing(newest + 2);
             let focus = session.as_ref().and_then(Session::windows);
-            let settings = IspSettings { focus, ..isp_settings(tuning, &used, started.line_ns, started.aim) };
+            let shading_gains = session.as_ref().zip(used.decided_from).and_then(|(s, frame)| s.shading_gains(frame));
+            let settings =
+                IspSettings { focus, shading_gains, ..isp_settings(tuning, &used, started.line_ns, started.aim) };
             capture.set_isp(&settings).map_err(io::Error::other)?;
         }
         let (line_ns, shown) = (started.line_ns, started.aim.0);

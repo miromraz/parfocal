@@ -119,3 +119,31 @@ phase image, as stock Android does. Without them the lens starts to move two fra
 The driver's code is not limited by the service. parfocal keeps it inside `lens_range` of the
 profile and reports the position where the lens really is. `start` in the profile is the pair of
 position and code that a new session begins with.
+
+### Lens shading
+
+A lens darkens the edges of the picture, and not every colour alike. How much depends on the
+light, so the gains in the tuning leave a tint. This service removes it. It sends no greeting and
+keeps what it learned from earlier frames of its connection.
+
+`C` and `u32` 0 begin a session, without an answer. `P` and `u32` 0 hand over a frame, always 77409
+bytes with the first five:
+
+| Type | Content |
+|-|-|
+| 2 × u32 | points of the mesh in a row and in a column, 17 and 13 |
+| 2 × u32, u32 | width and height of a cell, and how many cells are between two points |
+| 2 × u32 | how far the first point is left of the readout, and above it |
+| 2 × u32 | width and height of the readout. All lengths are in its pixels. |
+| 2 × u32 | width and height of the parts in which the brightness was measured, both even |
+| 2 × u32, u32 | how many of them are in a row and in a column, 32 and 24, and 0 |
+| 4 × u32, u32 | highest brightness that counts, 16382, and the bits of the measurements, 14 |
+| u8, 16 × u8 | 255, and the lowest brightness that counts: 1 to 4, see `shading_light` in the tuning |
+| 3 × u8, 3 × f32 | 0, 3, 0, and 0.4, 1, 1 |
+| u8, 3 × u8 | 1 to change slowly from frame to frame, 0 for a single photo. Then zeros. |
+| 7 × u32 | 0, 768 parts, 14 bits, 4 × 16383 |
+| 3072 × 24 × u8 | the measurements as the hardware writes them, 768 of them, the rest zero |
+| 4 × 221 × f32 | the gains of the tuning for red, green, green and blue, row by row |
+
+The answer is `u32 status` and the corrected gains in the same order, from 1 to 8. parfocal uses
+them together with the exposure and the white balance that were decided from the same frame.

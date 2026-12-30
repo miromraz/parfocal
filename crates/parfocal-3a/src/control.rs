@@ -45,6 +45,8 @@ pub struct Processing {
     pub colour_matrix: [[f32; 3]; 3],
     /// From a service outside.
     pub light: Option<Light>,
+    /// The frame that the service decided this from.
+    pub decided_from: Option<u32>,
     /// This frame belongs to a series with other exposures, see [`ControlLoop::series`].
     pub series: Option<u8>,
     /// Counts changes of the measured part, see `view_changed`.
@@ -547,6 +549,7 @@ impl ControlLoop {
                 white_balance: self.manual_gains().unwrap_or(d.white_balance).map(|g| g * d.predictive),
                 colour_matrix: self.matrix,
                 light: Some(d.light),
+                decided_from: Some(d.sequence),
                 series,
                 view: self.view,
             };
@@ -563,6 +566,7 @@ impl ControlLoop {
             white_balance: self.gains(),
             colour_matrix: self.matrix,
             light: None,
+            decided_from: None,
             series,
             view: self.view,
         }

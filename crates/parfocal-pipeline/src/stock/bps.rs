@@ -248,9 +248,14 @@ struct View {
 }
 
 impl Grid {
+    /// The gains of `mesh` for the hardware.
+    pub fn shading(&self, tree: &Tree, lux: f64, cct: f64, whole: [i64; 2], scale: i64) -> Result<Vec<i64>> {
+        Ok(self.mesh(tree, lux, cct, whole, scale)?.into_iter().map(shading_gain).collect())
+    }
+
     /// How much brighter each point has to be, because the lens darkens the edges. The gains are
     /// those of R, Gr, Gb and B. `whole` is the size of the picture that the tuning is for.
-    pub fn shading(&self, tree: &Tree, lux: f64, cct: f64, whole: [i64; 2], scale: i64) -> Result<Vec<i64>> {
+    pub fn mesh(&self, tree: &Tree, lux: f64, cct: f64, whole: [i64; 2], scale: i64) -> Result<Vec<f32>> {
         let offset = [0, 1].map(|i| (whole[i] - self.size[i] * scale) / 2);
         require(scale > 0 && offset.iter().all(|v| *v >= 0), "the picture is larger than the lens shading")?;
         let [width, height] = whole.map(|v| (v / 2 - 1) as f32);
@@ -287,7 +292,7 @@ impl Grid {
         (at.floor() as usize, at - at.floor())
     }
 
-    fn resample(&self, mesh: &[f32], view: &View) -> Vec<i64> {
+    fn resample(&self, mesh: &[f32], view: &View) -> Vec<f32> {
         const HIGHEST: f32 = 7.999;
         let mesh = extend(mesh);
         let mut gains = vec![];
@@ -306,11 +311,15 @@ impl Grid {
                     };
                     cubic(down, [line(0), line(1), line(2), line(3)]) * 0.025
                 };
-                gains.push(rounded((gain.clamp(1.0, HIGHEST) * 1024.0).into(), 8191).max(1024));
+                gains.push(gain.clamp(1.0, HIGHEST));
             }
         }
         gains
     }
+}
+
+pub(super) fn shading_gain(gain: f32) -> i64 {
+    rounded((gain * 1024.0).into(), 8191).max(1024)
 }
 
 /// The gains of the lens shading at the tuning's points, for R, Gr, Gb and B.
@@ -669,7 +678,8 @@ mod tests {
             if let Ok(grid) = Grid::of(size) {
                 let [width, height] = size.map(|v| (v / 2 - 1) as f32);
                 let view = View { scale: 1, offset: [0, 0], cell: [width / 16.0, height / 12.0] };
-                assert_eq!(grid.resample(&[2.0; MESH], &view), [2048; MESH], "{size:?}");
+                let gains = grid.resample(&[2.0; MESH], &view).into_iter().map(shading_gain);
+                assert_eq!(gains.collect::<Vec<_>>(), [2048; MESH], "{size:?}");
             }
         }
         assert!(known.iter().all(|size| Grid::of(*size).is_ok()) && Grid::of([64, 64]).is_err());

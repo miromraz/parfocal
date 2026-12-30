@@ -269,20 +269,23 @@ fn head(sequence: u32, flags: u32, position: i32, shot: &Shot) -> Vec<u8> {
     request
 }
 
+/// The block of this type in the driver's statistics.
+pub(crate) fn block(statistics: &[u8], wanted: u16) -> Option<&[u8]> {
+    let mut rest = statistics.get(8..)?;
+    loop {
+        let size = Fields(rest.get(..8)?).long(4) as usize;
+        let (block, after) = rest.split_at_checked(size.max(8))?;
+        if u16::from_le_bytes([block[0], block[1]]) == wanted {
+            return Some(block);
+        }
+        rest = after;
+    }
+}
+
 /// The contrast block of the statistics in the order that the service wants, and the contrast
 /// relative to the brightness.
 fn contrast(statistics: &[u8]) -> Option<(Vec<u8>, f32)> {
-    const BLOCK: u16 = 0x8006;
-    let mut rest = statistics.get(8..)?;
-    let block = loop {
-        let size = Fields(rest.get(..8)?).long(4) as usize;
-        let (block, after) = rest.split_at_checked(size.max(8))?;
-        if u16::from_le_bytes([block[0], block[1]]) == BLOCK {
-            break block;
-        }
-        rest = after;
-    };
-    let records = block.get(16..).filter(|r| r.len() == 32 * WINDOWS)?;
+    let records = block(statistics, 0x8006)?.get(16..).filter(|r| r.len() == 32 * WINDOWS)?;
     // Sums of both directions, their contrast, and the pixels.
     let (mut wide, mut counts, mut seen) = ([[0u64; WINDOWS]; 4], [[0u32; WINDOWS]; 2], 0u32);
     for record in records.chunks_exact(32) {
