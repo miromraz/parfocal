@@ -6,7 +6,7 @@ mod photos;
 mod tests;
 mod torch;
 
-use crate::{CameraDescription, Daemon, PipeWireFrontend, Reply, SoftIspCamera, Status};
+use crate::{CameraDescription, Daemon, Part, PipeWireFrontend, Reply, SoftIspCamera, Status};
 use camera::Camera;
 use parfocal_3a::Manual;
 use parfocal_discovery::{Profiles, Roots};
@@ -36,6 +36,8 @@ const CAPACITY: usize = 32;
 enum Command {
     Set(String, u64, Manual),
     Focus(String, u64),
+    Show(String, u64, Option<Part>),
+    FocusOn(String, u64, Option<Part>),
     Prepare(String, u64),
     Photo(String, u64, Reply),
     Prefer(String, Option<u64>, u64),
@@ -221,6 +223,12 @@ impl Bus {
                     if let Some(camera) = daemon.active(&id) {
                         camera.trigger_focus();
                     }
+                }
+                Command::Show(id, n, part) if daemon.incarnation(&id) == Some(n) => {
+                    daemon.camera(&id).unwrap().show(part);
+                }
+                Command::FocusOn(id, n, part) if daemon.incarnation(&id) == Some(n) => {
+                    daemon.camera(&id).unwrap().focus_on(part);
                 }
                 Command::Prepare(id, n) if daemon.incarnation(&id) == Some(n) => {
                     if let Err(e) = daemon.camera(&id).unwrap().prepare_photos() {

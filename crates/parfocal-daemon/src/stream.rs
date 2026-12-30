@@ -130,6 +130,8 @@ pub struct SoftIspCamera {
     tuning: Option<Tuning>,
     manual: Manual,
     controls: Controls,
+    /// The part to show and the one to focus on that came over D-Bus, until the stream ends.
+    chosen: (Option<Part>, Option<Part>),
     /// The largest raw size, which gives the shape of the coordinates in `controls`.
     area: (u32, u32),
     /// What the last stream found out and its line time, a good start for the next one.
@@ -219,6 +221,7 @@ impl SoftIspCamera {
             tuning,
             manual: Manual::default(),
             controls: Controls::default(),
+            chosen: (None, None),
             area,
             reached: None,
             stopped: None,
@@ -245,7 +248,29 @@ impl SoftIspCamera {
     }
 
     fn wanted(&self) -> Manual {
-        merge(self.manual, self.controls)
+        merge(self.manual, self.controls())
+    }
+
+    /// An app that uses D-Bus has no way to tell PipeWire the same.
+    fn controls(&self) -> Controls {
+        let (crop, window) = self.chosen;
+        Controls { crop: crop.or(self.controls.crop), window: window.or(self.controls.window), ..self.controls }
+    }
+
+    /// Show this part of the picture until the stream ends, or what the app asks for.
+    pub fn show(&mut self, part: Option<Part>) {
+        self.chosen.0 = part;
+        if let Err(e) = self.aim() {
+            eprintln!("{}: zoom: {e}", self.camera.id);
+        }
+    }
+
+    /// Focus on this part of the picture and measure the light there until the stream ends.
+    pub fn focus_on(&mut self, part: Option<Part>) {
+        self.chosen.1 = part;
+        self.set_manual(self.manual);
+        self.show(self.chosen.0);
+        self.trigger_focus();
     }
 
     /// `None` until the first frame after each start.
@@ -367,10 +392,11 @@ impl SoftIspCamera {
 
     /// Show and measure the part of the readout that the app wants.
     fn aim(&mut self) -> io::Result<()> {
+        let controls = self.controls();
         let Some(Running { mode, parts: Some(Parts { isp, started, .. }), .. }) = &mut self.running else {
             return Ok(());
         };
-        let aim = aim(self.controls, self.area, started.raw, *mode);
+        let aim = aim(controls, self.area, started.raw, *mode);
         if started.aim == aim {
             return Ok(());
         }
@@ -390,7 +416,7 @@ impl SoftIspCamera {
             camera: self.camera.clone(),
             tuning: self.tuning.clone(),
             manual: self.wanted(),
-            controls: self.controls,
+            controls: self.controls(),
             area: self.area,
             reached: self.reached,
             mode,
@@ -902,6 +928,7 @@ impl CameraStream for SoftIspCamera {
         let Some(mut r) = self.running.take() else { return };
         (self.stopped, self.focus_wanted, self.photos_wanted) = (Some(Instant::now()), false, false);
         let used = self.wanted();
+        self.chosen = (None, None);
         self.manual_exposure = used.exposure_us.is_some() || used.gain.is_some();
         r.cancelled.store(true, Ordering::Relaxed);
         if let Some(worker) = r.worker.take() {

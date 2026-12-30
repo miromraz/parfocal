@@ -1,5 +1,5 @@
 use super::{Command, Requests};
-use crate::{pw, CameraDescription, Status};
+use crate::{pw, CameraDescription, Part, Status};
 use parfocal_3a::Manual;
 use parfocal_discovery::Facing;
 use std::{borrow::Cow, collections::HashMap};
@@ -18,6 +18,18 @@ pub(super) struct Camera {
     pub status: Option<Status>,
     pub requests: Requests,
     pub manual: Manual,
+}
+
+/// A part of the picture as left, top, width and height, where the whole is 1 by 1. Four
+/// zeros stand for none.
+fn part(part: [f64; 4]) -> fdo::Result<Option<Part>> {
+    let [left, top, width, height] = part;
+    let inside = |start: f64, length: f64| start >= 0.0 && length > 0.0 && start + length <= 1.0 + 1e-6;
+    match part {
+        [0.0, 0.0, 0.0, 0.0] => Ok(None),
+        _ if inside(left, width) && inside(top, height) => Ok(Some(part)),
+        _ => Err(InvalidArgs("expected left, top, width and height within 0 to 1".into())),
+    }
 }
 
 fn gains(rgb: Option<[f32; 3]>) -> Gains {
@@ -209,6 +221,19 @@ impl Camera {
     #[zbus(signal)]
     pub async fn failed(emitter: &SignalEmitter<'_>, reason: &str) -> zbus::Result<()>;
 
+    /// Show only this part, which is digital zoom, until the stream ends. Four zeros end it.
+    fn show(&self, left: f64, top: f64, width: f64, height: f64) -> fdo::Result<()> {
+        let part = part([left, top, width, height])?;
+        self.requests.send(Command::Show(self.id().into(), self.incarnation, part))
+    }
+
+    /// Focus on this part of the whole picture and measure the light there until the stream
+    /// ends. Four zeros end it.
+    fn focus_on(&self, left: f64, top: f64, width: f64, height: f64) -> fdo::Result<()> {
+        let part = part([left, top, width, height])?;
+        self.requests.send(Command::FocusOn(self.id().into(), self.incarnation, part))
+    }
+
     fn trigger_autofocus(&self) -> fdo::Result<()> {
         if !self.active() {
             return Err(fdo::Error::Failed("camera is idle".into()));
@@ -244,6 +269,11 @@ mod tests {
             assert!(camera.set_exposure_compensation(bad).is_err());
             assert!(camera.set_manual_white_balance(&(1.0, bad, 1.0).into()).is_err());
         }
+        for bad in [[f64::NAN; 4], [0.5, 0.0, 0.6, 1.0], [-0.1, 0.0, 0.5, 0.5], [0.5, 0.5, 0.0, 0.5]] {
+            assert!(part(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(part([0.0; 4]).unwrap(), None);
+        assert_eq!(part([0.25, 0.25, 0.75, 0.5]).unwrap(), Some([0.25, 0.25, 0.75, 0.5]));
         assert!(camera.set_manual_gain(0.5).is_err());
         assert!(camera.set_exposure_compensation(3.1).is_err());
         assert!(camera.set_manual_white_balance(&(0.0, 0.0, 1.0).into()).is_err());

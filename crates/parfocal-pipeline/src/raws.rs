@@ -77,7 +77,7 @@ impl Raws {
         self.numbers.saw(frame.sequence, frame.timestamp_ns);
     }
 
-    /// The next raw frame, with the number of the picture that shows the same.
+    /// The next raw frame, with the number and time of the picture that shows the same.
     pub fn take(&mut self) -> Result<Option<Frame>> {
         let whole = self.format.stride * self.format.height;
         while let Some(frame) = self.pool.dequeue()? {
@@ -87,9 +87,9 @@ impl Raws {
                 self.numbers.waiting.push_back(frame);
             }
         }
-        while let Some((frame, sequence)) = self.numbers.next() {
-            match sequence {
-                Some(sequence) => return Ok(Some(Frame { sequence, ..frame })),
+        while let Some((frame, picture)) = self.numbers.next() {
+            match picture {
+                Some((sequence, timestamp_ns)) => return Ok(Some(Frame { sequence, timestamp_ns, ..frame })),
                 None => self.pool.queue(frame.index, None)?,
             }
         }
@@ -122,10 +122,11 @@ impl Numbers {
         }
     }
 
-    /// The oldest raw frame once its picture is known. Without a number, its picture was lost.
-    fn next(&mut self) -> Option<(Frame, Option<u32>)> {
+    /// The oldest raw frame once its picture is known, with that one's number and time.
+    /// Without them, the picture was lost.
+    fn next(&mut self) -> Option<(Frame, Option<(u32, i64)>)> {
         let start = self.waiting.front()?.timestamp_ns - self.readout_ns;
-        let found = self.pictures.iter().find(|p| (p.1 - start).abs() <= TOLERANCE_NS).map(|p| p.0);
+        let found = self.pictures.iter().find(|p| (p.1 - start).abs() <= TOLERANCE_NS).copied();
         let passed = self.pictures.back().is_some_and(|p| p.1 > start + TOLERANCE_NS);
         if found.is_none() && !passed {
             return None;
@@ -147,13 +148,13 @@ mod tests {
         n.waiting.push_back(raw(0, 133));
         assert_eq!(n.next(), None);
         n.saw(7, 100_000_000);
-        assert_eq!(n.next().unwrap().1, Some(7));
+        assert_eq!(n.next().unwrap().1, Some((7, 100_000_000)));
         // Picture 8 was lost, and 9 shows that it will not come any more.
         n.waiting.extend([raw(1, 167), raw(2, 201)]);
         assert_eq!(n.next(), None);
         n.saw(9, 167_000_000);
         assert_eq!(n.next(), Some((raw(1, 167), None)));
-        assert_eq!(n.next(), Some((raw(2, 201), Some(9))));
+        assert_eq!(n.next(), Some((raw(2, 201), Some((9, 167_000_000)))));
         assert_eq!(n.next(), None);
     }
 }
