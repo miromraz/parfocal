@@ -74,13 +74,8 @@ impl Pool {
                 data.mapoffset = 0;
                 data.maxsize = f.size;
                 data.data = ptr::null_mut();
-                let y = f.stride * f.height;
-                *data.chunk = spa_chunk {
-                    offset: if i == 0 { 0 } else { y },
-                    size: if i == 0 { y } else { y / 2 },
-                    stride: f.stride as i32,
-                    flags: 0,
-                };
+                let (offset, size) = self.choice.block(i);
+                *data.chunk = spa_chunk { offset, size, stride: f.stride as i32, flags: 0 };
             }
         }
         slot.raw = raw;
