@@ -66,7 +66,7 @@ const SQUARE: (u32, u32) = (1536, 1440);
 /// The same for 2400x1080, the shape of a phone's screen.
 const FULL: (u32, u32) = (2432, 1088);
 /// The one of `WHOLE_WIDTH` with the most around the clip, for steady video while running.
-const STEADIEST: (u32, u32) = (3264, 1840);
+pub(crate) const STEADIEST: (u32, u32) = (3264, 1840);
 /// So many of the newest pictures are kept.
 const PICTURES: usize = 16;
 /// Larger pictures are photos, unless they have the shape of a video.
@@ -1798,6 +1798,7 @@ mod tests {
             exposure: Default::default(),
             exposure_video: None,
             exposure_uhd: None,
+            exposure_steady: None,
             hdr: false,
             focus: None,
             shading: None,
@@ -2553,6 +2554,7 @@ mod tests {
                 exposure,
                 exposure_video: None,
                 exposure_uhd: None,
+                exposure_steady: None,
                 hdr: false,
                 focus: Some(FocusSocket { socket: focus, video: None, start: (365, 251) }),
                 shading: None,

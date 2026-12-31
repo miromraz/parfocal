@@ -49,14 +49,7 @@ label = "Ultra-Wide Camera"
 readout = [4000, 3000]
 exposure = "/run/a52q-3a/3a-uw-samsung.sock"
 exposure_video = "/run/a52q-3a/3a-uw-samsung-video.sock"
-shading = "/run/a52q-3a/tintless.sock"
-faces = "/run/a52q-3a/face.sock"
-
-# Super Steady. As in the Android camera no picture is exposed for longer than 10 ms.
-[[module.service]]
-readout = [4000, 3000]
-sizes = [[3264, 1840]]
-exposure = "/run/a52q-3a/3a-uwsteady-samsung-video.sock"
+exposure_steady = "/run/a52q-3a/3a-uwsteady-samsung-video.sock"
 shading = "/run/a52q-3a/tintless.sock"
 faces = "/run/a52q-3a/face.sock"
 

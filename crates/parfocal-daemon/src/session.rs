@@ -5,6 +5,7 @@ use crate::{
     focus_service::{FocusService, Shot, Taken},
     service::{ExposureService, Held, Lamp, PhotoExposure, Wishes, PHOTO},
     shading_service::{Cells, PhotoShading, ShadingService},
+    stream::STEADIEST,
     Part, SAME_APP,
 };
 use parfocal_3a::{ControlLoop, Decision, FocusState};
@@ -92,7 +93,8 @@ impl Session {
         let service = services.iter().find(|s| s.readout == readout && !s.exposure.as_os_str().is_empty())?;
         let video = recorded.is_some();
         let uhd = service.exposure_uhd.as_ref().filter(|_| recorded.is_some_and(|size| size.0 > readout.0));
-        let path = uhd.or(service.exposure_video.as_ref().filter(|_| video)).unwrap_or(&service.exposure);
+        let steady = service.exposure_steady.as_ref().filter(|_| recorded == Some(STEADIEST));
+        let path = steady.or(uhd).or(service.exposure_video.as_ref().filter(|_| video)).unwrap_or(&service.exposure);
         let own = |path: &Path, e: &io::Error| eprintln!("{name}: {}: {e}, using our own control", path.display());
         let exposure = ExposureService::connect(path, service.hdr).inspect_err(|e| own(path, e)).ok()?;
         eprintln!("{name}: {} decides the exposure", path.display());
@@ -566,6 +568,7 @@ mod tests {
             exposure: exposure.clone(),
             exposure_video: None,
             exposure_uhd: None,
+            exposure_steady: None,
             hdr: false,
             focus: Some(FocusSocket { socket: socket.clone(), video: None, start: (365, 251) }),
             shading: None,
