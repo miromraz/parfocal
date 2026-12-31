@@ -106,7 +106,8 @@ reference for gain scales is libcamera 0.7.2
 | S5K3L6 | `s5k3l6xx.c` starts at 0x20, existing A52 profile uses x/32 | A52 exposure and gain 2 frames |
 | OV5640 | `ov5640.c` uses gain in sixteenths in `ov5640_set_mode_exposure_calc`. Normally runs automatic exposure. | None |
 | OV5693 | `ov5693.c` shifts x left four bits in `ov5693_analog_gain_configure`, so x already counts whole gains. | None |
-| OV8856, OV13858 | x/128. Inferred from minimum and default in `ov8856.c`. For `ov13858.c` the default and helper agree. | None |
+| OV13858 | x/128. The default in `ov13858.c` and the helper agree. | None |
+| OV8856 | `ov8856.c` gives 128 as minimum and default. This alone does not establish a linear scale. Use the driver default pending measurement. | None |
 | GC2145, HI846, IMX519 | No analogue gain control in `gc2145.c`, no verified gain scale in `hi846.c`, no IMX519 driver in this tree. No profiles added. | None |
 
 For a new profile set the reference bit depth and gain law
@@ -117,6 +118,16 @@ An unknown sensor gets a warning, grey-world white balance and the driver's
 default analogue gain when manual exposure is available. If timing or
 exposure controls are unavailable, the ISP adjusts brightness and leaves
 the sensor alone. These defaults provide a starting point for tuning.
+
+## Verification on 31 December 2026
+
+QEMU with TCG and Linux `7.0.0-48-generic` ran the five test binaries in
+`crates/parfocal-v4l2/tests/vm/run.sh`. With vimc, both sensors provided raw
+frames at 320×240 and 640×360 across restarts. The tests checked contention,
+link restoration, sequence and timestamp progress, CLI file output and
+daemon discovery. Vivid supplied BA81, RG10, GB12, GREY, Y10 and Y12 via
+the video API. Separately, lavapipe ran all 25 raw layouts with padded rows.
+No additional board or camera has been tested.
 
 ## What to include for review
 

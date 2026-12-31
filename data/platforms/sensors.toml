@@ -41,10 +41,6 @@ sensor = "ovti,ov5693"
 tuning = "ovti,ov5693.toml"
 
 [[module]]
-sensor = "ovti,ov8856"
-tuning = "ovti,ov8856.toml"
-
-[[module]]
 sensor = "ovti,ov13858"
 tuning = "ovti,ov13858.toml"
 
