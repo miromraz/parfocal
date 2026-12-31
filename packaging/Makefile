@@ -12,6 +12,8 @@ install:
 	install -Dm644 -t $(usr)/lib/systemd/system system/parfocald.service
 	install -Dm644 -t $(usr)/lib/udev/rules.d 72-parfocal.rules 91-parfocal-torch.rules
 	install -Dm644 -t $(usr)/lib/sysusers.d parfocal.conf
+	install -Dm644 -t $(usr)/share/wireplumber/scripts wireplumber/parfocal.lua
+	install -Dm644 -t $(usr)/share/wireplumber/wireplumber.conf.d wireplumber/parfocal.conf
 ifeq ($(SESSION_DBUS),1)
 	install -Dm644 -t $(usr)/share/dbus-1/services local.parfocal.Parfocal1.service
 endif
