@@ -10,7 +10,10 @@ per machine.
 uses the versions of `Cargo.lock` from the directory `vendor`, without a network:
 
     debian/rules vendor                # once, with a network. `orig` also makes the source tarballs
-    dpkg-buildpackage -us -uc -b       # add -aarm64 -Pcross,nocheck to build for phones on a PC
+    dpkg-buildpackage -us -uc -b
+
+To build for phones on a PC, add `-aarm64 -Pcross,nocheck` and install `crossbuild-essential-arm64` and
+`libc6-dev:arm64` first.
 
 After the installation apps get their cameras from parfocald. A camera that it does not publish
 stays with libcamera or V4L2. To choose, as the user of the session:
