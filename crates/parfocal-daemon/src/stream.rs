@@ -129,10 +129,10 @@ impl StockTuning {
     /// How the hardware makes pictures of this size, if it can, and the settings for that.
     fn plan(&self, mode: Mode) -> (Option<StreamUse>, Option<Arc<[u8]>>) {
         let size = (mode.format.width, mode.format.height);
-        if let Some(video) = self.video.as_ref().filter(|_| size == UHD) {
+        if let Some(video) = self.video.as_ref().filter(|_| size.0 >= UHD.0 && records(mode)) {
             return (Some(StreamUse::Processed { size }), Some(self.uhd.as_ref().unwrap_or(video).clone()));
         }
-        if let Some(photos) = self.photos.as_ref().filter(|_| size.0 > VIDEO.0) {
+        if let Some(photos) = self.photos.as_ref().filter(|_| size.0 > VIDEO.0 && !records(mode)) {
             return (Some(StreamUse::Photo { size }), Some(photos.clone()));
         }
         let video = match mode.fps.0 / mode.fps.1 {
@@ -140,7 +140,7 @@ impl StockTuning {
             31..=60 => &self.fast,
             _ => &self.slow,
         };
-        let video = video.as_ref().filter(|_| size == VIDEO || fast(mode));
+        let video = video.as_ref().filter(|_| records(mode));
         (hardware_fits(mode).then_some(StreamUse::Processed { size }), video.or(self.pictures.as_ref()).cloned())
     }
 }
@@ -772,9 +772,11 @@ fn all_pixels(job: &Job, backend: &mut CamssBackend, faces: Vec<Part>) -> io::Re
     })
 }
 
-/// Recorders ask for these sizes.
+/// Recorders ask for these sizes. Larger ones in the shape of a video are the whole readout, for
+/// those that steady the picture. Photos are less wide.
 fn records(mode: Mode) -> bool {
-    [VIDEO, UHD].contains(&(mode.format.width, mode.format.height)) || fast(mode)
+    let (width, height) = (mode.format.width, mode.format.height);
+    fast(mode) || (width, height) == VIDEO || width > VIDEO.0 && width * 10 > height * 16
 }
 
 /// More frames than a sensor makes from its whole view.
@@ -1002,13 +1004,18 @@ impl StockTuning {
     pub fn output_modes(&self, raw: &[(u32, u32)], services: &[ControlService], enlarge: bool) -> Vec<Mode> {
         let least = if enlarge { (UHD_COLUMNS, 0) } else { UHD };
         let uhd = self.video.is_some() && raw.iter().any(|r| r.0 >= least.0 && r.1 >= least.1);
-        let fast = services.iter().filter(|s| raw.contains(&s.readout)).filter_map(|s| match s.fps? {
-            60 => self.fast.as_ref().map(|_| (VIDEO, 60)),
-            fps => self.slow.as_ref().map(|_| (s.size.unwrap_or(SLOW), fps)),
+        let more = services.iter().filter(|s| raw.contains(&s.readout)).flat_map(|s| {
+            let (tree, usual, fps) = match s.fps {
+                None => (&self.video, None, 30),
+                Some(60) => (&self.fast, Some(VIDEO), 60),
+                Some(fps) => (&self.slow, Some(SLOW), fps),
+            };
+            let sizes = s.sizes.iter().copied().chain(usual.filter(|_| s.sizes.is_empty()));
+            sizes.filter(|_| tree.is_some()).map(move |size| (size, fps))
         });
         uhd.then_some((UHD, 30))
             .into_iter()
-            .chain(fast)
+            .chain(more)
             .filter_map(|((width, height), fps)| {
                 Some(Mode { format: output_format(width, height, NV12).ok()?, fps: (fps, 1) })
             })
@@ -1431,6 +1438,8 @@ mod tests {
         assert_eq!(plan(&all, VIDEO.0, VIDEO.1), (Some(StreamUse::Processed { size: VIDEO }), all.video.clone()));
         assert_eq!(plan(&all, UHD.0, UHD.1), (Some(StreamUse::Processed { size: UHD }), all.uhd.clone()));
         assert_eq!(plan(&StockTuning { uhd: None, ..all.clone() }, UHD.0, UHD.1).1, all.video);
+        let size = (2016, 1136);
+        assert_eq!(plan(&all, 2016, 1136), (Some(StreamUse::Processed { size }), all.video.clone()));
         let sixty = Mode { format: output_format(VIDEO.0, VIDEO.1, NV12).unwrap(), fps: (60, 1) };
         assert_eq!(all.plan(sixty), (Some(StreamUse::Processed { size: VIDEO }), all.fast.clone()));
         let slow = Mode { format: output_format(SLOW.0, SLOW.1, NV12).unwrap(), fps: (240, 1) };
@@ -1445,10 +1454,10 @@ mod tests {
     fn fast_and_large_video_needs_a_readout() {
         let tree = Some(Arc::from(&b"tree"[..]));
         let stock = StockTuning { video: tree.clone(), fast: tree.clone(), slow: tree, ..Default::default() };
-        let service = |fps, size| ControlService {
+        let service = |fps, sizes: &[(u32, u32)]| ControlService {
             readout: (2016, 1136),
             fps,
-            size,
+            sizes: sizes.to_vec(),
             exposure: Default::default(),
             exposure_video: None,
             exposure_uhd: None,
@@ -1456,13 +1465,18 @@ mod tests {
             shading: None,
             faces: None,
         };
-        let services =
-            [service(None, None), service(Some(60), None), service(Some(120), Some(VIDEO)), service(Some(240), None)];
+        let whole = (2016, 1136);
+        let services = [
+            service(None, &[whole]),
+            service(Some(60), &[]),
+            service(Some(120), &[VIDEO, whole]),
+            service(Some(240), &[]),
+        ];
         let modes = |raw: &[(u32, u32)], enlarge| -> Vec<_> {
             let modes = stock.output_modes(raw, &services, enlarge);
             modes.iter().map(|m| ((m.format.width, m.format.height), m.fps.0)).collect()
         };
-        let all = [(UHD, 30), (VIDEO, 60), (VIDEO, 120), (SLOW, 240)];
+        let all = [(UHD, 30), (whole, 30), (VIDEO, 60), (VIDEO, 120), (whole, 120), (SLOW, 240)];
         assert_eq!(modes(&[(4032, 2272), (2016, 1136)], false), all);
         assert_eq!(modes(&[(3264, 2448)], true), all[..1]);
         assert_eq!(modes(&[(3264, 2448)], false), []);
