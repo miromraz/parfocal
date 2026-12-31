@@ -1,0 +1,3 @@
+# Linux drivers/media/i2c/imx258.c, analogue code 0..480. Reciprocal scale per libcamera 0.7.2 sensor helper.
+bit_depth = 10
+gain = { m0 = 0, c0 = 512, m1 = -1, c1 = 512 }

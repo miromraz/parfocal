@@ -1054,7 +1054,7 @@ pub fn now_ns() -> i64 {
 }
 
 fn black_level(tuning: Option<&Tuning>) -> [f32; 4] {
-    tuning.map_or([0.0; 4], |t| t.black_level.map(|b| f32::from(b) / ((1u32 << t.bit_depth) - 1) as f32))
+    tuning.map_or([0.0; 4], |t| t.black_level.unwrap_or_default().map(|b| f32::from(b) / ((1u32 << t.bit_depth) - 1) as f32))
 }
 
 pub(crate) fn isp_settings<'a>(

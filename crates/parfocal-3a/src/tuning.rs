@@ -7,7 +7,7 @@ use std::fmt;
 pub struct Tuning {
     pub bit_depth: u8,
     /// For the R, Gr, Gb and B pixels.
-    pub black_level: [u16; 4],
+    pub black_level: Option<[u16; 4]>,
     pub gain: GainModel,
     /// Frames from the one that the sensor sends during the change until a new
     /// `V4L2_CID_EXPOSURE` value shows.
@@ -102,7 +102,7 @@ impl Tuning {
         if !(8..=16).contains(&t.bit_depth) {
             return fail("bit_depth has to be between 8 and 16");
         }
-        if t.black_level.iter().any(|&b| u32::from(b) >= 1 << t.bit_depth) {
+        if t.black_level.iter().flatten().any(|&b| u32::from(b) >= 1 << t.bit_depth) {
             return fail("black_level exceeds bit_depth");
         }
         if (t.gain.m0 == 0) == (t.gain.m1 == 0) {
@@ -200,6 +200,24 @@ mod tests {
             count += 1;
         }
         assert!(count > 0);
+    }
+
+    #[test]
+    fn gain_only_profiles_do_not_claim_calibration() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/tuning");
+        for (sensor, unity, twice) in [
+            ("sony,imx219", 0, 128),
+            ("sony,imx258", 0, 256),
+            ("ovti,ov5693", 1, 2),
+            ("ovti,ov8856", 128, 256),
+            ("ovti,ov13858", 128, 256),
+            ("ovti,ov5640", 16, 32),
+        ] {
+            let text = std::fs::read_to_string(format!("{dir}/{sensor}.toml")).unwrap();
+            let tuning = Tuning::parse(&text).unwrap();
+            assert_eq!((tuning.gain.code(1.), tuning.gain.code(2.)), (unity, twice));
+            assert_eq!((tuning.black_level, tuning.exposure_delay, tuning.gain_delay), (None,None,None));
+        }
     }
 
     #[test]

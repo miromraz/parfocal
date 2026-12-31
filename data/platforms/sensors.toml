@@ -23,3 +23,31 @@ tuning = "samsung,s5k3l6xx.toml"
 [[module]]
 sensor = "galaxycore,gc5035"
 tuning = "galaxycore,gc5035.toml"
+
+[[module]]
+sensor = "sony,imx219"
+tuning = "sony,imx219.toml"
+
+[[module]]
+sensor = "sony,imx258"
+tuning = "sony,imx258.toml"
+
+[[module]]
+sensor = "ovti,ov5640"
+tuning = "ovti,ov5640.toml"
+
+[[module]]
+sensor = "ovti,ov5693"
+tuning = "ovti,ov5693.toml"
+
+[[module]]
+sensor = "ovti,ov8856"
+tuning = "ovti,ov8856.toml"
+
+[[module]]
+sensor = "ovti,ov13858"
+tuning = "ovti,ov13858.toml"
+
+[[module]]
+sensor = "sony,imx258-pdaf"
+tuning = "sony,imx258.toml"
