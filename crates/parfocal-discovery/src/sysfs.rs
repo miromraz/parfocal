@@ -5,7 +5,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// Where the kernel's file systems are mounted. Tests point these at a recorded tree.
 #[derive(Debug, Clone)]
 pub struct Roots {
     pub sys: PathBuf,
@@ -19,7 +18,6 @@ impl Default for Roots {
     }
 }
 
-/// Direction of the camera, from the `orientation` property.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Facing {
@@ -28,17 +26,14 @@ pub enum Facing {
     External,
 }
 
-/// The device tree node behind a kernel device.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OfNode {
     /// Path below the tree's root, such as `soc@0/cci@ac4a000/i2c-bus@0/camera@1a`.
-    /// It is the same on every boot and unique, even for two identical sensors.
     pub path: String,
     /// Most specific entry first.
     pub compatible: Vec<String>,
     pub facing: Option<Facing>,
-    /// The `rotation` property in degrees. The kernel's `video-interface-devices`
-    /// binding defines the direction.
+    /// Degrees, in the direction of the kernel's `video-interface-devices` binding.
     pub rotation: Option<u32>,
 }
 
@@ -50,8 +45,7 @@ pub struct I2cAddress {
 }
 
 impl I2cAddress {
-    /// Read a kernel device name such as `12-001a`. USB devices have similar names,
-    /// such as `1-1`, but never four digits after the dash.
+    /// USB devices have similar names, such as `1-1`, but never four digits after the dash.
     fn parse(name: &str) -> Option<Self> {
         let (bus, address) = name.split_once('-').filter(|(_, address)| address.len() == 4)?;
         Some(Self { bus: bus.parse().ok()?, address: u16::from_str_radix(address, 16).ok()? })
@@ -64,7 +58,6 @@ impl fmt::Display for I2cAddress {
     }
 }
 
-/// The hardware device that a `/dev` node belongs to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Device {
     pub sysfs: PathBuf,
@@ -74,12 +67,10 @@ pub struct Device {
 }
 
 impl Roots {
-    /// The machine's own `compatible` list. Empty when there is no device tree.
     pub fn board_compatible(&self) -> Result<Vec<String>> {
         compatible(&self.device_tree)
     }
 
-    /// Every `/dev/<prefix>N`, in numeric order.
     pub fn nodes(&self, prefix: &str) -> Result<Vec<PathBuf>> {
         let entries = fs::read_dir(&self.dev).map_err(io_error(&self.dev))?;
         let mut found: Vec<(u32, PathBuf)> = entries
@@ -90,13 +81,11 @@ impl Roots {
         Ok(found.into_iter().map(|(_, path)| path).collect())
     }
 
-    /// `/dev` path for a device number, as named by the kernel.
     pub(crate) fn devnode(&self, (major, minor): (u32, u32)) -> Option<PathBuf> {
         let uevent = fs::read_to_string(self.sys.join(format!("dev/char/{major}:{minor}/uevent"))).ok()?;
         Some(self.dev.join(uevent.lines().find_map(|l| l.strip_prefix("DEVNAME="))?))
     }
 
-    /// The hardware behind a `/dev` path.
     pub fn device_at(&self, path: &Path) -> Result<Device> {
         self.device(device_number(path)?)
     }
@@ -104,9 +93,8 @@ impl Roots {
     pub(crate) fn device(&self, (major, minor): (u32, u32)) -> Result<Device> {
         let node = self.sys.join(format!("dev/char/{major}:{minor}"));
         let node = node.canonicalize().map_err(io_error(&node))?;
-        // V4L2 nodes are class devices and link to their hardware through `device`.
-        // Media nodes sit on the `media` bus, which has no such link: there is no
-        // /sys/class/media, and the hardware is the parent directory.
+        // V4L2 nodes link to their hardware through `device`. Media nodes have no such link,
+        // the hardware is the parent directory.
         let sysfs = match node.join("device").canonicalize() {
             Ok(device) => device,
             Err(e) if e.kind() == io::ErrorKind::NotFound => node.parent().unwrap_or(&node).to_path_buf(),
@@ -158,7 +146,6 @@ fn compatible(node: &Path) -> Result<Vec<String>> {
     Ok(entries.map(|s| String::from_utf8_lossy(s).into_owned()).collect())
 }
 
-/// A property holding exactly one big-endian 32-bit cell.
 fn cell(node: &Path, name: &str) -> Result<Option<u32>> {
     Ok(property(node, name)?.and_then(|b| b.try_into().ok()).map(u32::from_be_bytes))
 }

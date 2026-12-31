@@ -1,4 +1,4 @@
-//! Runs discovery against graphs and sysfs facts recorded on the two reference phones.
+//! Runs discovery against graphs and sysfs facts recorded on two phones.
 
 mod phone;
 
@@ -9,7 +9,6 @@ use std::{fs, path::Path};
 
 const DATA: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../data");
 
-/// Profiles from one file, with every named tuning file present.
 fn profiles(test: &str, text: &str) -> parfocal_discovery::Result<Profiles> {
     let dir = TempDir::new(test);
     for name in ["board", "soc", "family", "sensor"] {
@@ -49,7 +48,6 @@ fn sunfish_cameras() {
     assert_eq!((rule.backend, rule.softisp), (BackendKind::QcomCamssRdi, SoftIspMode::Required));
     assert_eq!(profiles.platform(&phone.board).unwrap().name, "Google Pixel 4a");
 
-    // Both sensors answer at I2C address 0x1a.
     let rear = phone.camera("i2c-bus@0/camera@1a");
     let front = phone.camera("i2c-bus@1/camera@1a");
     assert_eq!((rear.csiphy, front.csiphy), (Some(0), Some(2)));
@@ -73,7 +71,6 @@ fn a52q_tells_identical_sensors_apart() {
     assert_eq!(phone.label(&shipped, "cci@ac4a000/i2c-bus@0/camera@2d").unwrap(), "Main Camera");
     assert_eq!(phone.label(&shipped, "cci@ac4a000/i2c-bus@1/camera@2d").unwrap(), "Ultra-Wide Camera");
 
-    // The other two ways to select a module.
     let gc5035 = |name: &str, at: &str| {
         format!("[[module]]\nsensor = \"galaxycore,gc5035\"\nlabel = \"{name}\"\nat = {{ {at} }}\n")
     };
@@ -108,7 +105,6 @@ fn tuning_falls_back_from_board_to_generic() {
         assert_eq!(tier, count.checked_sub(1).map(|i| rules[i].0));
     }
 
-    // Rules for another board, SoC, family or sensor never apply.
     let foreign = [
         rule("board = \"samsung,a52q\"", "board"),
         rule("soc = \"qcom,sc7180-camss\"", "soc"),
@@ -150,7 +146,6 @@ fn a_camera_without_a_lens_still_appears() {
 
 #[test]
 fn a_device_without_a_device_tree_node_matches_by_driver() {
-    // A USB camera: the sensor entity has no device node, and the bridge no of_node.
     let dir = TempDir::new("usb");
     fs::create_dir_all(dir.0.join("sys/devices/usb1/1-1/1-1:1.0/media0")).unwrap();
     dir.link("sys/dev/char/234:0", "sys/devices/usb1/1-1/1-1:1.0/media0");
@@ -176,7 +171,6 @@ fn a_device_without_a_device_tree_node_matches_by_driver() {
     let r = Profiles::load(Path::new(DATA)).unwrap().resolve(&[], &graph, &camera);
     assert!(r.tuning.is_none() && r.facing.is_none() && r.label.is_none());
 
-    // A driver rule must not catch a device that has a compatible of its own.
     let phone = Phone::load("usb-of", "sunfish");
     assert!(profiles("usb-of-data", &rule("driver = \"qcom-camss\"")).unwrap().bridge(&phone.graph.bridge).is_none());
 }
@@ -202,7 +196,6 @@ fn broken_topologies_are_rejected() {
     assert!(parse(&format!("entity 1 0x0 0x0 {name}\n")).is_err(), "names need room for a NUL");
 }
 
-/// The daemon goes on without a missing file, so it has to be noticed here.
 #[test]
 fn every_named_tuning_file_exists() {
     for entry in fs::read_dir(Path::new(DATA).join("platforms")).unwrap() {

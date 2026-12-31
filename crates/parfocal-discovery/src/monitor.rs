@@ -3,11 +3,8 @@ use std::{
     os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
 };
 
-/// Reports when media or V4L2 devices come and go. It listens to the kernel's uevent
-/// socket, so it needs neither udevd nor libudev.
-///
-/// Add the descriptor to an event loop. When it becomes readable, call
-/// [`Monitor::drain`] and read the graphs again.
+/// Reports when media or V4L2 devices come and go, from the kernel's uevent socket.
+/// When the descriptor becomes readable, call [`Monitor::drain`] and read the graphs again.
 #[derive(Debug)]
 pub struct Monitor(OwnedFd);
 
@@ -34,10 +31,8 @@ impl Monitor {
         }
     }
 
-    /// Read all waiting events. Returns whether any of them concerned a camera device.
     pub fn drain(&self) -> io::Result<bool> {
         let mut changed = false;
-        // A kernel uevent is at most 2 KiB of variables plus its path.
         let mut buffer = [0u8; 8192];
         loop {
             // SAFETY: both out-pointers refer to live locals of the stated sizes.
@@ -59,7 +54,7 @@ impl Monitor {
                 match e.raw_os_error() {
                     Some(libc::EAGAIN) => return Ok(changed),
                     Some(libc::EINTR) => {}
-                    // The queue overflowed and events are gone. Assume one was ours.
+                    // The queue overflowed and events are gone.
                     Some(libc::ENOBUFS) => changed = true,
                     _ => return Err(e),
                 }
@@ -77,7 +72,6 @@ impl AsFd for Monitor {
     }
 }
 
-/// `add@/devices/...`, then NUL-separated variables.
 fn is_camera_event(message: &[u8]) -> bool {
     message.split(|&b| b == 0).any(|v| matches!(v, b"SUBSYSTEM=media" | b"SUBSYSTEM=video4linux"))
 }
@@ -91,7 +85,6 @@ mod tests {
         assert!(is_camera_event(b"add@/devices/x/media0\0ACTION=add\0SUBSYSTEM=media\0SEQNUM=1\0"));
         assert!(is_camera_event(b"remove@/devices/x/video0\0SUBSYSTEM=video4linux\0"));
         assert!(!is_camera_event(b"change@/devices/battery\0SUBSYSTEM=power_supply\0"));
-        // A path or another variable that contains the text must not match.
         assert!(!is_camera_event(b"add@/devices/SUBSYSTEM=media\0XSUBSYSTEM=media\0SUBSYSTEM=mediatek\0"));
     }
 

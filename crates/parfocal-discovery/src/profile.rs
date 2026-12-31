@@ -9,36 +9,29 @@ use std::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum BackendKind {
-    /// Raw frames from a Qualcomm CAMSS raw dump interface.
     QcomCamssRdi,
-    /// An ISP with separate parameter and statistics queues.
     HardwareIsp,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SoftIspMode {
-    /// The backend delivers raw Bayer frames, so the GPU has to process them.
     Required,
-    /// The backend delivers finished images.
     Off,
 }
 
-/// Selects a backend for a media device.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BridgeRule {
     #[serde(default)]
     pub compatible: Vec<String>,
-    /// Kernel driver name, used only for devices without a device tree node.
+    /// Used only for devices without a device tree node.
     pub driver: Option<String>,
-    /// Groups related SoCs, so that one module rule can serve all of them.
     pub family: String,
     pub backend: BackendKind,
     pub softisp: SoftIspMode,
 }
 
-/// Facts about a board that the device tree does not carry.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Platform {
@@ -48,18 +41,15 @@ pub struct Platform {
     pub flash_led: Option<String>,
 }
 
-/// Tells apart sensors that share a compatible. Every given field has to match.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModuleSelector {
-    /// The end of the device tree path, in whole components.
     pub of_node: Option<String>,
     pub i2c_address: Option<u16>,
     pub csiphy: Option<u32>,
 }
 
-/// Settings for a sensor module. At most one of `board`, `soc` and `family` narrows
-/// it down. None of them means the rule applies wherever the sensor is used.
+/// At most one of `board`, `soc` and `family`. None of them: wherever the sensor is used.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModuleRule {
@@ -71,64 +61,54 @@ pub struct ModuleRule {
     #[serde(default)]
     pub at: ModuleSelector,
     pub label: Option<String>,
-    /// Replaces the device tree value. Leave it out unless that value is wrong or missing.
     pub facing: Option<Facing>,
-    /// Replaces the device tree value. Leave it out unless that value is wrong or missing.
     pub rotation: Option<u32>,
-    /// File name below `tuning/`.
     pub tuning: Option<String>,
     #[serde(default)]
     pub service: Vec<ControlService>,
 }
 
-/// Sockets of programs that decide exposure and white balance for one readout of a sensor, see
-/// `docs/control-service.md`. Without them, or when one fails, our own control does it.
+/// Sockets of programs that run 3A for one readout, see `docs/control-service.md`.
+/// Without them, or when one fails, our own control does it.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ControlService {
-    /// Width and height that the service was made for.
     pub readout: (u32, u32),
-    /// Only for streams with this many frames per second. Without it, for those up to 30.
+    /// Without it, for up to 30.
     pub fps: Option<u32>,
-    /// The sensor merges several exposures itself, with `V4L2_CID_HDR_SENSOR_MODE`, and the service for
-    /// `exposure` plans all of them. Only for recordings that ask for it.
+    /// The sensor merges several exposures itself, with `V4L2_CID_HDR_SENSOR_MODE`.
     #[serde(default)]
     pub hdr: bool,
     /// Picture sizes to offer besides the usual ones, which only the readouts that name them give.
     /// Without them, 1920x1088 at 60 frames per second and 1280x736 above that.
     #[serde(default)]
     pub sizes: Vec<(u32, u32)>,
-    /// Without it, our own control decides.
     #[serde(default)]
     pub exposure: PathBuf,
-    /// Used for recordings instead.
+    /// For recordings.
     pub exposure_video: Option<PathBuf>,
-    /// Used for recordings that are enlarged to more columns than the readout has.
+    /// For recordings that are enlarged to more columns than the readout has.
     pub exposure_uhd: Option<PathBuf>,
-    /// Used for recordings of 3264x1840, which have the most room for a stabiliser. A short exposure keeps
-    /// pictures sharp that move a lot.
+    /// For recordings of 3264x1840, with a short exposure against motion blur.
     pub exposure_steady: Option<PathBuf>,
     pub focus: Option<FocusSocket>,
-    /// A program that corrects the lens shading. It needs `shading_light` in the tuning.
+    /// Needs `shading_light` in the tuning.
     pub shading: Option<PathBuf>,
-    /// A program that finds faces. Those for exposure and focus have to know its answers.
     pub faces: Option<PathBuf>,
 }
 
-/// A program that moves the lens. It works with the decisions of the one for exposure.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FocusSocket {
     pub socket: PathBuf,
-    /// Used for recordings instead.
+    /// For recordings.
     pub video: Option<PathBuf>,
-    /// The program's lens position at the start, and the code for the lens driver there. Programs
-    /// that greet with `A3H4` tell it themselves.
+    /// The program's lens position at the start, and the driver's code for it.
+    /// Programs that greet with `A3H4` tell it themselves.
     #[serde(default)]
     pub start: (i32, i32),
 }
 
-/// How specific a matching rule is. Earlier variants win.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Tier {
     Board,
@@ -154,7 +134,6 @@ pub struct TuningFile {
     pub tier: Tier,
 }
 
-/// A camera with every setting filled in as far as the profiles and device tree allow.
 #[derive(Debug, Clone)]
 pub struct ResolvedCamera {
     pub label: Option<String>,
@@ -184,7 +163,6 @@ struct ProfileFile {
 }
 
 impl Profiles {
-    /// Load `platforms/*.toml` below `data`, normally `/usr/share/parfocal`.
     pub fn load(data: &Path) -> Result<Self> {
         let dir = data.join("platforms");
         let entries = fs::read_dir(&dir).map_err(io_error(&dir))?;
@@ -236,12 +214,11 @@ impl Profiles {
         Ok(())
     }
 
-    /// The board's own entry, most specific root compatible first.
     pub fn platform(&self, board: &[String]) -> Option<&Platform> {
         board.iter().find_map(|c| self.platforms.iter().find(|p| p.compatible == *c))
     }
 
-    /// Match by device tree compatible. Without a device tree node, match by driver name.
+    /// Without a device tree node, match by driver name.
     pub fn bridge(&self, bridge: &Bridge) -> Option<&BridgeRule> {
         if bridge.compatible().is_empty() {
             return self.bridges.iter().find(|b| b.driver.as_ref() == Some(&bridge.info.driver));
@@ -249,8 +226,7 @@ impl Profiles {
         bridge.compatible().iter().find_map(|c| self.bridges.iter().find(|b| b.compatible.contains(c)))
     }
 
-    /// Fill in each setting from the most specific matching rule that has it, so a
-    /// board rule can name a module and leave its tuning to the sensor rule.
+    /// Each setting comes from the most specific matching rule that has it.
     pub fn resolve(&self, board: &[String], graph: &MediaGraph, camera: &Camera) -> ResolvedCamera {
         let family = self.bridge(&graph.bridge).map(|b| b.family.clone());
         let soc: Vec<String> = graph.bridge.compatible().iter().chain(board).cloned().collect();
@@ -291,7 +267,6 @@ fn position(list: &[String], item: &str) -> Option<usize> {
 }
 
 impl ModuleSelector {
-    /// How many fields matched, or `None` if any of them did not.
     fn matches(&self, sensor: &Entity, camera: &Camera) -> Option<usize> {
         let device = sensor.device.as_ref()?;
         let checks = [

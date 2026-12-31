@@ -1,5 +1,5 @@
 //! Rebuilds a recorded phone. The pipeline tests use this file too.
-#![allow(dead_code)] // Not every test program needs all of it.
+#![allow(dead_code)]
 
 use parfocal_discovery::{Camera, MediaGraph, Profiles, Roots};
 use parfocal_v4l2::{DeviceInfo, RawTopology};
@@ -9,7 +9,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// A directory that is removed with the value.
 pub struct TempDir(pub PathBuf);
 
 impl TempDir {
@@ -50,7 +49,6 @@ impl Phone {
         Self::load_edited(test, name, |t| t)
     }
 
-    /// Rebuild the phone's sysfs and device tree, then run the real discovery code on it.
     pub fn load_edited(test: &str, name: &str, edit: impl Fn(String) -> String) -> Self {
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../parfocal-discovery/tests/fixtures").join(name);
         let topology = edit(fs::read_to_string(fixture.with_extension("topology")).unwrap());

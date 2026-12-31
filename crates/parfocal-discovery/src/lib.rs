@@ -1,5 +1,4 @@
-//! Finds cameras: reads the media graph, ties each entity to its device tree
-//! node, and picks a backend and module profile for it.
+//! Finds cameras in the media graph and picks a backend and module profile for each.
 
 mod graph;
 mod monitor;
@@ -26,7 +25,6 @@ pub enum Error {
         path: PathBuf,
         source: io::Error,
     },
-    /// A profile file has invalid content.
     Profile {
         path: PathBuf,
         reason: String,
