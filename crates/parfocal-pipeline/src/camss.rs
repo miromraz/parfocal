@@ -489,8 +489,11 @@ impl CamssBackend {
             // Also those that seemed enabled: a stream that got killed leaves them so, and they are
             // in conflict with the route above.
             let linked = links.iter().try_for_each(|l| self.device.media.setup_link(l, true));
+            // The IMX616 takes two lines of time for each line of a picture then: 31.2 ms measured from the
+            // first to the last of 1836, with 8.3 µs a line.
+            let readout = if merges { 2 * readout_ns } else { readout_ns };
             let opened =
-                linked.map_err(Error::from).and_then(|()| Raws::open(graph, links, format, line_ns, self.keep_raw));
+                linked.map_err(Error::from).and_then(|()| Raws::open(graph, links, format, readout, self.keep_raw));
             match opened {
                 Ok(raws) => active.raws = Some(raws),
                 Err(e) => {

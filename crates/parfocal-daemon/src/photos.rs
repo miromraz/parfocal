@@ -288,6 +288,12 @@ impl Photos {
         self.series.as_ref().is_some_and(|series| series.wanted.is_none())
     }
 
+    /// As if the photo had been asked for that much earlier.
+    #[cfg(test)]
+    pub fn age(&mut self, by: Duration) {
+        self.series.as_mut().unwrap().since -= by;
+    }
+
     /// This is busy until the result is gone.
     pub fn reserve(&self) -> Arc<()> {
         self.alone.clone()
@@ -429,6 +435,12 @@ impl Photos {
                     &taken,
                 );
             }
+        }
+        let patience = 2 * PATIENCE + Duration::from_nanos(control.longest_frame_ns() as u64);
+        let lost = |s: &mut Series| s.frames.is_empty() && !s.missing.is_empty() && s.since.elapsed() > patience;
+        if let Some(wanted) = self.series.take_if(|s| s.wanted.is_some() && lost(s)).and_then(|s| s.wanted) {
+            control.series([]);
+            (wanted.reply)(Err(io::Error::new(io::ErrorKind::TimedOut, "no raw frames came for the photo")));
         }
         let Some(mut series) = self.series.take_if(|s| s.wanted.is_some() && (s.missing.is_empty() || s.late())) else {
             return Ok(());

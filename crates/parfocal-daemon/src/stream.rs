@@ -2276,6 +2276,22 @@ mod tests {
     }
 
     #[test]
+    fn a_photo_without_raw_frames_fails() {
+        let mut r = running();
+        let (tx, rx) = mpsc::channel();
+        parts(&mut r).capture.raws = vec![DmaBuf::from_fd(fs::File::open("/proc/self/exe").unwrap().into()).unwrap()];
+        r.photos.ask(Box::new(move |photo| tx.send(photo.err().map(|e| e.kind())).unwrap()), false, vec![]);
+        r.advance(None, &mut vec![]).unwrap();
+        r.photos.age(Duration::from_secs(15));
+        r.advance(None, &mut vec![]).unwrap();
+        assert!(rx.try_recv().is_err() && r.photos.busy(), "ten seconds by hand are no reason to give up");
+        r.photos.age(Duration::from_secs(10));
+        r.advance(None, &mut vec![]).unwrap();
+        assert_eq!(rx.try_recv(), Ok(Some(io::ErrorKind::TimedOut)));
+        assert!(!r.photos.busy(), "the next one can come");
+    }
+
+    #[test]
     fn errors_lose_no_output_buffer() {
         let mut r = running();
         let mut finished = vec![];

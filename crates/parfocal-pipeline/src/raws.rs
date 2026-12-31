@@ -33,8 +33,14 @@ pub(crate) fn links(graph: &MediaGraph, pixels: &Link) -> Option<[Link; 2]> {
 }
 
 impl Raws {
-    /// The links have to be enabled. `line_ns` is the time that the sensor takes for a line.
-    pub fn open(graph: &MediaGraph, links: &[Link; 2], format: MbusFormat, line_ns: f64, count: u32) -> Result<Self> {
+    /// The links have to be enabled. `readout_ns` is the time from the first line of a frame to the last.
+    pub fn open(
+        graph: &MediaGraph,
+        links: &[Link; 2],
+        format: MbusFormat,
+        readout_ns: i64,
+        count: u32,
+    ) -> Result<Self> {
         let devnode = |id: u32| {
             let found = graph.entities.get(&id).and_then(|e| e.devnode.as_deref());
             found.ok_or_else(|| Error::Unsupported(format!("entity {id} has no device node")))
@@ -57,8 +63,7 @@ impl Raws {
             format.width.div_ceil(4) * 5,
             2,
         )?;
-        let readout = (f64::from(format.height) * line_ns) as i64;
-        Ok(Self { pool: node.into_pool(count)?, format: pixels, order, numbers: Numbers::new(readout) })
+        Ok(Self { pool: node.into_pool(count)?, format: pixels, order, numbers: Numbers::new(readout_ns) })
     }
 
     /// Before the pixel path starts, because that is what starts the sensor.
