@@ -54,10 +54,16 @@ faces = "/run/parfocal-3a/imx363-faces.sock"
 readout = [2016, 1136]
 fps = 120
 sizes = [[1920, 1088], [2016, 1136]]
+exposure = "/run/parfocal-3a/imx363-2016x1136-120.sock"
+focus = { socket = "/run/parfocal-3a/imx363-2016x1136-120-focus.sock" }
+faces = "/run/parfocal-3a/imx363-faces.sock"
 
 [[module.service]]
 readout = [2016, 1136]
 fps = 240
+exposure = "/run/parfocal-3a/imx363-2016x1136-240.sock"
+focus = { socket = "/run/parfocal-3a/imx363-2016x1136-240-focus.sock" }
+faces = "/run/parfocal-3a/imx363-faces.sock"
 
 [[module]]
 board = "google,sunfish"
