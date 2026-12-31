@@ -4,10 +4,9 @@ use crate::{dng, Args, Result};
 use parfocal_3a::Tuning;
 use parfocal_discovery::{BackendKind, Camera, MediaGraph, Profiles, ResolvedCamera, Roots};
 use parfocal_pipeline::{
-    camss::{CamssBackend, CamssDevice},
-    FrameControls, PipelineBackend, SensorState, StreamConfig, StreamUse,
+    CaptureBackend, CaptureDevice, FrameControls, PipelineBackend, SensorState, StreamConfig, StreamUse,
 };
-use parfocal_v4l2::{DmaBuf, Frame, MediaDevice};
+use parfocal_v4l2::{DmaBuf, Frame, MediaDevice, RawFormat};
 use std::{
     fs::{self, File},
     io::{BufWriter, Write},
@@ -32,6 +31,7 @@ impl Default for Options {
 
 pub struct Found {
     path: PathBuf,
+    pub backend: BackendKind,
     graph: MediaGraph,
     camera: Camera,
     resolved: ResolvedCamera,
@@ -56,8 +56,10 @@ pub fn find(args: &Args) -> Result<Found> {
             if camera.id != wanted && !resolved.label.as_ref().is_some_and(|l| l.eq_ignore_ascii_case(wanted)) {
                 continue;
             }
-            return match profiles.bridge(&graph.bridge).map(|rule| rule.backend) {
-                Some(BackendKind::QcomCamssRdi) => Ok(Found { path, graph, camera, resolved }),
+            return match profiles.backend(&graph, &camera) {
+                Some(backend @ (BackendKind::QcomCamssRdi | BackendKind::GenericRaw)) => {
+                    Ok(Found { path, backend, graph, camera, resolved })
+                }
                 other => Err(format!("{}: no raw capture for backend {other:?}", camera.id).into()),
             };
         }
@@ -65,8 +67,13 @@ pub fn find(args: &Args) -> Result<Found> {
     Err(format!("no camera named {wanted:?}, see `parfocal-ctl list`").into())
 }
 
-pub fn open(found: &Found, stream: StreamUse, count: u32) -> Result<(CamssBackend, StreamConfig, Vec<DmaBuf>)> {
-    let mut backend = CamssBackend::new(CamssDevice::open(&found.path)?);
+pub fn open(found: &Found, stream: StreamUse, count: u32) -> Result<(CaptureBackend, StreamConfig, Vec<DmaBuf>)> {
+    let device = CaptureDevice::open(&found.path)?;
+    let mut backend = if found.backend == BackendKind::GenericRaw {
+        CaptureBackend::generic(device)
+    } else {
+        CaptureBackend::new(device)
+    };
     let config = backend.configure_streams(&found.graph, &found.camera, stream)?;
     let buffers = backend.allocate_dmabufs(count)?.iter().map(DmaBuf::try_clone);
     let buffers = buffers.collect::<std::result::Result<_, _>>()?;
@@ -90,7 +97,7 @@ pub fn run(out: &mut impl Write, args: &Args) -> Result<bool> {
         StreamUse::Preview { min_size: (1280, 720) }
     };
     let (mut backend, config, buffers) = open(&found, stream, if options.full { 3 } else { 6 })?;
-    let (Some(bayer), Some(mode)) = (config.bayer, config.sensor) else { return Err("not a raw stream".into()) };
+    let layout = RawFormat::from_fourcc(config.format.fourcc).ok_or("not a raw stream")?;
     let sensor = &graph.entities[&camera.sensor].name;
     writeln!(out, "{sensor}: {config:?}")?;
 
@@ -98,21 +105,34 @@ pub fn run(out: &mut impl Write, args: &Args) -> Result<bool> {
         let controls = if index == 0 { options.controls } else { FrameControls::default() };
         backend.queue_request(index as u32, &controls)?;
     }
-    let state = backend.sensor_state()?;
-    let expected = mode.line_ns * f64::from(config.format.height as i32 + state.vblank.value);
-    let exposure_us = mode.line_ns * f64::from(state.exposure_lines.value) / 1000.0;
-    writeln!(
-        out,
-        "exposure {} lines ({exposure_us:.0} us), gain {}, digital gain {:?}, vblank {}, focus {:?}",
-        state.exposure_lines.value,
-        state.analogue_gain.value,
-        state.digital_gain.map(|c| c.value),
-        state.vblank.value,
-        state.focus.map(|c| c.value)
-    )?;
+    let state = match backend.sensor_state() {
+        Ok(state) => Some(state),
+        Err(parfocal_pipeline::Error::Kernel(e))
+            if found.backend == BackendKind::GenericRaw && matches!(e.errno(), Some(libc::EINVAL | libc::ENOTTY)) =>
+        {
+            writeln!(out, "sensor controls unavailable, omitting exposure metadata")?;
+            None
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let expected = if let (Some(mode), Some(state)) = (config.sensor, state) {
+        let exposure_us = mode.line_ns * f64::from(state.exposure_lines.value) / 1000.0;
+        writeln!(
+            out,
+            "exposure {} lines ({exposure_us:.0} us), gain {}, digital gain {:?}, vblank {}, focus {:?}",
+            state.exposure_lines.value,
+            state.analogue_gain.value,
+            state.digital_gain.map(|c| c.value),
+            state.vblank.value,
+            state.focus.map(|c| c.value)
+        )?;
+        Some(mode.line_ns * f64::from(config.format.height as i32 + state.vblank.value))
+    } else {
+        None
+    };
 
     backend.start()?;
-    let (mut previous, mut first, mut dropped, mut damaged, mut late) = (None::<Frame>, None::<Frame>, 0, 0, 0);
+    let (mut previous, mut first, mut dropped, mut damaged, mut late) = (None::<Frame>, None::<Frame>, 0u64, 0, 0);
     let (mut count, total) = (0, options.skip + options.frames);
     while count < total {
         let frame = wait(&mut backend)?;
@@ -127,17 +147,18 @@ pub fn run(out: &mut impl Write, args: &Args) -> Result<bool> {
             // SAFETY: the frame is complete, and the mapping ends before the buffer is queued again.
             let data = unsafe { buffers[frame.index as usize].map() }?;
             let raw = dng::Raw {
-                data: &data,
+                data: &data[..frame.bytes_used as usize],
                 width: config.format.width,
                 height: config.format.height,
                 stride: config.format.stride,
-                bayer,
-                black: tuning
-                    .as_ref()
-                    .map(|t| t.black_level.map(|b| (u32::from(b) * 1023 / ((1 << t.bit_depth) - 1)) as u16)),
+                layout,
+                black: tuning.as_ref().map(|t| {
+                    t.black_level
+                        .map(|b| (u32::from(b) * ((1 << layout.packing.bits()) - 1) / ((1 << t.bit_depth) - 1)) as u16)
+                }),
                 model: sensor,
             };
-            save(args, &raw, &frame, camera, &config, &state)?;
+            save(args, &raw, &frame, camera, &config, state.as_ref())?;
             writeln!(
                 out,
                 "frame {} at {:.3} ms (+{interval:.3} ms), {} bytes, mean {:?}{}{}",
@@ -149,9 +170,9 @@ pub fn run(out: &mut impl Write, args: &Args) -> Result<bool> {
                 if bad { ", DAMAGED" } else { "" }
             )?;
         }
-        dropped += gap;
+        dropped += u64::from(gap);
         // Without a free buffer CAMSS does not count the frame, so only the time shows it.
-        late += u32::from(gap == 0 && interval * 1e6 > 1.5 * expected);
+        late += u32::from(gap == 0 && expected.is_some_and(|ns| interval * 1e6 > 1.5 * ns));
         damaged += u32::from(bad);
         first = first.or(Some(frame));
         previous = Some(frame);
@@ -164,16 +185,16 @@ pub fn run(out: &mut impl Write, args: &Args) -> Result<bool> {
     if let (Some(first), Some(last)) = (first, previous) {
         let steps = f64::from(last.sequence.wrapping_sub(first.sequence).max(1));
         let measured = (last.timestamp_ns - first.timestamp_ns) as f64 / 1e6 / steps;
+        let expectation = expected.map_or(String::new(), |ns| format!(" ({:.3} expected)", ns / 1e6));
         writeln!(
             out,
-            "{total} frames, {dropped} lost, {late} late, {damaged} damaged, {measured:.3} ms per frame ({:.3} expected)",
-            expected / 1e6
+            "{total} frames, {dropped} lost, {late} late, {damaged} damaged, {measured:.3} ms per frame{expectation}"
         )?;
     }
     Ok(dropped == 0 && damaged == 0)
 }
 
-pub fn wait(backend: &mut CamssBackend) -> Result<Frame> {
+pub fn wait(backend: &mut CaptureBackend) -> Result<Frame> {
     loop {
         if let Some(frame) = backend.handle_frame_done()? {
             return Ok(frame);
@@ -191,17 +212,17 @@ pub fn wait(backend: &mut CamssBackend) -> Result<Frame> {
 
 /// Per position in the 2x2 pattern, from every 16th pair of lines.
 pub fn means(raw: &dng::Raw) -> [f64; 4] {
-    let (mut sums, mut lines) = ([0u64; 4], 0u64);
-    for pair in raw.data.chunks_exact(raw.stride as usize * 2).step_by(16) {
+    let (mut sums, mut counts) = ([0u64; 4], [0u64; 4]);
+    for pair in raw.data.chunks_exact(raw.stride as usize * 2).take(raw.height as usize / 2).step_by(16) {
         for (row, line) in pair.chunks_exact(raw.stride as usize).enumerate() {
-            for group in line[..raw.width as usize / 4 * 5].chunks_exact(5) {
-                sums[row * 2] += u64::from(group[0]) + u64::from(group[2]);
-                sums[row * 2 + 1] += u64::from(group[1]) + u64::from(group[3]);
+            for x in 0..raw.width as usize {
+                let i = row * 2 + x % 2;
+                sums[i] += u64::from(raw.layout.packing.sample(line, x));
+                counts[i] += 1;
             }
         }
-        lines += 1;
     }
-    sums.map(|s| s as f64 * 4.0 / (lines * u64::from(raw.width / 4 * 2)).max(1) as f64)
+    std::array::from_fn(|i| sums[i] as f64 / counts[i].max(1) as f64)
 }
 
 fn save(
@@ -210,37 +231,40 @@ fn save(
     frame: &Frame,
     camera: &Camera,
     config: &StreamConfig,
-    state: &SensorState,
+    state: Option<&SensorState>,
 ) -> Result<()> {
     let base = args.capture.out.join(format!("frame-{:04}", frame.sequence));
     fs::write(base.with_extension("bin"), &raw.data[..raw.stride as usize * raw.height as usize])?;
-    let mode = config.sensor.as_ref().ok_or("no sensor mode")?;
-    let crop = mode.crop;
+    let bayer = raw.layout.bayer.map_or_else(|| "mono".to_string(), |b| format!("{b:?}"));
     let mut facts = format!(
-        "camera = {:?}\nsensor = {:?}\nwidth = {}\nheight = {}\nstride = {}\nfourcc = \"{}\"\nbayer = \"{:?}\"\n\
-         bit_depth = 10\ncrop = [{}, {}, {}, {}]\nsequence = {}\ntimestamp_ns = {}\n\
-         line_ns = {:.3}\nexposure_lines = {}\nanalogue_gain = {}\nvblank = {}\n",
+        "camera = {:?}\nsensor = {:?}\nwidth = {}\nheight = {}\nstride = {}\nfourcc = \"{}\"\nbayer = \"{bayer}\"\n\
+         bit_depth = {}\nsequence = {}\ntimestamp_ns = {}\n",
         camera.id,
         raw.model,
         raw.width,
         raw.height,
         raw.stride,
         config.format.fourcc,
-        raw.bayer,
-        crop.left,
-        crop.top,
-        crop.width,
-        crop.height,
+        raw.layout.packing.bits(),
         frame.sequence,
-        frame.timestamp_ns,
-        mode.line_ns,
-        state.exposure_lines.value,
-        state.analogue_gain.value,
-        state.vblank.value,
+        frame.timestamp_ns
     );
-    for (name, control) in [("digital_gain", state.digital_gain), ("focus", state.focus)] {
-        if let Some(c) = control {
-            facts += &format!("{name} = {}\n", c.value);
+    if let Some(mode) = config.sensor {
+        let crop = mode.crop;
+        facts += &format!(
+            "crop = [{}, {}, {}, {}]\nline_ns = {:.3}\n",
+            crop.left, crop.top, crop.width, crop.height, mode.line_ns
+        );
+    }
+    if let Some(state) = state {
+        facts += &format!(
+            "exposure_lines = {}\nanalogue_gain = {}\nvblank = {}\n",
+            state.exposure_lines.value, state.analogue_gain.value, state.vblank.value
+        );
+        for (name, control) in [("digital_gain", state.digital_gain), ("focus", state.focus)] {
+            if let Some(c) = control {
+                facts += &format!("{name} = {}\n", c.value);
+            }
         }
     }
     if let Some(black) = raw.black {

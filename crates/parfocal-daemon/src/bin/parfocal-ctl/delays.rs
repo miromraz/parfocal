@@ -6,10 +6,8 @@ use crate::{
     dng, Args, Result,
 };
 use parfocal_daemon::now_ns;
-use parfocal_pipeline::{
-    camss::CamssBackend, FrameControls, HardwareIspBackend, PipelineBackend, StreamConfig, StreamUse,
-};
-use parfocal_v4l2::DmaBuf;
+use parfocal_pipeline::{CaptureBackend, FrameControls, HardwareIspBackend, PipelineBackend, StreamConfig, StreamUse};
+use parfocal_v4l2::{DmaBuf, RawFormat};
 use std::io::Write;
 
 const HOLD: usize = 12;
@@ -52,7 +50,7 @@ pub fn run(out: &mut impl Write, args: &Args) -> Result<bool> {
 }
 
 struct Stream<'a> {
-    backend: &'a mut CamssBackend,
+    backend: &'a mut CaptureBackend,
     config: &'a StreamConfig,
     buffers: &'a [DmaBuf],
     last: Option<u32>,
@@ -69,7 +67,7 @@ impl Stream<'_> {
         }
         let start = self.backend.captured().ok_or("no time of the frame")?.1;
         let short = frame.bytes_used < self.config.format.stride * self.config.format.height;
-        if frame.corrupt || short || self.last.is_some_and(|last| frame.sequence != last + 1) {
+        if frame.corrupt || short || self.last.is_some_and(|last| frame.sequence != last.wrapping_add(1)) {
             return Err("a frame was lost or damaged, try again".into());
         }
         self.last = Some(frame.sequence);
@@ -77,9 +75,9 @@ impl Stream<'_> {
         let sum: f64 = {
             // SAFETY: the frame is complete, and the mapping ends before the buffer is queued again.
             let data = unsafe { self.buffers[frame.index as usize].map() }?;
-            let bayer = self.config.bayer.ok_or("not a raw stream")?;
+            let layout = RawFormat::from_fourcc(format.fourcc).ok_or("not a raw stream")?;
             let (width, height, stride) = (format.width, format.height, format.stride);
-            means(&dng::Raw { data: &data, width, height, stride, bayer, black: None, model: "" }).iter().sum()
+            means(&dng::Raw { data: &data, width, height, stride, layout, black: None, model: "" }).iter().sum()
         };
         self.backend.queue_request(frame.index, &FrameControls::default())?;
         Ok((sum, start))
@@ -103,7 +101,12 @@ fn measure(stream: &mut Stream, low: FrameControls, high: FrameControls) -> Resu
             return Ok(None);
         }
         let changed = levels.iter().position(|l| (l - before).abs() > (after - before).abs() / 2.0);
-        delays.push(changed.ok_or("no change found")? + 1 - started);
+        delays.push(
+            (changed.ok_or("no change found")? + 1)
+                .checked_sub(started)
+                .filter(|&n| n > 0)
+                .ok_or("inconsistent frame timestamps")?,
+        );
     }
     Ok(Some(delays))
 }

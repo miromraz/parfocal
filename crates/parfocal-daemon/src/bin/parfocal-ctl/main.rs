@@ -24,7 +24,7 @@ usage: parfocal-ctl [--data DIR] list
 list         show each camera with its matched backend, profile and tuning
 dump-graph   show every entity and link, and the active formats of subdevices
   --raw      print the kernel's topology in the form the unit tests read
-capture-raw  save frames as the sensor sent them: packed .bin, .toml facts and .dng
+capture-raw  save frames as the sensor sent them: native .bin, .toml facts and .dng
   --device   id or label from `list`
   --frames   how many frames to save (default 1)
   --skip     frames to drop first (default 0)
@@ -167,13 +167,19 @@ fn list(out: &mut impl Write, args: &Args) -> Result<bool> {
         writeln!(out, "  compatible: {}", joined(graph.bridge.compatible()))?;
         match rule {
             Some(r) => writeln!(out, "  backend: {:?}, family {}, software ISP {:?}", r.backend, r.family, r.softisp)?,
-            None => writeln!(out, "  backend: none, no profile matches this device")?,
+            None => writeln!(out, "  backend: probed per sensor")?,
         }
         for camera in cameras {
             let resolved = profiles.resolve(&board, &graph, &camera);
             let sensor = &graph.entities[&camera.sensor];
             writeln!(out, "\n  {}", resolved.label.as_deref().unwrap_or(&sensor.name))?;
             writeln!(out, "    id: {}", camera.id)?;
+            if rule.is_none() {
+                match parfocal_pipeline::generic::sizes(&graph, &camera) {
+                    Ok(_) => writeln!(out, "    backend: GenericRaw (sensor and video formats match)")?,
+                    Err(e) => writeln!(out, "    backend: none ({e})")?,
+                }
+            }
             let of_node = sensor.device.as_ref().and_then(|d| d.of_node.as_ref());
             let compatible = of_node.map_or(&[][..], |n| &n.compatible);
             writeln!(out, "    sensor: {} [{}]", sensor.name, joined(compatible))?;
@@ -313,8 +319,15 @@ fn dump_entity(out: &mut impl Write, graph: &MediaGraph, entity: &Entity) -> Res
             writeln!(out, "      -> {}:{} [{state}]", sink.name, link.sink.index)?;
         }
     }
+    if entity.function == function::VIDEO_IO {
+        if let Some(Ok(formats)) = entity.devnode.as_ref().map(|p| VideoNode::open(p).and_then(|v| v.formats())) {
+            writeln!(out, "    formats: {formats:?}")?;
+        }
+    }
     if let Some(subdev) = subdev.as_ref().filter(|_| entity.function == function::SENSOR) {
-        dump_modes(out, subdev)?;
+        for pad in graph.pads.iter().filter(|p| p.id.entity == entity.id && p.is_source) {
+            dump_modes(out, subdev, pad.id.index)?;
+        }
     }
     if let Some(subdev) = subdev.filter(|_| matches!(entity.function, function::SENSOR | function::LENS)) {
         for (name, id) in [
@@ -334,13 +347,14 @@ fn dump_entity(out: &mut impl Write, graph: &MediaGraph, entity: &Entity) -> Res
 }
 
 /// TRY formats belong to this file handle, so a running camera is not disturbed.
-fn dump_modes(out: &mut impl Write, sensor: &Subdev) -> Result<()> {
-    for code in sensor.bus_codes(0).unwrap_or_default() {
-        for (width, height) in sensor.frame_sizes(0, code).unwrap_or_default() {
+fn dump_modes(out: &mut impl Write, sensor: &Subdev, pad: u16) -> Result<()> {
+    for code in sensor.bus_codes(pad).unwrap_or_default() {
+        for (width, height) in sensor.frame_sizes(pad, code).unwrap_or_default() {
             let mode = MbusFormat { width, height, code };
             write!(out, "    mode: {mode}")?;
-            let crop =
-                sensor.set_format(0, Which::Try, mode).and_then(|_| sensor.selection(0, Which::Try, selection::CROP));
+            let crop = sensor
+                .set_format(pad, Which::Try, mode)
+                .and_then(|_| sensor.selection(pad, Which::Try, selection::CROP));
             match crop {
                 Ok(c) => writeln!(out, ", reads {}x{} at {},{}", c.width, c.height, c.left, c.top)?,
                 Err(_) => writeln!(out)?,
@@ -356,6 +370,36 @@ mod tests {
 
     fn parse(line: &str) -> std::result::Result<Args, String> {
         parse_args(line.split_whitespace().map(String::from))
+    }
+
+    #[test]
+    #[ignore = "needs vimc, run with parfocal-v4l2/tests/vm/run.sh"]
+    fn vimc_without_a_profile() -> Result<()> {
+        let root=std::env::temp_dir().join(format!("parfocal-ctl-{}",std::process::id()));
+        std::fs::create_dir(&root)?;
+        std::fs::create_dir(root.join("platforms"))?;
+        let mut args=parse("list")?;
+        args.data=root.clone();
+        let mut out=vec![];
+        assert!(list(&mut out,&args)?);
+        let listing=String::from_utf8(out)?;
+        assert!(listing.contains("GenericRaw"),"{listing}");
+        let id=listing.lines().filter_map(|s|s.trim().strip_prefix("id: ")).find(|id|id.ends_with("/Sensor A")).unwrap();
+        let mut graph=vec![];
+        assert!(dump_graph(&mut graph,&parse("dump-graph")?)?);
+        assert!(String::from_utf8(graph)?.contains("Raw Capture 0"));
+        let mut args=parse_args(["capture-raw","--device",id,"--frames","2"].into_iter().map(String::from))?;
+        args.data=root.clone();
+        args.capture.out=root.clone();
+        let mut out=vec![];
+        assert!(capture::run(&mut out,&args)?, "{}",String::from_utf8_lossy(&out));
+        let files=std::fs::read_dir(&root)?.collect::<io::Result<Vec<_>>>()?;
+        for extension in ["bin","toml","dng"] {
+            let count=files.iter().filter(|e|e.path().extension().is_some_and(|s|s==extension) && e.metadata().unwrap().len()>0).count();
+            assert_eq!(count,2,"{extension}");
+        }
+        std::fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[test]

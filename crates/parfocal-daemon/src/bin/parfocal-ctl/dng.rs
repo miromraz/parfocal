@@ -1,16 +1,15 @@
-//! Writes one Bayer frame as an uncompressed 16-bit DNG.
+//! Writes one raw frame as an uncompressed 16-bit DNG.
 
-use parfocal_v4l2::BayerOrder;
+use parfocal_v4l2::RawFormat;
 use std::io::{self, Write};
 
 pub struct Raw<'a> {
-    /// Four pixels in five bytes, as CSI-2 sends RAW10.
     pub data: &'a [u8],
     pub width: u32,
     pub height: u32,
     pub stride: u32,
-    pub bayer: BayerOrder,
-    /// For the R, Gr, Gb and B pixels at 10 bits, if known.
+    pub layout: RawFormat,
+    /// For the R, Gr, Gb and B pixels in sensor codes, if known.
     pub black: Option<[u16; 4]>,
     pub model: &'a str,
 }
@@ -28,36 +27,37 @@ pub fn write(out: &mut impl Write, raw: &Raw) -> io::Result<()> {
     let mut model = raw.model.as_bytes().to_vec();
     model.push(0);
     // Position in the 2x2 pattern, row by row, to index in R, Gr, Gb, B.
-    let channels = match raw.bayer {
-        BayerOrder::RGGB => [0, 1, 2, 3],
-        BayerOrder::GRBG => [1, 0, 3, 2],
-        BayerOrder::GBRG => [2, 3, 0, 1],
-        BayerOrder::BGGR => [3, 2, 1, 0],
-    };
+    let mono = raw.layout.bayer.is_none();
+    let channels = [0, 1, 2, 3].map(|i| i ^ raw.layout.bayer.map_or(0, |b| b as usize));
     let cfa = channels.map(|c| [0, 1, 1, 2][c]).to_vec();
     // No ColorMatrix1: there is no colour calibration for these sensors.
     let mut tags: Vec<(u16, u16, Vec<u8>)> = vec![
-        (254, LONG, long(0)),                          // NewSubfileType: full image
-        (256, LONG, long(raw.width)),                  // ImageWidth
-        (257, LONG, long(raw.height)),                 // ImageLength
-        (258, SHORT, short(16)),                       // BitsPerSample
-        (259, SHORT, short(1)),                        // Compression: none
-        (262, SHORT, short(32803)),                    // PhotometricInterpretation: colour filter array
-        (272, ASCII, model.clone()),                   // Model
-        (273, LONG, long(0)),                          // StripOffsets, filled in below
-        (274, SHORT, short(1)),                        // Orientation: as stored
-        (277, SHORT, short(1)),                        // SamplesPerPixel
-        (278, LONG, long(raw.height)),                 // RowsPerStrip
-        (279, LONG, long(raw.width * raw.height * 2)), // StripByteCounts
-        (284, SHORT, short(1)),                        // PlanarConfiguration: chunky
-        (33421, SHORT, [short(2), short(2)].concat()), // CFARepeatPatternDim
-        (33422, BYTE, cfa),                            // CFAPattern
-        (50706, BYTE, vec![1, 4, 0, 0]),               // DNGVersion
-        (50707, BYTE, vec![1, 1, 0, 0]),               // DNGBackwardVersion
-        (50708, ASCII, model),                         // UniqueCameraModel
-        (50717, LONG, long(1023)),                     // WhiteLevel
+        (254, LONG, long(0)),                                      // NewSubfileType: full image
+        (256, LONG, long(raw.width)),                              // ImageWidth
+        (257, LONG, long(raw.height)),                             // ImageLength
+        (258, SHORT, short(16)),                                   // BitsPerSample
+        (259, SHORT, short(1)),                                    // Compression: none
+        (262, SHORT, short(if mono { 34892 } else { 32803 })),     // LinearRaw or CFA
+        (272, ASCII, model.clone()),                               // Model
+        (273, LONG, long(0)),                                      // StripOffsets, filled in below
+        (274, SHORT, short(1)),                                    // Orientation: as stored
+        (277, SHORT, short(1)),                                    // SamplesPerPixel
+        (278, LONG, long(raw.height)),                             // RowsPerStrip
+        (279, LONG, long(raw.width * raw.height * 2)),             // StripByteCounts
+        (284, SHORT, short(1)),                                    // PlanarConfiguration: chunky
+        (33421, SHORT, [short(2), short(2)].concat()),             // CFARepeatPatternDim
+        (33422, BYTE, cfa),                                        // CFAPattern
+        (50706, BYTE, vec![1, 4, 0, 0]),                           // DNGVersion
+        (50707, BYTE, vec![1, 1, 0, 0]),                           // DNGBackwardVersion
+        (50708, ASCII, model),                                     // UniqueCameraModel
+        (50717, LONG, long((1 << raw.layout.packing.bits()) - 1)), // WhiteLevel
     ];
-    if let Some(black) = raw.black {
+    if mono {
+        tags.retain(|t| !matches!(t.0, 33421 | 33422));
+    }
+    if let Some(black) = raw.black.filter(|_| mono) {
+        tags.insert(tags.len() - 1, (50714, SHORT, short(black[0])));
+    } else if let Some(black) = raw.black {
         let rationals = channels.iter().flat_map(|&c| [u32::from(black[c]), 1]).flat_map(u32::to_le_bytes);
         tags.insert(tags.len() - 1, (50713, SHORT, [short(2), short(2)].concat())); // BlackLevelRepeatDim
         tags.insert(tags.len() - 1, (50714, RATIONAL, rationals.collect())); // BlackLevel
@@ -94,21 +94,34 @@ pub fn write(out: &mut impl Write, raw: &Raw) -> io::Result<()> {
     out.write_all(&[0; 4])?;
     out.write_all(&values)?;
     for line in raw.data.chunks(raw.stride as usize).take(raw.height as usize) {
-        out.write_all(&unpack(line, raw.width))?;
+        let bytes: Vec<_> =
+            (0..raw.width as usize).flat_map(|x| raw.layout.packing.sample(line, x).to_le_bytes()).collect();
+        out.write_all(&bytes)?;
     }
     Ok(())
-}
-
-fn unpack(line: &[u8], width: u32) -> Vec<u8> {
-    let pixels = line
-        .chunks_exact(5)
-        .flat_map(|group| (0..4).map(|i| (u16::from(group[i]) << 2) | ((u16::from(group[4]) >> (2 * i)) & 3)));
-    pixels.take(width as usize).flat_map(u16::to_le_bytes).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mono_words_have_no_colour_pattern() {
+        let layout = RawFormat::from_fourcc(parfocal_v4l2::FourCc(u32::from_le_bytes(*b"Y12 "))).unwrap();
+        let data = [0x23, 1, 255, 15, 99, 4, 0, 9, 0, 88];
+        let raw = Raw { data: &data, width: 2, height: 2, stride: 5, layout, black: None, model: "Y" };
+        let mut file = vec![];
+        write(&mut file, &raw).unwrap();
+        let tags = usize::from(u16::from_le_bytes([file[8], file[9]]));
+        let fields: Vec<_> = file[10..]
+            .chunks_exact(12)
+            .take(tags)
+            .map(|t| (u16::from_le_bytes([t[0], t[1]]), u32::from_le_bytes(t[8..].try_into().unwrap())))
+            .collect();
+        assert!(!fields.iter().any(|t| matches!(t.0, 33421 | 33422)));
+        assert!(fields.contains(&(262, 34892)) && fields.contains(&(50717, 4095)));
+        assert!(file.ends_with(&[0x23, 1, 255, 15, 4, 0, 9, 0]));
+    }
 
     #[test]
     fn layout_and_pixels() {
@@ -119,7 +132,7 @@ mod tests {
             width: 4,
             height: 2,
             stride: 8,
-            bayer: BayerOrder::GRBG,
+            layout: RawFormat::from_fourcc(parfocal_v4l2::BayerOrder::GRBG.packed()).unwrap(),
             black: Some([60, 61, 62, 63]),
             model: "x",
         };
