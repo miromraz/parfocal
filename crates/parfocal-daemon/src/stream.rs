@@ -16,6 +16,7 @@ use parfocal_pipeline::{
     choice::{Plan, Scene, Wish},
     developer::enough_light,
     Error, FrameControls, HardwareIspBackend, IspSettings, PipelineBackend, SensorState, StreamConfig, StreamUse,
+    WHOLE_WIDTH,
 };
 use parfocal_softisp::{output_format, Demosaic, IspParams, SoftIsp, VulkanIsp, ARGB8888, NV12, YUYV};
 use parfocal_v4l2::{DmaBuf, Frame, PixelFormat, Rect};
@@ -64,9 +65,6 @@ const HD: (u32, u32) = (1280, 736);
 const SQUARE: (u32, u32) = (1536, 1440);
 /// The same for 2400x1080, the shape of a phone's screen.
 const FULL: (u32, u32) = (2432, 1088);
-/// What the library of the Galaxy A52 that steadies videos wants of the main camera and of the
-/// ultra-wide one, there with two more lines at the top and bottom.
-const UNSTEADY: [(u32, u32); 2] = [(2400, 1352), (3264, 1840)];
 /// So many exposures of the newest pictures are kept.
 const EXPOSURES: usize = 16;
 /// Larger pictures are photos, unless they have the shape of a video.
@@ -991,7 +989,10 @@ fn all_pixels(job: &Job, backend: &mut CamssBackend, faces: Vec<Part>) -> io::Re
 /// those that steady the picture. Photos are less wide.
 fn records(mode: Mode) -> bool {
     let size @ (width, height) = (mode.format.width, mode.format.height);
-    fast(mode) || [VIDEO, HD, SQUARE].contains(&size) || width > VIDEO.0 && width * 10 > height * 16
+    fast(mode)
+        || [VIDEO, HD, SQUARE].contains(&size)
+        || WHOLE_WIDTH.contains(&size)
+        || width > VIDEO.0 && width * 10 > height * 16
 }
 
 /// More frames than a sensor makes from its whole view.
@@ -1243,8 +1244,8 @@ impl StockTuning {
         });
         let mut modes: Vec<Mode> = vec![];
         let named = services.iter().any(|s| !s.sizes.is_empty());
-        let usual: &[_] = if named { &[UHD] } else { &[UHD, HD, SQUARE, FULL, UNSTEADY[0], UNSTEADY[1]] };
-        let usual = usual.iter().filter(|_| uhd).map(|size| (*size, 30));
+        let usual = if named { vec![UHD] } else { [&[UHD, HD, SQUARE, FULL][..], &WHOLE_WIDTH].concat() };
+        let usual = usual.into_iter().filter(|_| uhd).map(|size| (size, 30));
         for ((width, height), fps) in usual.chain(more) {
             // GPUs want lines in shared memory to be a multiple of 64 pixels long.
             let whole = output_format(width.next_multiple_of(64), height, NV12).ok();
@@ -1747,7 +1748,7 @@ mod tests {
         assert_eq!(plan(&all, HD.0, HD.1), (Some(StreamUse::Processed { size: VIDEO }), all.video.clone()));
         assert_eq!(plan(&all, SQUARE.0, SQUARE.1), (Some(StreamUse::Processed { size: SQUARE }), all.video.clone()));
         assert_eq!(plan(&all, FULL.0, FULL.1), (Some(StreamUse::Processed { size: FULL }), all.uhd.clone()));
-        for size in UNSTEADY {
+        for size in WHOLE_WIDTH {
             assert_eq!(plan(&all, size.0, size.1), (Some(StreamUse::Processed { size }), all.video.clone()));
         }
         let modes = all.output_modes(&[(4624, 2604)], &[], true);

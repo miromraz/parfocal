@@ -63,8 +63,10 @@ const WHOLE: [((u32, u32), bool); 7] = [
 ];
 
 /// Programs cut off a little of the width, and a library that steadies videos knows the lens only by
-/// the whole one. Its pictures do without the noise filter.
-const WHOLE_WIDTH: [(u32, u32); 2] = [(2400, 1352), (3264, 1840)];
+/// the whole one. Its pictures do without the noise filter. These are the sizes that the library of
+/// the Galaxy A52 wants for its clips, with two more lines at the top and bottom of the largest one.
+pub const WHOLE_WIDTH: [(u32, u32); 6] =
+    [(2400, 1352), (3264, 1840), (2304, 1296), (1536, 864), (1728, 1728), (2880, 1296)];
 
 impl Program {
     /// One that compares pictures by the smallest copy, with the driver's usual stride.
@@ -415,7 +417,7 @@ mod tests {
         assert_eq!(chosen(1920, 1080), Some((1920, 1088)));
         assert_eq!((chosen(3840, 2176), chosen(4096, 3072)), (Some((3840, 2176)), None));
         assert_eq!((chosen(2432, 1088), chosen(1536, 1440)), (Some((3840, 2176)), None));
-        assert_eq!(chosen(2400, 1352), None);
+        assert_eq!(WHOLE_WIDTH.map(|(w, h)| chosen(w, h)), [None; 6]);
         let narrow = |columns| Program::covering((3840, 2176), columns).map(|p| (p.size, p.output));
         assert_eq!((narrow(3264), narrow(2576)), (Some(((3264, 2160), (3840, 2176))), None));
         // What the driver of the image processor wants for a picture with its copies.

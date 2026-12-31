@@ -16,6 +16,7 @@ use parfocal_discovery::{Camera, MediaGraph};
 use parfocal_v4l2::{BayerOrder, ControlInfo, DmaBuf, Frame, PixelFormat, Rect};
 use std::{fmt, os::fd::BorrowedFd};
 
+pub use ipe::WHOLE_WIDTH;
 pub use stock::ShadingMesh;
 
 #[derive(Debug)]
