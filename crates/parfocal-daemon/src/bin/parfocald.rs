@@ -7,7 +7,7 @@ use parfocal_daemon::{
     SoftIspCamera, StockTuning,
 };
 use parfocal_discovery::{BackendKind, Camera, Facing, MediaGraph, Monitor, Profiles, Roots};
-use parfocal_pipeline::camss;
+use parfocal_pipeline::{camss, generic};
 use parfocal_v4l2::MediaDevice;
 use std::{
     cell::RefCell,
@@ -93,19 +93,36 @@ fn find_cameras(profiles: &Profiles, mains_hz: Option<u32>, devices: &mut Device
                 continue;
             }
         };
-        if profiles.bridge(&graph.bridge).map(|rule| rule.backend) != Some(BackendKind::QcomCamssRdi) {
-            continue;
-        }
         let device = devices.entry(path.clone()).or_insert_with(|| SharedDevice::new(path.clone()));
         for camera in graph.cameras() {
-            let resolved = profiles.resolve(&board, &graph, &camera);
-            let tuning = resolved.tuning.as_ref().and_then(|file| {
+            let generic = match profiles.backend(&graph, &camera) {
+                Some(BackendKind::QcomCamssRdi) => false,
+                Some(BackendKind::GenericRaw) => true,
+                _ => continue,
+            };
+            let mut resolved = profiles.resolve(&board, &graph, &camera);
+            let mut tuning = resolved.tuning.as_ref().and_then(|file| {
                 let text = fs::read_to_string(&file.path).map_err(|e| e.to_string());
                 text.and_then(|t| Tuning::parse(&t).map_err(|e| e.to_string()))
                     .map_err(|e| scan.messages.push(format!("{}: {}: {e}", camera.id, file.path.display())))
                     .ok()
             });
-            let limits = camss::sizes(&graph, &camera).and_then(|s| Ok((s, camss::gain_codes(&graph, &camera)?)));
+            let limits = if generic {
+                resolved.services.clear();
+                if let Some(tuning) = &mut tuning {
+                    if resolved.tuning.as_ref().is_none_or(|f| f.tier != parfocal_discovery::Tier::Board) {
+                        tuning.lens = None;
+                    }
+                } else {
+                    scan.messages.push(format!(
+                        "{}: no sensor tuning, gain, black level, colour and control delays are uncalibrated",
+                        camera.id
+                    ));
+                }
+                generic::sizes(&graph, &camera).map(|sizes| (sizes, camss::gain_codes(&graph, &camera).ok()))
+            } else {
+                camss::sizes(&graph, &camera).and_then(|s| Ok((s, Some(camss::gain_codes(&graph, &camera)?))))
+            };
             let (sizes, codes) = match limits {
                 Ok(limits) => limits,
                 Err(e) => {
@@ -114,7 +131,10 @@ fn find_cameras(profiles: &Profiles, mains_hz: Option<u32>, devices: &mut Device
                     continue;
                 }
             };
-            let stock = resolved.tuning.map_or_else(StockTuning::default, |t| StockTuning::beside(&t.path));
+            let stock = resolved
+                .tuning
+                .filter(|_| !generic)
+                .map_or_else(StockTuning::default, |t| StockTuning::beside(&t.path));
             let modes =
                 [output_modes(&sizes), stock.output_modes(&sizes, &resolved.services, !camss::delivers_whole(&graph))]
                     .concat();
@@ -133,7 +153,14 @@ fn find_cameras(profiles: &Profiles, mains_hz: Option<u32>, devices: &mut Device
                 modes,
                 area,
                 autofocus: camera.lens.and(tuning.as_ref().and_then(|t| t.lens)).is_some(),
-                max_gain: tuning.as_ref().and_then(|t| t.gain.range(codes)).map_or(1, |r| r.1 as u32),
+                max_gain: tuning
+                    .as_ref()
+                    .and_then(|t| {
+                        let (min, max) = codes?;
+                        let min = if generic { min.max(t.gain.code(1.0)) } else { min };
+                        t.gain.range((min, max))
+                    })
+                    .map_or(1, |r| r.1 as u32),
                 // The ISP exports coherent memory.
                 mappable: true,
                 flash: flash.clone(),
@@ -143,6 +170,9 @@ fn find_cameras(profiles: &Profiles, mains_hz: Option<u32>, devices: &mut Device
             let nodes = parts.map(|id| (id, graph.entities.get(&id).and_then(|e| e.devnode.clone()))).collect();
             let new = Published { description, hardware: (path.clone(), camera.clone(), nodes) };
             let mut camera = SoftIspCamera::new(device.clone(), graph.clone(), camera, tuning, area);
+            if generic {
+                camera.use_generic();
+            }
             camera.stock = stock;
             camera.services = resolved.services;
             camera.mains_hz = mains_hz;
@@ -336,6 +366,21 @@ fn wait(fds: &[RawFd], timeout_ms: i32) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "needs vimc, run with parfocal-v4l2/tests/vm/run.sh"]
+    fn vimc_sensors_have_preview_modes_without_a_profile() -> Result<()> {
+        let scan = find_cameras(&Profiles::default(), None, &mut Devices::new())?;
+        let cameras: Vec<_> = scan.found.iter().filter(|(p, _)| p.description.id.starts_with("vimc/")).collect();
+        assert_eq!(cameras.len(), 2, "{:?}", scan.messages);
+        for (published, camera) in cameras {
+            let d = &published.description;
+            assert!(d.modes.iter().any(|m| (m.format.width, m.format.height) == (640, 480)));
+            assert!(!d.autofocus && !camera.processor);
+            assert!(scan.messages.iter().any(|m| m.contains(&d.id) && m.contains("uncalibrated")));
+        }
+        Ok(())
+    }
 
     fn published(id: &str, sensor: u32, node: &str) -> Published {
         let camera = Camera { id: id.into(), sensor, csiphy: None, lens: None, flash: None };

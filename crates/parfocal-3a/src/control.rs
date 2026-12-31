@@ -135,6 +135,25 @@ impl ControlLoop {
     const WRITE_NS: f64 = 1e6;
     const HIGHEST_GAIN: f32 = 256.0;
 
+    /// Meter only ISP gain and white balance. One whole frame is the exposure unit.
+    /// No settings from this loop go to the sensor.
+    pub fn software(frame_ns: f64) -> Option<Self> {
+        let fixed = SensorRange {
+            height: 1,
+            line_ns: frame_ns,
+            min_exposure_lines: 1,
+            exposure_step: 1,
+            exposure_margin: 0,
+            vblank: (0, 0),
+            vblank_step: 1,
+            gain_code: (0, 0),
+            gain_step: 1,
+            digital_gain: None,
+            focus: None,
+        };
+        Self::new(fixed, None, (frame_ns, frame_ns), Some(Exposure { lines: 1, gain: 1. }.into()))
+    }
+
     /// The usual and the longest frame time: in the dark the frame rate drops.
     pub fn new(
         mut range: SensorRange,
@@ -1053,6 +1072,20 @@ mod tests {
         control.set_manual(Manual::default());
         control.measured(&stats(0, 16), &used);
         assert_eq!(control.want, used.exposure);
+    }
+
+    #[test]
+    fn isp_only_adjusts_gain_without_sensor_writes() {
+        let mut control = ControlLoop::software(1e9 / 30.).unwrap();
+        let initial = control.processing(0);
+        assert_eq!(initial.digital_gain, 1.);
+        control.measured(&stats(0, 4), &initial);
+        assert_eq!(control.frame_done(1, 0.), None);
+        let dark = control.processing(1);
+        assert!(dark.digital_gain > 1. && dark.digital_gain <= 4.);
+        assert_eq!(dark.exposure, initial.exposure);
+        control.measured(&stats(1, 80), &dark);
+        assert_eq!(control.processing(2).digital_gain, 1.);
     }
 
     #[test]

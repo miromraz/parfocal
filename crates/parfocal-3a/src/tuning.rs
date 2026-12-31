@@ -216,7 +216,7 @@ mod tests {
             let text = std::fs::read_to_string(format!("{dir}/{sensor}.toml")).unwrap();
             let tuning = Tuning::parse(&text).unwrap();
             assert_eq!((tuning.gain.code(1.), tuning.gain.code(2.)), (unity, twice));
-            assert_eq!((tuning.black_level, tuning.exposure_delay, tuning.gain_delay), (None,None,None));
+            assert_eq!((tuning.black_level, tuning.exposure_delay, tuning.gain_delay), (None, None, None));
         }
     }
 
