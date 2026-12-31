@@ -300,7 +300,7 @@ impl Camera {
         self.requests.send(Command::Show(self.id().into(), self.incarnation, part))
     }
 
-    /// Focus on this part of the whole picture and measure the light there. It ends like `Show`.
+    /// Focus on this part of the picture, as it is without zoom, and measure the light there. It ends like `Show`.
     fn focus_on(&self, left: f64, top: f64, width: f64, height: f64) -> fdo::Result<()> {
         let part = part([left, top, width, height])?;
         self.requests.send(Command::FocusOn(self.id().into(), self.incarnation, part))

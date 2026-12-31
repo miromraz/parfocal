@@ -381,7 +381,10 @@ impl SoftIspCamera {
 
     pub fn focus_on(&mut self, part: Option<Part>) {
         self.forget();
-        self.chosen.1 = part;
+        self.chosen.1 = match &self.running {
+            Some(r) => part.map(|part| of_area(part, self.area, r.mode)),
+            None => part,
+        };
         self.set_manual(self.manual);
         self.show(self.chosen.0);
         self.trigger_focus();
@@ -1241,6 +1244,15 @@ fn aim(controls: Controls, area: (u32, u32), raw: (u32, u32), mode: Mode) -> Aim
     (shown, controls.window.map(|w| meter(w, (app, area), (shown, raw))))
 }
 
+/// What a part of the unzoomed picture is of the largest raw size.
+fn of_area(part: Part, area: (u32, u32), mode: Mode) -> Part {
+    let shown = view(None, area, (mode.format.width, mode.format.height));
+    let (width, height) = (f64::from(area.0), f64::from(area.1));
+    let (across, down) = (f64::from(shown.width) / width, f64::from(shown.height) / height);
+    let (left, top) = (f64::from(shown.left) / width, f64::from(shown.top) / height);
+    [left + part[0] * across, top + part[1] * down, part[2] * across, part[3] * down]
+}
+
 /// The app shows `app`, a part of the largest raw size, and chose `window` there. This readout can
 /// have another shape, but its part `shown` fills the same picture.
 fn meter(window: Part, (app, area): (Rect, (u32, u32)), (shown, raw): (Rect, (u32, u32))) -> Rect {
@@ -1769,6 +1781,28 @@ mod tests {
                 assert!(r.left >= shown.left && r.top >= shown.top, "{r:?} in {shown:?}");
                 assert!(r.left + r.width as i32 <= shown.left + shown.width as i32, "{r:?} in {shown:?}");
                 assert!(r.top + r.height as i32 <= shown.top + shown.height as i32, "{r:?} in {shown:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_tap_over_dbus_counts_from_the_edges_of_the_picture() {
+        let (area, raw) = ((4624, 3468), (2000, 1128));
+        let mode = Mode { format: output_format(VIDEO.0, VIDEO.1, NV12).unwrap(), fps: (30, 1) };
+        for zoom in [1.0, 4.0] {
+            let crop = Some([0.5 - 0.5 / zoom, 0.5 - 0.5 / zoom, 1.0 / zoom, 1.0 / zoom]);
+            for at in [0.2, 0.5, 0.7] {
+                let part = [
+                    0.5 + (at - 0.5) / zoom - 0.05 / zoom,
+                    0.5 + (at - 0.5) / zoom - 0.05 / zoom,
+                    0.1 / zoom,
+                    0.1 / zoom,
+                ];
+                let controls = Controls { crop, window: Some(of_area(part, area, mode)), ..Default::default() };
+                let (shown, metered) = aim(controls, area, raw, mode);
+                let r = metered.unwrap();
+                let y = (f64::from(r.top - shown.top) + f64::from(r.height) / 2.0) / f64::from(shown.height);
+                assert!((y - at).abs() < 0.01, "{zoom} {at}: {y}");
             }
         }
     }
