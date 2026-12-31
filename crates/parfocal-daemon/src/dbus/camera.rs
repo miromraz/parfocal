@@ -20,8 +20,7 @@ pub(super) struct Camera {
     pub manual: Manual,
 }
 
-/// A part of the picture as left, top, width and height, where the whole is 1 by 1. Four
-/// zeros stand for none.
+/// Left, top, width and height, where the whole is 1 by 1. Four zeros stand for none.
 fn part(part: [f64; 4]) -> fdo::Result<Option<Part>> {
     let [left, top, width, height] = part;
     let inside = |start: f64, length: f64| start >= 0.0 && length > 0.0 && start + length <= 1.0 + 1e-6;
@@ -46,7 +45,6 @@ impl Camera {
         Ok(())
     }
 
-    /// Publish the new readings together, so clients see a consistent sample.
     pub async fn update(&mut self, status: Option<Status>, emitter: &SignalEmitter<'_>) -> zbus::Result<()> {
         let (active, exposure, gain, balance, focus) =
             (self.active(), self.exposure_time(), self.gain(), self.white_balance(), self.focus_position());
@@ -132,8 +130,7 @@ impl Camera {
             .collect()
     }
 
-    /// Whether photos with flash are possible: the camera has an LED that we may use, and a program that
-    /// plans the exposure for it.
+    /// Whether photos with flash are possible: needs an LED and a service that plans the exposure.
     #[zbus(property(emits_changed_signal = "false"))]
     fn flash(&self) -> bool {
         self.description.flash.as_deref().is_some_and(usable)
@@ -188,7 +185,7 @@ impl Camera {
         self.status.map_or(0.0, |s| s.light_index.into())
     }
 
-    /// The subject is nearer than the lens can focus. Never true without a control service that measures that.
+    /// The subject is nearer than the lens can focus, if a control service measures that.
     #[zbus(property)]
     fn too_close(&self) -> bool {
         self.status.is_some_and(|s| s.too_close)
@@ -281,23 +278,21 @@ impl Camera {
     #[zbus(signal)]
     pub async fn failed(emitter: &SignalEmitter<'_>, reason: &str) -> zbus::Result<()>;
 
-    /// Show only this part, which is digital zoom. It ends with four zeros, or when the stream
-    /// was off for two seconds.
+    /// Digital zoom to this part. It ends with four zeros, or when the stream was off for two seconds.
     fn show(&self, left: f64, top: f64, width: f64, height: f64) -> fdo::Result<()> {
         let part = part([left, top, width, height])?;
         self.requests.send(Command::Show(self.id().into(), self.incarnation, part))
     }
 
-    /// Focus on this part of the whole picture and measure the light there. It ends
-    /// like `Show`.
+    /// Focus on this part of the whole picture and measure the light there. It ends like `Show`.
     fn focus_on(&self, left: f64, top: f64, width: f64, height: f64) -> fdo::Result<()> {
         let part = part([left, top, width, height])?;
         self.requests.send(Command::FocusOn(self.id().into(), self.incarnation, part))
     }
 
-    /// With `hdr`, the sensor merges several exposures in streams of 1920x1088, 1280x736 and 1536x1440 with 30
-    /// frames per second. A stream that runs starts over for that, with a short pause. Without `hdr`, or when
-    /// the stream was off for two seconds, it has one exposure again.
+    /// With `hdr`, the sensor merges several exposures in streams of 1920x1088, 1280x736 and 1536x1440
+    /// at 30 frames per second. A running stream starts over. It ends when the stream was off for two
+    /// seconds.
     fn prepare_video(&self, hdr: bool) -> fdo::Result<()> {
         if hdr && !self.description.hdr_video {
             return Err(fdo::Error::NotSupported("this camera cannot merge exposures".into()));
@@ -305,8 +300,8 @@ impl Camera {
         self.requests.send(Command::PrepareVideo(self.id().into(), self.incarnation, hdr))
     }
 
-    /// The time of each of the newest pictures in the stream, which is the start of its readout,
-    /// and its exposure time in microseconds. The first line was exposed until that start.
+    /// For the newest pictures: start of the readout in CLOCK_MONOTONIC nanoseconds, and exposure time
+    /// in microseconds, which ends at that start for the first line.
     async fn exposures(&self) -> fdo::Result<Vec<(i64, u32)>> {
         Ok(self.pictures().await?.into_iter().map(|(time, us, _)| (time, us)).collect())
     }

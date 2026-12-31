@@ -35,8 +35,7 @@ pub fn write(out: &mut impl Write, raw: &Raw) -> io::Result<()> {
         BayerOrder::BGGR => [3, 2, 1, 0],
     };
     let cfa = channels.map(|c| [0, 1, 1, 2][c]).to_vec();
-    // There is no ColorMatrix1, because no colour calibration exists for these sensors.
-    // Raw converters then show the sensor's own colours.
+    // No ColorMatrix1: there is no colour calibration for these sensors.
     let mut tags: Vec<(u16, u16, Vec<u8>)> = vec![
         (254, LONG, long(0)),                          // NewSubfileType: full image
         (256, LONG, long(raw.width)),                  // ImageWidth
@@ -63,7 +62,6 @@ pub fn write(out: &mut impl Write, raw: &Raw) -> io::Result<()> {
         tags.insert(tags.len() - 1, (50713, SHORT, [short(2), short(2)].concat())); // BlackLevelRepeatDim
         tags.insert(tags.len() - 1, (50714, RATIONAL, rationals.collect())); // BlackLevel
     }
-    // Header, one directory, the values that do not fit into it, then the pixels.
     let directory = 8 + 2 + tags.len() * 12 + 4;
     let extra: usize = tags.iter().map(|t| t.2.len()).filter(|&n| n > 4).map(|n| n.next_multiple_of(2)).sum();
     let strip = (directory + extra) as u32;
@@ -93,7 +91,7 @@ pub fn write(out: &mut impl Write, raw: &Raw) -> io::Result<()> {
             out.write_all(&inline)?;
         }
     }
-    out.write_all(&[0; 4])?; // No second directory.
+    out.write_all(&[0; 4])?;
     out.write_all(&values)?;
     for line in raw.data.chunks(raw.stride as usize).take(raw.height as usize) {
         out.write_all(&unpack(line, raw.width))?;
@@ -101,7 +99,6 @@ pub fn write(out: &mut impl Write, raw: &Raw) -> io::Result<()> {
     Ok(())
 }
 
-/// One line of packed RAW10 as little-endian 16-bit samples.
 fn unpack(line: &[u8], width: u32) -> Vec<u8> {
     let pixels = line
         .chunks_exact(5)

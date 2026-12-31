@@ -1,4 +1,4 @@
-//! The client for a service that moves the lens. See `docs/control-service.md`.
+//! The client for a service that moves the lens, see `docs/control-service.md`.
 
 use crate::service::{connect, unknown, Fields, Job, Wire};
 use parfocal_3a::{Decision, FocusState};
@@ -18,15 +18,12 @@ use std::{
 
 const GREETING: usize = 96;
 const ANSWER: usize = 288;
-/// The same from a service that takes everything the driver measured.
 const WHOLE_ANSWER: usize = 24 + FOCUS_BLOCK;
 const WINDOWS: usize = 25;
 /// Pixels in a line of the phase image, and the size of the file for it.
 const PHASE_WIDTH: usize = 472;
 const PHASE_FILE: u64 = 3_264_512;
-/// More than any image from focus pixels has.
 const LARGEST_PHASE_FILE: u64 = 1 << 24;
-/// Parts of a request's flags.
 const CONTRAST: u32 = 1;
 const PHASE: u32 = 2 | 4;
 const CONTINUOUS: u32 = mode(1, 2);
@@ -37,49 +34,39 @@ const REST: u32 = mode(0, 7);
 const EARLY: usize = 3;
 /// The first request whose answer counts for `Nearness`, as on stock Android.
 const SETTLED: u32 = 30;
-/// Bytes of the contrast windows in a request.
 const CONTRAST_SIZE: usize = WINDOWS * (4 * 8 + 2 * 4);
 
 const fn mode(mode: u32, command: u32) -> u32 {
     0x100 | (mode << 4) | (command << 12)
 }
 
-/// How a frame was taken.
 #[derive(Debug, Clone, Copy)]
 pub struct Shot {
     pub decision: Decision,
     pub frame_ns: f64,
-    /// Lines of the readout.
     pub height: u32,
     pub taken: Taken,
 }
 
-/// The settings of the drivers for a frame.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Taken {
     pub number: u32,
     pub exposure_lines: u32,
     pub gain_code: u32,
-    /// When the lens was sent somewhere, in frames, and the code.
     pub lens: (f64, i32),
 }
 
-/// What the service has decided.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Move {
     /// A code for the lens driver.
     pub lens: Option<i32>,
     pub state: FocusState,
-    /// Where and how to measure contrast from now on.
     pub windows: FocusWindows,
 }
 
-/// A session with a service for the focus.
 pub struct FocusService {
     wire: Wire,
-    /// The service reads phase images from here.
     phase: Option<Arc<File>>,
-    /// It takes all that the driver measured, and codes of the lens driver.
     whole: bool,
     /// Lowest and highest code of the lens driver.
     range: (i32, i32),
@@ -87,16 +74,13 @@ pub struct FocusService {
     position: i32,
     known: (i32, i32),
     sequence: u32,
-    /// Search on request only.
     once: bool,
     wanted: bool,
-    /// The request that began the last search.
     search: Option<u32>,
     state: FocusState,
     view: [u32; 9],
     watch: Watch,
     nearness: Nearness,
-    /// The light index of the newest decision.
     lux: f32,
 }
 
@@ -135,34 +119,30 @@ impl FocusService {
         })
     }
 
-    /// The code of the lens driver that a stream begins with.
     pub fn start(&self) -> i32 {
         self.known.1
     }
 
-    /// Search on request only, or all the time. A request can come first.
     pub fn set_once(&mut self, once: bool) {
         if mem::replace(&mut self.once, once) != once {
             self.search = None;
         }
     }
 
-    /// Search now.
     pub fn trigger(&mut self) {
         (self.wanted, self.state) = (true, FocusState::Scanning);
     }
 
-    /// Right after `trigger`, this is a search.
     pub fn state(&self) -> FocusState {
         self.state
     }
 
-    /// The subject is nearer than the lens can focus. Only a service that measures the defocus knows that.
+    /// Only a service that measures the defocus knows that.
     pub fn too_close(&self) -> bool {
         self.nearness.close
     }
 
-    /// What is shown, and what has to be sharp. Both are parts of the readout.
+    /// What is shown, and what has to be sharp, as parts of the readout.
     pub fn look(&mut self, shown: Rect, touch: Option<Rect>) {
         let part = |r: Rect| [r.left as u32, r.top as u32, r.width, r.height];
         let [x, y, w, h] = touch.map_or([0; 4], part);
@@ -174,12 +154,11 @@ impl FocusService {
         }
     }
 
-    /// The faces for all statistics from now on, as an `A3D3` message.
     pub fn faces(&mut self, message: &[u8]) {
         self.wire.send(message.to_vec(), 0);
     }
 
-    /// Begin a stream, before its first frame. `shot` is how that will be taken.
+    /// Before the first frame of a stream. `shot` is how that will be taken.
     pub fn begin(&mut self, shot: &Shot) {
         if self.whole {
             return;
@@ -192,12 +171,10 @@ impl FocusService {
         }
     }
 
-    /// The service still works on an earlier frame, so this one would be left out.
     pub fn busy(&self) -> bool {
         self.wire.waiting > 0
     }
 
-    /// Hand over the statistics of a frame, and its phase image if there is one.
     pub fn submit(&mut self, shot: &Shot, statistics: &[u8], phase: Option<PhaseFrame>) -> io::Result<()> {
         self.lux = shot.decision.light.lux;
         let phase = self.phase.clone().zip(phase);
@@ -291,10 +268,8 @@ impl FocusService {
             3 => Some(FocusState::Failed),
             _ => None,
         };
-        // On request, only an answer from after the request counts.
         let follows = !self.once || self.search.is_some_and(|first| fields.long(8) >= first);
         if follows && !self.wanted {
-            // A search on request is over once the service says so.
             let keeps = self.once && self.state != FocusState::Scanning;
             self.state = done.unwrap_or(if keeps { self.state } else { FocusState::Scanning });
         }
@@ -311,7 +286,6 @@ impl FocusService {
     }
 }
 
-/// What the service says about a frame.
 #[derive(Clone, Copy)]
 struct Sharpness {
     /// 1 searching, 2 sharp, 3 nothing sharp was found.
@@ -324,12 +298,11 @@ struct Sharpness {
     lux: f32,
 }
 
-/// Whether the subject is too close for the lens. These are the rules by which Samsung's camera offers its
-/// macro lens, found in its library by reverse engineering.
+/// The rules by which Samsung's camera offers its macro lens, found in its library by reverse
+/// engineering.
 #[derive(Default)]
 struct Nearness {
     close: bool,
-    /// Frames in a row for which each rule holds.
     frames: [u32; 4],
     position: i32,
 }
@@ -368,10 +341,8 @@ impl Nearness {
     }
 }
 
-/// Notices that a settled scene changes.
 #[derive(Default)]
 struct Watch {
-    /// Frames since the lens came to rest, and the contrast after some of them.
     age: u32,
     reference: f32,
     changed: u32,
@@ -383,7 +354,6 @@ impl Watch {
     const CHANGE: f32 = 0.4;
     const PATIENCE: u32 = 3;
 
-    /// `contrast` is `None` while there is nothing to watch.
     fn lost(&mut self, contrast: Option<f32>) -> bool {
         let Some(contrast) = contrast else {
             *self = Self::default();
@@ -428,7 +398,6 @@ fn head(sequence: u32, flags: u32, position: i32, shot: &Shot) -> Vec<u8> {
     request
 }
 
-/// The block of this type in the driver's statistics.
 pub(crate) fn block(statistics: &[u8], wanted: u16) -> Option<&[u8]> {
     let mut rest = statistics.get(8..)?;
     loop {
@@ -441,11 +410,8 @@ pub(crate) fn block(statistics: &[u8], wanted: u16) -> Option<&[u8]> {
     }
 }
 
-/// The contrast block of the statistics in the order that the service wants, and the contrast
-/// relative to the brightness.
 fn contrast(statistics: &[u8]) -> Option<(Vec<u8>, f32)> {
     let records = block(statistics, 0x8006)?.get(16..).filter(|r| r.len() == 32 * WINDOWS)?;
-    // Sums of both directions, their contrast, and the pixels.
     let (mut wide, mut counts, mut seen) = ([[0u64; WINDOWS]; 4], [[0u32; WINDOWS]; 2], 0u32);
     for record in records.chunks_exact(32) {
         let w = [0, 8, 16, 24].map(|at| Fields(record).wide(at));
@@ -470,7 +436,6 @@ fn contrast(statistics: &[u8]) -> Option<(Vec<u8>, f32)> {
     Some((out, sum(&wide[2]) / sum(&wide[0]).max(1.0)))
 }
 
-/// Write a phase image with 16 bits for each pixel. The rest of the file stays zero.
 fn unpack(frame: &PhaseFrame, file: &File) -> io::Result<()> {
     /// Lines at a time, so that all of it stays in the processor's cache.
     const LINES: usize = 16;
@@ -499,8 +464,8 @@ fn unpack_line(line: &[u8], out: &mut [u8]) {
     }
 }
 
-/// The same for as many groups as possible, eight pixels at a time. The plain loop needs half of
-/// a frame's time on the phone's small cores. Returns how many groups are done.
+/// Eight pixels at a time. The plain loop needs half of a frame's time on the phone's small cores.
+/// Returns how many groups are done.
 #[cfg(target_arch = "aarch64")]
 fn unpack_quickly(line: &[u8], out: &mut [u8]) -> usize {
     use std::arch::aarch64::*;
@@ -509,7 +474,6 @@ fn unpack_quickly(line: &[u8], out: &mut [u8]) -> usize {
     const LOW: [u8; 16] = [4, 255, 4, 255, 4, 255, 4, 255, 9, 255, 9, 255, 9, 255, 9, 255];
     const SHIFT: [i16; 8] = [0, -2, -4, -6, 0, -2, -4, -6];
     let mut done = 0;
-    // 16 bytes are read for the 10 that are used.
     for (input, out) in line.windows(16).step_by(10).zip(out.chunks_exact_mut(16)) {
         // SAFETY: every aarch64 processor has NEON. `input`, `out` and the constants have the 16
         // bytes that are read or written, and these loads and stores need no alignment.
@@ -531,7 +495,6 @@ fn unpack_quickly(_: &[u8], _: &mut [u8]) -> usize {
     0
 }
 
-/// The greeting, and the file that comes with its first byte.
 fn greeting(socket: &mut UnixStream) -> io::Result<([u8; GREETING], Option<File>)> {
     let mut data = [0; GREETING];
     // Aligned for `cmsghdr`, and room for one descriptor.
@@ -590,7 +553,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// Contrast statistics whose windows come in reverse.
     fn statistics(sharpness: u64) -> Vec<u8> {
         let mut block = [0x8006u32, 816, 25, 0].map(u32::to_le_bytes).concat();
         for i in (0..25u64).rev() {
@@ -627,7 +589,6 @@ pub(crate) mod tests {
             (say(1, 50, 101, 1023, 300.0), None),
             (sharp, Some(30)),
             (say(2, 200, 11, 400, 300.0), None),
-            // The first one only shows where the lens is.
             (say(2, 300, 50, 0, 300.0), Some(31)),
             (say(3, 120, 0, 0, 450.0), Some(15)),
             (failed, None),
@@ -636,7 +597,6 @@ pub(crate) mod tests {
             assert_eq!(turns(&mut nearness, failed), Some(7));
             assert_eq!(turns(&mut nearness, now), frame);
         }
-        // One frame in between starts the count again.
         let mut nearness = Nearness::default();
         (0..30).for_each(|i| nearness.update(if i % 7 == 6 { &sharp } else { &failed }));
         assert!(!nearness.close);
@@ -694,7 +654,6 @@ pub(crate) mod tests {
                 assert_eq!((fields.long(12), fields.long(8)), (lens, flags), "request {i}");
                 assert_eq!((fields.float(16), fields.long(20), fields.long(28)), (250.5, 250, 30));
                 assert_eq!((fields.wide(36), fields.long(52)), (20_000_000, 3468));
-                // The sums of the first window, and the count of the last.
                 assert_eq!((fields.wide(64), fields.wide(64 + 200), fields.long(64 + 900 - 4)), (1000, 2000, 74));
                 if i == 1 {
                     let mut pixels = [0; 8];
@@ -725,7 +684,6 @@ pub(crate) mod tests {
             let got = wait(&mut service);
             assert_eq!((got.lens, got.state), (Some(lens), state));
         }
-        // An app wants to search by itself. Both reach us together, in this order.
         service.trigger();
         service.set_once(true);
         for state in [FocusState::Scanning, FocusState::Focused] {
@@ -741,7 +699,6 @@ pub(crate) mod tests {
         let shared = File::options().read(true).write(true).create(true).truncate(true).open(&path).unwrap();
         shared.set_len(5000).unwrap();
         std::fs::remove_file(&path).unwrap();
-        // Flags of each request, and the answer's code and state.
         let script = [(1u32, 2100u32, 1u32), (0, 9000, 2), (0x10, 2000, 2), (0x20, 2000, 2), (0x30, 2050, 3)];
         let (path, server) = serve("focus-whole", move |mut client| {
             let greeting = [&b"A3H4"[..], &[0, 1995u32].map(u32::to_le_bytes).concat(), &[0; 84]].concat();
@@ -780,7 +737,6 @@ pub(crate) mod tests {
         service.trigger();
         assert_eq!(ask(&mut service, None), (Some(2000), FocusState::Focused));
         service.set_once(true);
-        // Nobody asked yet, so the lens stays.
         assert_eq!(ask(&mut service, None), (None, FocusState::Focused));
         service.trigger();
         assert_eq!(ask(&mut service, None), (Some(2050), FocusState::Failed));

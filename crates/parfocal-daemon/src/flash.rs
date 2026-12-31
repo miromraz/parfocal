@@ -1,5 +1,5 @@
-//! Photos with the phone's flash. The control service decides on the exposure, the colour and the
-//! current. This lights the LED for the frames that it means, and never leaves it on.
+//! Photos with the phone's flash. The control service decides on the exposure and the current. This
+//! lights the LED for the frames that it means, and never leaves it on.
 
 use crate::{
     now_ns,
@@ -26,31 +26,27 @@ const TIMEOUT: &str = "flash_timeout";
 const TORCH: &str = "brightness";
 /// Without the picture after this time, the photo is one without flash.
 const PATIENCE: Duration = Duration::from_secs(10);
-/// So many frames get the exposure of the photo. The LED needs three or four of them.
+/// Frames with the exposure of the photo. The LED needs three or four of them.
 const FRAMES: usize = 30;
 
-/// Whether a photo is taken with flash.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Flash {
     #[default]
     Off,
-    /// If the control service finds too little light.
     Auto,
     On,
 }
 
-/// Where the kernel has the LED of this name.
 pub fn led(name: &str) -> Option<PathBuf> {
     (Path::new(name).file_name()? == name).then(|| Path::new("/sys/class/leds").join(name))
 }
 
-/// Whether we may use all of the LED that a photo needs. This changes nothing.
+/// Does not change the LED.
 pub fn usable(led: &Path) -> bool {
     [STROBE, CURRENT, TIMEOUT, TORCH].iter().all(|name| OpenOptions::new().write(true).open(led.join(name)).is_ok())
 }
 
-/// Switch the LED off when this program starts, because the last one may have been killed while
-/// it was on.
+/// For the start of this program: the last one may have been killed while the LED was on.
 pub fn clear(led: &Path) {
     for name in [STROBE, TORCH] {
         if fs::read_to_string(led.join(name)).is_ok_and(|value| value.trim() != "0") {
@@ -67,8 +63,8 @@ fn write(led: &Path, name: &str, value: u32) -> io::Result<()> {
 
 /// What the LED driver calls this current of the control service, in microamperes.
 fn microamperes(ma: u32) -> u32 {
-    // ponytail: the steps of the only LED chip so far, the SM5714 of the Galaxy A52. Samsung's kernel
-    // has other names for its registers than ours, 1500 mA for our 1350. Another chip needs its own.
+    // The steps of the SM5714 in the Galaxy A52. Samsung's kernel has other names for its registers
+    // than ours, 1500 mA for our 1350. Another chip needs its own.
     let step = match ma {
         0..700 => 0,
         700..800 => 1,
@@ -78,11 +74,10 @@ fn microamperes(ma: u32) -> u32 {
     600_000 + 50_000 * step
 }
 
-/// The LED as the kernel shows it, a directory with files. It goes off when this is dropped.
+/// The LED goes off when this is dropped.
 pub(crate) struct Led {
     directory: Option<PathBuf>,
-    /// While it is on. Another thread switches it off if this one hangs in a driver, and ends when this
-    /// is gone.
+    /// Another thread switches the LED off if this one hangs in a driver, and ends when this is gone.
     on: Option<Sender<()>>,
 }
 
@@ -114,8 +109,8 @@ impl Led {
         Ok(())
     }
 
-    /// Less light for a longer time, as bright as it can. The original asks for 300 mA whatever its
-    /// library says, and its kernel makes the most of that, 225 mA.
+    /// As bright as the torch can. The original asks for 300 mA whatever its library says, and its
+    /// kernel makes 225 mA of that.
     fn torch(&mut self) -> io::Result<()> {
         let led = self.directory()?;
         let level = Self::most(&led, "max_brightness")?;
@@ -123,7 +118,7 @@ impl Led {
         write(&led, TORCH, level)
     }
 
-    /// The main flash. Returns when it is on for certain, in CLOCK_MONOTONIC. The driver ends it.
+    /// Returns when the main flash is on for certain, in CLOCK_MONOTONIC. The driver ends it.
     fn strobe(&mut self, ma: u32, time: Duration) -> io::Result<Range<i64>> {
         let led = self.directory()?;
         let time = (time.as_millis() as u32 * 1000).min(Self::most(&led, "max_flash_timeout")?);
@@ -156,11 +151,8 @@ impl Drop for Led {
     }
 }
 
-/// A photo with flash that somebody waits for.
 pub(crate) struct Lighting {
-    /// Until the photo waits for its frame.
     wanted: Option<Reply>,
-    /// All pixels, if the flash is not needed.
     full: bool,
     always: bool,
     pub since: Instant,
@@ -170,7 +162,7 @@ pub(crate) struct Lighting {
 enum Step {
     /// The control service has not heard of it.
     Asked,
-    /// It looks at the light of the LED.
+    /// The service looks at the light of the LED.
     Settling {
         /// Frames from which on the LED is on or off.
         changes: VecDeque<(u32, bool)>,
@@ -192,24 +184,21 @@ impl Lighting {
         Self { wanted: Some(reply), full, always: flash == Flash::On, since: Instant::now(), step: Step::Asked }
     }
 
-    /// Whether it has changed anything.
     pub fn began(&self) -> bool {
         !matches!(self.step, Step::Asked)
     }
 
-    /// Whether the photo waits for the main flash.
     pub fn shines(&self) -> bool {
         matches!(self.step, Step::Main { .. })
     }
 
-    /// For a photo without flash, and whether it should have all pixels. `Photos` can have it already.
+    /// For a photo without flash, and whether it should have all pixels.
     pub fn give_up(self) -> Option<(Reply, bool)> {
         self.wanted.zip(Some(self.full))
     }
 
     /// Call it with the number of each complete frame after the sensor has its new settings, and
-    /// without one from time to time. `false` means that the light is enough without flash. After an
-    /// error, too, the photo has to be one without flash.
+    /// without one from time to time. After `false` or an error, take the photo without flash.
     pub fn advance(
         &mut self,
         led: &mut Led,
@@ -243,7 +232,6 @@ impl Lighting {
                         self.step = Step::Main { ma: lamp.ma, until: None };
                         return Ok(true);
                     }
-                    // A decision without a frame changes nothing.
                     if decision.frame > 0 {
                         changes.push_back((decision.frame, lamp.ma > 0 && lamp.state != COMPLETE));
                     }
@@ -293,7 +281,6 @@ mod tests {
 
     #[test]
     fn currents_are_those_of_the_original() {
-        // The register of Samsung's driver counts from 0 to 15, and the one here is the same.
         let steps = [(100, 0), (699, 0), (700, 1), (800, 2), (900, 3), (949, 3), (1000, 5), (1500, 15)];
         for (ma, step) in steps {
             assert_eq!(microamperes(ma), 600_000 + step * 50_000, "{ma}");
@@ -306,11 +293,9 @@ mod tests {
         fs::create_dir(&led).unwrap();
         let light = || [STROBE, TORCH].map(|name| fs::read_to_string(led.join(name)).unwrap().trim().to_string());
         let on = || [STROBE, TORCH].iter().for_each(|name| fs::write(led.join(name), "1\n").unwrap());
-        // From a program that was killed.
         on();
         clear(&led);
         assert_eq!(light(), ["0", "0"]);
-        // This one hangs in a driver.
         let mut hangs = Led::new(Some(led.clone()));
         hangs.guard(&led, Duration::from_millis(50)).unwrap();
         on();
@@ -321,7 +306,6 @@ mod tests {
             assert!(begin.elapsed() < Duration::from_secs(5));
             thread::sleep(Duration::from_millis(5));
         }
-        // No thread switches off what is not ours any more.
         let mut led_only = Led::new(Some(led.clone()));
         led_only.guard(&led, Duration::from_millis(50)).unwrap();
         led_only.off();

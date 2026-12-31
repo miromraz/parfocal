@@ -132,7 +132,6 @@ struct Update {
     failures: Vec<(u64, String)>,
 }
 
-/// The end of the connection owned by the camera thread.
 pub struct Bus {
     wake: UnixDatagram,
     commands: Receiver<Command>,
@@ -191,7 +190,6 @@ impl Bus {
                 }
                 thread::sleep(delay);
                 delay = (delay * 2).min(Duration::from_secs(30));
-                // A fresh queue puts the new snapshot after all accepted writes.
                 let (tx, next) = mpsc::sync_channel(1);
                 if requests.commands.send(Command::Reconnect(tx)).is_err() {
                     return;
@@ -282,13 +280,12 @@ impl Bus {
                     self.last = Snapshot::default();
                     self.pending = None;
                 }
-                _ => {} // The camera was replaced.
+                _ => {}
             }
         }
         previous != self.preferred
     }
 
-    /// Drain requests before PipeWire can start a camera.
     pub fn dispatch(&mut self, daemon: &mut Daemon<SoftIspCamera>, frontend: &PipeWireFrontend) {
         let changed = self.apply(daemon);
         if !changed && self.preferred.is_none() {
@@ -306,7 +303,6 @@ impl Bus {
         }
     }
 
-    /// Report a terminal failure even if the camera never became active.
     pub fn failed(&mut self, id: &str, reason: &str) {
         if let Some(camera) = self.last.cameras.iter().find(|c| c.description.id == id) {
             let update = self.pending.get_or_insert_with(|| Update { snapshot: self.last.clone(), failures: vec![] });
@@ -391,7 +387,6 @@ fn serve(builder: Builder<'_>, manager: Manager, updates: &Receiver<Update>) -> 
         .replace_existing_names(false)
         .method_timeout(RETRY)
         .name(Manager::name().to_string())?;
-    // zbus runs its own executor for requests while we wait for new readings.
     let connection = async_io::block_on(builder.build())?;
     let proxy = async_io::block_on(fdo::DBusProxy::new(&connection))?;
     let mut published = Snapshot::default();

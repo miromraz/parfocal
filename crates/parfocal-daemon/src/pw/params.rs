@@ -39,8 +39,8 @@ impl Choice {
         self.pixel().ok() == Some(SPA_VIDEO_FORMAT_NV12)
     }
 
-    /// Blocks of a buffer. Clients that map it get one for each plane. Those that hand the DMA
-    /// buffer on get both planes in one, because hardware video encoders take only that.
+    /// Clients that map a buffer get a block for each plane. Those that hand the DMA buffer on get
+    /// both in one, because hardware video encoders take only that.
     pub fn planes(self) -> u32 {
         if self.nv12() && !self.dma {
             2
@@ -159,8 +159,8 @@ pub(super) fn pods(bytes: &[Vec<u8>]) -> io::Result<Vec<&Pod>> {
     bytes.iter().map(|b| Pod::from_bytes(b).ok_or_else(invalid)).collect()
 }
 
-/// Whether clients can map pictures of this mode. Only video encoders get enlarged ones: apps
-/// would take the largest size for photos, although a smaller one shows more.
+/// Only video encoders get enlarged pictures: apps would take the largest size for photos, although
+/// a smaller one shows more.
 fn maps(camera: &CameraDescription, mode: Mode) -> bool {
     camera.mappable && mode.format.width <= camera.area.0 && mode.format.height <= camera.area.1
 }

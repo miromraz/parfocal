@@ -1,5 +1,4 @@
-//! One camera from sensor to finished picture: CAMSS, the 3A loop and the GPU. The GPU
-//! develops raw frames, or only converts what a hardware image processor made of them.
+//! One camera from sensor to finished picture: CAMSS, the 3A loop and the GPU.
 
 use crate::{
     flash::{Flash, Led, Lighting},
@@ -38,9 +37,9 @@ use std::{
 };
 
 const CAPTURE_BUFFERS: u32 = 4;
-/// For recordings. A photo beside one keeps the image processors busy for longer than a frame.
+/// A photo beside a recording keeps the image processors busy for longer than a frame.
 const RECORDER_BUFFERS: u32 = 6;
-/// For slow motion. At 240 frames per second they last 67 ms.
+/// At 240 frames per second they last 67 ms.
 const SLOW_BUFFERS: u32 = 16;
 /// Two in the ISP, one on screen, and the rest for apps that hold on to frames.
 const OUTPUT_BUFFERS: u32 = 8;
@@ -49,25 +48,18 @@ const OUTPUT_BUFFERS: u32 = 8;
 const MORE_BUFFERS: u32 = 16;
 /// In the dark, frames may take this long.
 const SLOW_FRAME_NS: f64 = 1e9 / 15.0;
-/// By hand, a photo can be exposed for longer than the stream's frames, which then have more gain instead. This
-/// is the most for those, in microseconds, as in Samsung's camera.
+/// The longest exposure by hand for the stream's frames in microseconds, as in Samsung's camera.
 const BY_HAND_US: f64 = 100_000.0;
-/// And this for photos.
 pub(crate) const PHOTO_US: u32 = 10_000_000;
-/// 1080p in the steps of 16 lines that video encoders work in. Recorders ask for it, and
-/// they need a steady frame rate.
+/// 1080p in the steps of 16 lines that video encoders work in.
 const VIDEO: (u32, u32) = (1920, 1088);
-/// The same for 2160p.
 const UHD: (u32, u32) = (3840, 2176);
-/// The same for 720p.
 const HD: (u32, u32) = (1280, 736);
-/// The same for 1440 lines and columns.
 const SQUARE: (u32, u32) = (1536, 1440);
-/// The same for 2400x1080, the shape of a phone's screen.
+/// 2400x1080, the shape of a phone's screen.
 const FULL: (u32, u32) = (2432, 1088);
 /// The one of `WHOLE_WIDTH` with the most around the clip, for steady video while running.
 pub(crate) const STEADIEST: (u32, u32) = (3264, 1840);
-/// So many of the newest pictures are kept.
 const PICTURES: usize = 16;
 /// Larger pictures are photos, unless they have the shape of a video.
 const PREVIEW_COLUMNS: u32 = 2048;
@@ -75,17 +67,14 @@ const PREVIEW_COLUMNS: u32 = 2048;
 const UHD_COLUMNS: u32 = 3264;
 /// The ISP cannot measure less than this.
 const METER: (u32, u32) = (32, 32);
-/// Without a good frame for this long, the stream is restarted.
 const STALLED: Duration = Duration::from_secs(2);
 /// The GPU needs a tenth of this for the largest picture.
 const GPU_STUCK: Duration = Duration::from_secs(1);
-/// Frames in the ISP at once.
 const PROCESSING: usize = 2;
 const RESTARTS: u32 = 3;
-/// Keep a photo's exposure from a control service for this many frames. Without statistics for
-/// the service, our own control has to do it if the stream lasts longer.
+/// Keep a photo's exposure from a control service for this many frames. If the stream lasts longer,
+/// our own control has to do it.
 const PHOTO_FRAMES: u32 = 30;
-/// The tone curve of a control service while another program applies the tones.
 const FLAT: [u32; 128] = {
     let mut curve = [0; 128];
     let mut i = 0;
@@ -98,12 +87,10 @@ const FLAT: [u32; 128] = {
 /// A camera that was just closed can need this long to let go of shared hardware.
 const CLOSING: Duration = Duration::from_millis(2500);
 
-/// Opens the media device when the first camera starts and closes it after the last one.
 pub struct SharedDevice {
     path: PathBuf,
     open: RefCell<Weak<CamssDevice>>,
-    /// The last viewfinder's session, for a photo that follows. Services take one client at a
-    /// time, whatever the camera.
+    /// The last viewfinder's session, for a photo that follows. Services take one client at a time.
     kept: RefCell<Kept>,
 }
 
@@ -122,8 +109,7 @@ impl SharedDevice {
     }
 }
 
-/// The manufacturer's settings for the hardware image processors, if the owner of the phone
-/// has exported them.
+/// The manufacturer's settings, if the owner of the phone has exported them.
 #[derive(Clone, Default)]
 pub struct StockTuning {
     pictures: Option<Arc<[u8]>>,
@@ -139,12 +125,10 @@ pub struct StockTuning {
 }
 
 impl StockTuning {
-    /// They lie beside our tuning file: `NAME.tree`, `NAME-video.tree` for recordings,
-    /// `NAME-video4k.tree` if those are others in 4K, `NAME-video60.tree` for 60 frames per
-    /// second, `NAME-slow.tree` for slow motion, `NAME-videohdr.tree` for recordings with merged exposures,
-    /// `NAME-supersteady.tree` for those that a library steadies most, `NAME-photo.tree`, `NAME-photo-merged.tree` for photos of several frames, and
-    /// `NAME-photo-full.tree` for those with all pixels of a sensor that has four of them for
-    /// each colour filter.
+    /// Files beside our tuning: `NAME.tree`, `NAME-video.tree` for recordings, `NAME-video4k.tree`,
+    /// `NAME-video60.tree`, `NAME-slow.tree` for slow motion, `NAME-videohdr.tree` for merged
+    /// exposures, `NAME-supersteady.tree`, `NAME-photo.tree`, `NAME-photo-merged.tree` for photos of
+    /// several frames, and `NAME-photo-full.tree` for those with all pixels of the sensor.
     pub fn beside(tuning: &Path) -> Self {
         let name = tuning.file_stem().unwrap_or_default().to_string_lossy();
         let read = |what: &str| fs::read(tuning.with_file_name(format!("{name}{what}.tree"))).ok().map(Arc::from);
@@ -162,12 +146,10 @@ impl StockTuning {
         }
     }
 
-    /// Whether recordings can have several exposures, merged by a sensor with these raw sizes.
     pub fn merges(&self, raw: &[(u32, u32)], services: &[ControlService]) -> bool {
         self.hdr.is_some() && services.iter().any(|s| s.hdr && raw.contains(&s.readout))
     }
 
-    /// How the hardware makes pictures of this size, if it can, and the settings for that.
     fn plan(&self, mode: Mode) -> (Option<StreamUse>, Option<Arc<[u8]>>) {
         let size = (mode.format.width, mode.format.height);
         // The image processor has the same program for all these. The GPU makes FULL of its picture.
@@ -196,37 +178,26 @@ pub struct Finished {
     pub buffer: u32,
     pub sequence: u32,
     pub timestamp_ns: i64,
-    /// For a program that applies the tones, only while the picture has none: the exposure in
-    /// milliseconds times the gain of the sensor, the gain of the image processor, and the notes
-    /// of the control service.
+    /// For a program that applies the tones: the exposure in milliseconds times the gain of the sensor,
+    /// the gain of the image processor, and the notes of the control service.
     pub light: Option<[f32; 18]>,
 }
 
-/// What the last finished frame was taken with.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Status {
     pub exposure_us: f64,
-    /// Sensor and ISP together.
     pub gain: f32,
     pub white_balance: [f32; 3],
     pub focus: Option<i32>,
-    /// `None` without automatic focus.
     pub focus_state: Option<FocusState>,
-    /// From a control service.
     pub temperature_k: Option<f32>,
-    /// Android's measure of the light, higher in the dark.
     pub light_index: f32,
-    /// The subject is nearer than the lens can focus, as far as a control service says that.
     pub too_close: bool,
-    /// Faces that each of the last pictures had at least.
     pub face_count: usize,
     pub gpu_ms: Option<f64>,
-    /// The hardware image processor made the picture.
     pub processed: bool,
 }
 
-/// A camera on CAMSS. The hardware processes its pictures where it can, and the software
-/// ISP the others.
 pub struct SoftIspCamera {
     device: Rc<SharedDevice>,
     graph: Arc<MediaGraph>,
@@ -234,40 +205,26 @@ pub struct SoftIspCamera {
     tuning: Option<Tuning>,
     manual: Manual,
     controls: Controls,
-    /// The part to show and the one to focus on that came over D-Bus.
     chosen: (Option<Part>, Option<Part>),
-    /// The largest raw size, which gives the shape of the coordinates in `controls`.
     area: (u32, u32),
-    /// What the last stream found out and its line time, a good start for the next one.
     reached: Option<(Reached, f64)>,
     stopped: Option<Instant>,
-    /// Use the hardware image processor where there is one.
     pub processor: bool,
     pub stock: StockTuning,
-    /// Programs that decide the exposure instead of our own control.
     pub services: Vec<ControlService>,
     /// Our own control makes exposures without bands from lamps at this mains frequency.
     pub mains_hz: Option<u32>,
-    /// The LED for photos, a directory in sysfs.
     pub flash: Option<PathBuf>,
-    /// The last exposure was a choice of an app or the user.
     manual_exposure: bool,
-    /// The last control service could decide one half of the exposure while the other was by hand.
     halves: bool,
-    /// A focus request that came while no control loop was there.
     focus_wanted: bool,
-    /// Keep raw frames for photos.
     photos_wanted: bool,
-    /// What kind of photo the app is set to.
     photo_mode: Wish,
-    /// How many raw frames other programs want at once.
     lending: u32,
-    /// The app wants recordings with merged exposures.
     hdr_wanted: bool,
-    /// The program that applies the tones, until it closes the other end.
     painter: Option<UnixStream>,
-    /// Until when `chosen`, `photos_wanted` and `hdr_wanted` count. PipeWire can end and start a stream while
-    /// it negotiates, and an app does it between two pictures.
+    /// Until when `chosen`, `photos_wanted` and `hdr_wanted` count. PipeWire can end and start a stream
+    /// while it negotiates, and an app does it between two pictures.
     expires: Option<Instant>,
     running: Option<Running>,
     /// Waits for a start that was cancelled, and closes the hardware after it.
@@ -279,30 +236,21 @@ struct Running<C = CamssBackend, I = VulkanIsp> {
     mode: Mode,
     /// `None` while `worker` has them.
     parts: Option<Parts<C, I>>,
-    /// Starts capture. That takes two seconds for sensors with a long register list, and
-    /// other cameras must go on meanwhile.
+    /// Starts capture. That takes two seconds for sensors with a long register list.
     worker: Option<JoinHandle<io::Result<Parts<C, I>>>>,
     cancelled: Arc<AtomicBool>,
     outputs: Vec<DmaBuf>,
-    /// Output buffers that neither the ISP nor a client uses.
     free: VecDeque<u32>,
     /// Frames that no ISP had time for yet. A recording waits for it, a viewfinder skips them.
     waiting: VecDeque<Frame>,
-    /// Frames in the ISP, oldest first.
     processing: VecDeque<Submitted>,
     photos: Photos,
-    /// Somebody waits for all pixels.
     all_pixels: Option<Whole>,
-    /// Somebody waits for a photo with flash.
     flash: Option<Lighting>,
     led: Led,
-    /// Buffers for raw frames that were asked for.
     raws: u32,
-    /// Merged exposures were asked for. The stream can do without them after an error.
     hdr: bool,
-    /// How the last finished frame was taken.
     used: Option<Processing>,
-    /// The newest ones, oldest first.
     pictures: VecDeque<Picture>,
     last_frame: Instant,
     restarts: u32,
@@ -330,24 +278,18 @@ struct Parts<C, I> {
     session: Option<Session>,
 }
 
-/// What `capture` found out about the stream it started.
 struct Started {
     control: ControlLoop,
     line_ns: f64,
-    /// The hardware processes the pictures.
     processed: bool,
-    /// Width and height of the readout.
     raw: (u32, u32),
     aim: Aim,
-    /// Bytes of a complete frame.
     size: u32,
 }
 
-/// The part of the readout to show, and the part to measure instead of all that.
 type Aim = (Rect, Option<Rect>);
 
 impl SoftIspCamera {
-    /// `area` is the largest raw size.
     pub fn new(
         device: Rc<SharedDevice>,
         graph: Arc<MediaGraph>,
@@ -401,8 +343,6 @@ impl SoftIspCamera {
         Manual { flat: self.painter.is_some(), ..merge(self.manual, self.controls(), self.halves) }
     }
 
-    /// Give the picture no tones, for a program that applies its own. What it needs for that
-    /// goes through this socket for each frame.
     pub fn leave_tones(&mut self, to: UnixStream) {
         self.painter = Some(to);
         self.set_manual(self.manual);
@@ -411,7 +351,6 @@ impl SoftIspCamera {
     fn tell_painter(&mut self, finished: &[Finished]) {
         let Some(painter) = &mut self.painter else { return };
         let gone = matches!(painter.read(&mut [0]), Ok(0));
-        // One that does not read for seconds has no use for this either.
         let told = finished.iter().filter_map(|f| Some((f.sequence, f.light?))).try_for_each(|(sequence, light)| {
             painter.write_all(&[&sequence.to_le_bytes()[..], &light.map(f32::to_le_bytes).concat()].concat())
         });
@@ -421,13 +360,11 @@ impl SoftIspCamera {
         }
     }
 
-    /// An app that uses D-Bus has no way to tell PipeWire the same.
     fn controls(&self) -> Controls {
         let (crop, window) = self.chosen;
         Controls { crop: crop.or(self.controls.crop), window: window.or(self.controls.window), ..self.controls }
     }
 
-    /// Show this part of the picture, or with `None` what the app asks for.
     pub fn show(&mut self, part: Option<Part>) {
         self.forget();
         self.chosen.0 = part;
@@ -436,7 +373,6 @@ impl SoftIspCamera {
         }
     }
 
-    /// Focus on this part of the picture and measure the light there.
     pub fn focus_on(&mut self, part: Option<Part>) {
         self.forget();
         self.chosen.1 = part;
@@ -445,7 +381,6 @@ impl SoftIspCamera {
         self.trigger_focus();
     }
 
-    /// `None` until the first frame after each start.
     pub fn status(&self) -> Option<Status> {
         let r = self.running.as_ref()?;
         let (Parts { isp, started, session, .. }, used) = (r.parts.as_ref()?, r.used?);
@@ -465,7 +400,6 @@ impl SoftIspCamera {
         })
     }
 
-    /// The newest ones.
     pub fn pictures(&self) -> Vec<Picture> {
         self.running.iter().flat_map(|r| &r.pictures).copied().collect()
     }
@@ -486,8 +420,6 @@ impl SoftIspCamera {
         }
     }
 
-    /// Choose the kind of photos, and get raw frames for them beside the stream, or beside the
-    /// next one. `lending` is how many of them [`Self::lend_raws`] should have ready.
     pub fn prepare_photos(&mut self, mode: Wish, lending: u32) -> io::Result<()> {
         self.forget();
         (self.photo_mode, self.lending) = (mode, lending);
@@ -502,15 +434,13 @@ impl SoftIspCamera {
         self.suit()
     }
 
-    /// Let the sensor merge several exposures while the stream has a size for recordings that it can do
-    /// that for. A stream that runs starts over for it.
     pub fn prepare_video(&mut self, hdr: bool) -> io::Result<()> {
         self.forget();
         self.hdr_wanted = hdr;
         self.suit()
     }
 
-    /// Before a new wish and before each start: those of an app that is gone end. The others stay.
+    /// Before a new wish and before each start: those of an app that is gone end.
     fn forget(&mut self) {
         if self.expires.take().is_some_and(|at| at < Instant::now()) {
             (self.chosen, self.photos_wanted, self.photo_mode) = ((None, None), false, Wish::default());
@@ -518,9 +448,7 @@ impl SoftIspCamera {
         }
     }
 
-    /// Start over if the stream does not have what was asked for.
     fn suit(&mut self) -> io::Result<()> {
-        // While a start goes on, `process` does this after it.
         let other = |r: &Running| r.raws != self.raws(r.mode) || r.hdr != self.merges(r.mode);
         if self.running.as_ref().is_some_and(|r| r.parts.is_some() && other(r)) {
             self.restart()?;
@@ -528,14 +456,12 @@ impl SoftIspCamera {
         Ok(())
     }
 
-    /// Whether to let the sensor merge exposures for these pictures.
     fn merges(&self, mode: Mode) -> bool {
         let size = (mode.format.width, mode.format.height);
         let there = || self.services.iter().any(|s| s.hdr && s.exposure.exists());
         self.hdr_wanted && [VIDEO, HD, SQUARE].contains(&size) && !fast(mode) && self.stock.hdr.is_some() && there()
     }
 
-    /// How many buffers for raw frames the stream should have.
     fn raws(&self, mode: Mode) -> u32 {
         // The stream goes on with five while a program has the others.
         let lending = if self.lending > 0 { self.lending + 5 } else { 0 };
@@ -547,8 +473,6 @@ impl SoftIspCamera {
         }
     }
 
-    /// Lend up to `count` of the newest raw frames to a program that makes photos of its own.
-    /// `prepare_photos` has to come first.
     pub fn lend_raws(&mut self, count: u32, reply: RawReply) {
         match &mut self.running {
             Some(r) if r.raws > 0 => r.photos.lend(count as usize, reply),
@@ -556,7 +480,7 @@ impl SoftIspCamera {
         }
     }
 
-    /// Take the next frames with these exposures in microseconds and gains. [`Self::lend_raws`] gives them.
+    /// In microseconds and gains. [`Self::lend_raws`] gives the frames.
     pub fn expose_raws(&mut self, frames: &[(f64, f64)]) -> io::Result<()> {
         let r = self.running.as_mut().filter(|r| r.raws > 0);
         let r = r.ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "no raw frames beside this stream"))?;
@@ -575,8 +499,8 @@ impl SoftIspCamera {
         Ok(())
     }
 
-    /// Take a photo of this moment. The stream goes on, or for all pixels pauses for two seconds.
-    /// With flash, it shows the moment about three seconds later. A burst has none.
+    /// The stream goes on, or for all pixels pauses for two seconds. A photo with flash shows the
+    /// moment about three seconds later. A burst has none.
     pub fn take_photo(&mut self, order: Order, flash: Flash, reply: Reply) {
         let no = |why: &str| Err(io::Error::new(io::ErrorKind::Unsupported, why));
         let Some(r) = &mut self.running else { return reply(no("no stream runs")) };
@@ -594,7 +518,6 @@ impl SoftIspCamera {
                 return reply(no("no tuning for photos with all pixels"));
             }
             if flash == Flash::Off {
-                // `process` goes on when it knows the light.
                 r.all_pixels = Some(Whole::Photo(reply));
                 return;
             }
@@ -606,16 +529,14 @@ impl SoftIspCamera {
         } else {
             r.photos.ask(reply, false, r.faces());
         }
-        // Without the frames, this photo comes after a restart.
         if let Err(e) = self.keep_raws() {
             eprintln!("{}: {e}", self.camera.id);
         }
     }
 
-    /// Take a raw frame with all pixels, in any light. The stream pauses for two seconds.
+    /// With all pixels, in any light. The stream pauses for two seconds.
     pub fn take_raw(&mut self, reply: FrameReply) {
         let no = |why: &str| Err(io::Error::new(io::ErrorKind::Unsupported, why));
-        // The tuning is only for sensors that have such a mode.
         let r = self.running.as_mut().filter(|r| self.stock.all_pixels.is_some() && !fast(r.mode));
         let Some(r) = r else { return reply(no("no stream with all pixels beside it")) };
         if r.all_pixels.is_some() || r.flash.is_some() || r.photos.busy() {
@@ -624,15 +545,13 @@ impl SoftIspCamera {
         r.all_pixels = Some(Whole::Raw(reply));
     }
 
-    /// Wait for any of these to become readable, then call `process`.
     pub fn poll_fds(&self) -> impl Iterator<Item = BorrowedFd<'_>> {
         let parts = self.running.iter().flat_map(|r| &r.parts);
         parts.flat_map(|p| p.capture.poll_fds().into_iter().chain(p.isp.poll_fd()))
     }
 
-    /// Move frames along. Also call it without events, every few hundredths of a second,
-    /// because a finished start and a stalled sensor cause none. After an error the stream
-    /// has to be stopped.
+    /// Also call it without events, every few hundredths of a second.
+    /// After an error the stream has to be stopped.
     pub fn process(&mut self) -> io::Result<Vec<Finished>> {
         let Some(r) = &mut self.running else { return Ok(vec![]) };
         if let Some(worker) = r.worker.take_if(|w| w.is_finished()) {
@@ -662,15 +581,13 @@ impl SoftIspCamera {
         if r.restarts == RESTARTS {
             return Err(failure);
         }
-        // Clients keep their buffers. Only capture starts over, from powered-down hardware.
         eprintln!("{}: {failure}, restarting", self.camera.id);
         r.restarts += 1;
         self.restart()?;
         Ok(finished)
     }
 
-    /// Take the photo with all pixels that somebody waits for, or in little light a normal one
-    /// that gets enlarged, like the original.
+    /// In little light, take a normal photo that gets enlarged, like the original.
     fn take_all_pixels(&mut self) -> io::Result<()> {
         let (controls, area) = (self.controls(), self.area);
         let Some(r) = &mut self.running else { return Ok(()) };
@@ -693,18 +610,14 @@ impl SoftIspCamera {
                 }
             },
         };
-        // This readout can have another shape. The same picture shows both.
         let size = all_pixels_size(area);
         let target = (aim(controls, area, size, r.mode).0, size);
         let faces = r.faces().into_iter().filter_map(|f| moved(f, (started.aim.0, started.raw), target));
         let photo = AllPixels { stock: stock.clone(), alone: r.photos.reserve(), faces: faces.collect(), reply };
-        // The next photo may be a normal one, and this restart gives it raw frames for free.
         self.photos_wanted |= matches!(photo.reply, Whole::Photo(_));
         self.restart_after(Some(photo))
     }
 
-    /// Start capture over with powered-down hardware. Clients keep their buffers and see
-    /// a short pause.
     pub fn restart(&mut self) -> io::Result<()> {
         self.restart_after(None)
     }
@@ -717,7 +630,6 @@ impl SoftIspCamera {
             let _ = r.close();
             return Err(e);
         }
-        // A restart that still runs is as good as another one.
         if let Some(Parts { isp, mut capture, started, session }) = r.parts.take() {
             if let Some(session) = session.filter(|_| photo.is_some()) {
                 *self.device.kept.borrow_mut() = session.keep();
@@ -740,7 +652,6 @@ impl SoftIspCamera {
         Ok(())
     }
 
-    /// Show and measure the part of the readout that the app wants.
     fn aim(&mut self) -> io::Result<()> {
         let controls = self.controls();
         let Some(Running { mode, parts: Some(Parts { isp, started, .. }), .. }) = &mut self.running else {
@@ -752,7 +663,6 @@ impl SoftIspCamera {
         }
         started.aim = aim;
         started.control.view_changed();
-        // A hardware image processor learns it with the next frame.
         if started.processed {
             return Ok(());
         }
@@ -799,8 +709,8 @@ fn services_for(services: &[ControlService], mode: Mode, hdr: bool) -> Vec<Contr
     found
 }
 
-/// The user's settings, and those of the app where the user has none. `halves`: a control service
-/// can see to the time while the gain is by hand, and the other way round.
+/// The user's settings go first. `halves`: a control service can see to the time while the gain is
+/// by hand, and the other way round.
 fn merge(user: Manual, app: Controls, halves: bool) -> Manual {
     let by_user = user.exposure_us.is_some() || user.gain.is_some();
     let (exposure_us, gain) = if by_user { (user.exposure_us, user.gain) } else { (app.exposure_us, app.gain) };
@@ -823,10 +733,8 @@ fn join<T>(worker: JoinHandle<io::Result<T>>) -> io::Result<T> {
     worker.join().unwrap_or_else(|_| Err(io::Error::other("starting the camera panicked")))
 }
 
-/// The manufacturer's tuning for a stream, and the services that decide for it.
 type Guides = (Option<Arc<[u8]>>, Vec<ControlService>);
 
-/// All that a worker needs to start capture.
 struct Job {
     graph: Arc<MediaGraph>,
     camera: Camera,
@@ -836,13 +744,11 @@ struct Job {
     area: (u32, u32),
     reached: Option<(Reached, f64)>,
     mode: Mode,
-    /// Try the hardware image processors first.
     hardware: Option<StreamUse>,
     stock: Option<Arc<[u8]>>,
-    /// Buffers for raw frames beside the pictures.
     raws: u32,
     services: Vec<ControlService>,
-    /// Those and the tuning without merged exposures, while the sensor should merge them.
+    /// Without merged exposures, for when the sensor cannot merge them.
     plain: Option<Guides>,
     mains_hz: Option<u32>,
     kept: Kept,
@@ -850,7 +756,6 @@ struct Job {
 }
 
 impl Job {
-    /// Tell the backend what the next start needs.
     fn prepare(&self, backend: &mut CamssBackend) {
         if let Some(Err(e)) = self.stock.as_ref().map(|data| backend.set_tuning(data)) {
             eprintln!("{}: {e}, going on without it", self.camera.id);
@@ -903,7 +808,6 @@ impl Job {
         }
     }
 
-    /// An error once nobody waits for this start any more.
     fn check(&self) -> io::Result<()> {
         if self.cancelled.load(Ordering::Relaxed) {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "closed while starting"));
@@ -912,27 +816,22 @@ impl Job {
     }
 }
 
-/// Who wants all pixels.
 enum Whole {
     Photo(Reply),
     Raw(FrameReply),
 }
 
-/// A photo with all pixels of the sensor, which needs the hardware of the stream.
 struct AllPixels {
     stock: Arc<[u8]>,
     alone: Arc<()>,
-    /// As parts of the photo.
     faces: Vec<Part>,
     reply: Whole,
 }
 
 impl AllPixels {
-    /// This returns with the hardware free for the next stream. A thread develops the photo.
     fn take(self, job: &Job, backend: &mut CamssBackend) {
         let Self { stock, alone, faces, reply } = self;
         let raw = all_pixels(job, backend, faces);
-        // The next start tries again and reports it.
         let _ = backend.teardown();
         let develop = move || match reply {
             Whole::Photo(reply) => {
@@ -951,12 +850,10 @@ impl AllPixels {
     }
 }
 
-/// `area` is the largest size of the other modes.
 fn all_pixels_size(area: (u32, u32)) -> (u32, u32) {
     (2 * area.0, 2 * area.1)
 }
 
-/// One raw frame with all pixels, in the light that the stream had.
 fn all_pixels(job: &Job, backend: &mut CamssBackend, faces: Vec<Part>) -> io::Result<Raw> {
     let size = all_pixels_size(job.area);
     let mut ready = ready(backend, job, StreamUse::Preview { min_size: size }, true)?;
@@ -996,8 +893,7 @@ fn all_pixels(job: &Job, backend: &mut CamssBackend, faces: Vec<Part>) -> io::Re
         tuning: job.tuning.clone(),
         line_ns: range.line_ns,
         shown: aim(job.controls, job.area, size, job.mode).0,
-        // ponytail: photos with all pixels keep the shading of the tuning until a recording shows what the
-        // original measures for them.
+        // The shading of the tuning, until a recording shows what the original measures for these photos.
         shading: None,
         faces,
         flash: false,
@@ -1005,7 +901,7 @@ fn all_pixels(job: &Job, backend: &mut CamssBackend, faces: Vec<Part>) -> io::Re
 }
 
 /// Recorders ask for these sizes. Larger ones in the shape of a video are the whole readout, for
-/// those that steady the picture. Photos are less wide.
+/// those that steady the picture.
 fn records(mode: Mode) -> bool {
     let size @ (width, height) = (mode.format.width, mode.format.height);
     fast(mode)
@@ -1014,7 +910,6 @@ fn records(mode: Mode) -> bool {
         || width > VIDEO.0 && width * 10 > height * 16
 }
 
-/// More frames than a sensor makes from its whole view.
 fn fast(mode: Mode) -> bool {
     mode.fps.0 > 30 * mode.fps.1
 }
@@ -1024,35 +919,28 @@ fn slow(mode: Mode) -> bool {
     mode.fps.0 > 60 * mode.fps.1
 }
 
-/// Whether an image processor can deliver pictures of this size. Titan 170's lines have
-/// at most 4096 pixels.
+/// Titan 170's lines have at most 4096 pixels.
 fn hardware_fits(mode: Mode) -> bool {
     let (width, height) = (mode.format.width, mode.format.height);
     width <= 4096 && width % 16 == 0 && height % 8 == 0
 }
 
-/// A configured stream before it starts.
 struct Ready {
     config: StreamConfig,
-    /// Width and height of the readout.
     raw: (u32, u32),
     range: SensorRange,
     control: ControlLoop,
-    /// The driver's default.
     digital_gain: Option<i32>,
 }
 
 impl Ready {
-    /// As a control service wants a photo of what its last viewfinder showed.
     fn expose_like_viewfinder(&mut self, job: &Job) {
-        // The session ends here at the latest.
         let Some(mut last) = session::take(&job.kept) else { return };
         if let Err(e) = last.photo(self.range.line_ns, &mut self.control) {
             eprintln!("{}: the control service has no exposure for a photo: {e}", job.camera.id);
         }
     }
 
-    /// Give the sensor its first settings.
     fn write(&mut self, backend: &mut CamssBackend) -> io::Result<()> {
         let initial = self.control.initial();
         // The last program may have left some digital gain. The driver's default is none.
@@ -1064,8 +952,7 @@ impl Ready {
     }
 }
 
-/// `filtered`: the noise filters of the manufacturer's tuning run, on which its plan for the
-/// exposure counts.
+/// `filtered`: the manufacturer's noise filters run, on which its plan for the exposure counts.
 fn ready(backend: &mut CamssBackend, job: &Job, stream: StreamUse, filtered: bool) -> io::Result<Ready> {
     let mode = job.mode;
     let config = backend.configure_streams(&job.graph, &job.camera, stream).map_err(|e| match e {
@@ -1077,7 +964,6 @@ fn ready(backend: &mut CamssBackend, job: &Job, stream: StreamUse, filtered: boo
     let state = backend.sensor_state().map_err(io::Error::other)?;
     let range = sensor_range(&config, &state).ok_or_else(|| io::Error::other("the sensor timing is unknown"))?;
     let frame_ns = 1e9 * f64::from(mode.fps.1) / f64::from(mode.fps.0);
-    // Another mode can have another line time.
     let start = job.reached.map(|(r, line_ns)| {
         let lines = (f64::from(r.exposure.lines) * line_ns / range.line_ns) as u32;
         Reached { exposure: Exposure { lines, ..r.exposure }, ..r }
@@ -1099,7 +985,6 @@ fn ready(backend: &mut CamssBackend, job: &Job, stream: StreamUse, filtered: boo
     Ok(Ready { config, raw, range, control, digital_gain })
 }
 
-/// Configure and start capture, and point the GPU at the new buffers.
 fn capture(
     backend: &mut CamssBackend,
     isp: &mut VulkanIsp,
@@ -1155,13 +1040,11 @@ fn capture(
     for index in 0..count {
         backend.queue_request(index, &FrameControls::default()).map_err(io::Error::other)?;
     }
-    // The slowest step, and it cannot be interrupted.
     job.check()?;
     backend.start().map_err(io::Error::other)?;
     Ok((Started { control, line_ns: range.line_ns, processed, raw, aim, size: bytes }, session))
 }
 
-/// Fractions of full scale.
 /// CLOCK_MONOTONIC, like the times of frames.
 pub fn now_ns() -> i64 {
     let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
@@ -1226,7 +1109,6 @@ fn controls(s: Settings) -> FrameControls {
     }
 }
 
-/// What the drivers made of `asked`.
 fn settings(taken: &FrameControls, asked: Settings) -> Settings {
     Settings {
         vblank: taken.vblank.unwrap_or(asked.vblank),
@@ -1238,7 +1120,6 @@ fn settings(taken: &FrameControls, asked: Settings) -> Settings {
     }
 }
 
-/// The raw size for still pictures.
 pub fn largest(raw: &[(u32, u32)]) -> Option<(u32, u32)> {
     // Larger readouts only add noise and take a third of a second in the ISP.
     const MAX_PIXELS: u32 = 20_000_000;
@@ -1246,9 +1127,6 @@ pub fn largest(raw: &[(u32, u32)]) -> Option<(u32, u32)> {
 }
 
 impl StockTuning {
-    /// Sizes for recordings that need the image processors, for a sensor with these raw sizes and
-    /// services. If the services name sizes, those are all besides 4K. `enlarge`: 4K can come
-    /// from a smaller readout.
     pub fn output_modes(&self, raw: &[(u32, u32)], services: &[ControlService], enlarge: bool) -> Vec<Mode> {
         let least = if enlarge { (UHD_COLUMNS, 0) } else { UHD };
         let uhd = self.video.is_some() && raw.iter().any(|r| r.0 >= least.0 && r.1 >= least.1);
@@ -1269,14 +1147,12 @@ impl StockTuning {
             // GPUs want lines in shared memory to be a multiple of 64 pixels long.
             let whole = output_format(width.next_multiple_of(64), height, NV12).ok();
             let mode = whole.map(|whole| Mode { format: PixelFormat { width, ..whole }, fps: (fps, 1) });
-            // Two readouts can have the same size to offer.
             modes.extend(mode.filter(|mode| !modes.contains(mode)));
         }
         modes
     }
 }
 
-/// Picture sizes to offer for a sensor with these raw sizes, the usual ones first.
 pub fn output_modes(raw: &[(u32, u32)]) -> Vec<Mode> {
     // Every width is a multiple of 64, which GPUs want for lines in shared memory.
     const COMMON: [(u32, u32); 6] = [(1920, 1080), VIDEO, (1280, 720), (1440, 1080), (1280, 960), (640, 480)];
@@ -1292,7 +1168,6 @@ pub fn output_modes(raw: &[(u32, u32)]) -> Vec<Mode> {
         .collect()
 }
 
-/// The largest centred part of an image that has the shape of `target`.
 fn centre(width: u32, height: u32, target: (u32, u32)) -> Rect {
     let (w, h, tw, th) = (u64::from(width), u64::from(height), u64::from(target.0), u64::from(target.1));
     let (cut_w, cut_h) = if w * th > h * tw { (h * tw / th, h) } else { (w, w * th / tw) };
@@ -1300,7 +1175,6 @@ fn centre(width: u32, height: u32, target: (u32, u32)) -> Rect {
     Rect { left: ((width - cut_w) / 2) as i32, top: ((height - cut_h) / 2) as i32, width: cut_w, height: cut_h }
 }
 
-/// `part` of an image, not below `min`, moved as needed to be inside. It grows on all sides.
 fn pixels(part: Part, (width, height): (u32, u32), min: (u32, u32)) -> Rect {
     let span = |start: f64, given: f64, all: u32, min: u32| {
         let length = ((given * f64::from(all)).round() as u32).max(min).min(all) & !1;
@@ -1312,7 +1186,6 @@ fn pixels(part: Part, (width, height): (u32, u32), min: (u32, u32)) -> Rect {
     Rect { left: left as i32, top: top as i32, width, height }
 }
 
-/// `r` moved into `outer`, and cut only if it is larger.
 fn inside(r: Rect, outer: Rect) -> Rect {
     let (width, height) = (r.width.min(outer.width), r.height.min(outer.height));
     Rect {
@@ -1323,7 +1196,6 @@ fn inside(r: Rect, outer: Rect) -> Rect {
     }
 }
 
-/// The part of the raw image that fills an output of size `target`.
 fn view(crop: Option<Part>, raw: (u32, u32), target: (u32, u32)) -> Rect {
     // The ISP enlarges up to 16 times.
     let least = (target.0.div_ceil(15), target.1.div_ceil(15));
@@ -1332,7 +1204,6 @@ fn view(crop: Option<Part>, raw: (u32, u32), target: (u32, u32)) -> Rect {
     Rect { left: part.left + cut.left, top: part.top + cut.top, ..cut }
 }
 
-/// What to show and measure of a readout of size `raw`. `area` is the largest one.
 fn aim(controls: Controls, area: (u32, u32), raw: (u32, u32), mode: Mode) -> Aim {
     let target = (mode.format.width, mode.format.height);
     let shown = view(controls.crop, raw, target);
@@ -1340,9 +1211,8 @@ fn aim(controls: Controls, area: (u32, u32), raw: (u32, u32), mode: Mode) -> Aim
     (shown, controls.window.map(|w| meter(w, (app, area), (shown, raw))))
 }
 
-/// Where to measure in the raw image for a window that an app chose. The app shows `app`, a
-/// part of the largest raw size, and measures its windows there. This readout can have
-/// another shape and show less of the scene, but its part `shown` fills the same picture.
+/// The app shows `app`, a part of the largest raw size, and chose `window` there. This readout can
+/// have another shape, but its part `shown` fills the same picture.
 fn meter(window: Part, (app, area): (Rect, (u32, u32)), (shown, raw): (Rect, (u32, u32))) -> Rect {
     let side = |start: f64, length: f64, area: u32, app: (i32, u32), shown: (i32, u32), raw: u32| {
         let scale = f64::from(shown.1) / f64::from(app.1);
@@ -1354,8 +1224,7 @@ fn meter(window: Part, (app, area): (Rect, (u32, u32)), (shown, raw): (Rect, (u3
     inside(pixels([x, y, w, h], raw, METER), shown)
 }
 
-/// A part of one readout as a part of another one, or `None` if that does not have it. The parts
-/// `from.0` and `to.0` show the same.
+/// `None` if the other readout does not have it. The parts `from.0` and `to.0` show the same.
 fn moved(part: Part, from: (Rect, (u32, u32)), to: (Rect, (u32, u32))) -> Option<Part> {
     let side = |start: f64, length: f64, from: (i32, u32, u32), to: (i32, u32, u32)| {
         let scale = f64::from(to.1) / f64::from(from.1);
@@ -1370,7 +1239,6 @@ fn moved(part: Part, from: (Rect, (u32, u32)), to: (Rect, (u32, u32))) -> Option
 }
 
 impl<C, I> Running<C, I> {
-    /// Those in the newest pictures, as parts of the readout.
     fn faces(&self) -> Vec<Part> {
         let session = self.parts.as_ref().and_then(|p| p.session.as_ref());
         session.map_or(vec![], |s| s.faces().to_vec())
@@ -1382,7 +1250,6 @@ impl<C, I> Running<C, I> {
         STALLED + Duration::from_nanos(longest as u64)
     }
 
-    /// Change the control loop, unless capture still starts and has none.
     fn control(&mut self, change: impl FnOnce(&mut ControlLoop)) {
         if let Some(parts) = &mut self.parts {
             change(&mut parts.started.control);
@@ -1411,13 +1278,11 @@ impl<C: HardwareIspBackend, I: SoftIsp<Error = io::Error> + Send + 'static> Runn
         if let Some(Err(e)) = exchanged {
             let failed = session.take();
             if failed.as_ref().is_some_and(|s| s.decision().merge.is_some()) {
-                // Our own control has only one exposure.
                 return Err(e);
             }
             failed.into_iter().for_each(|s| s.fail(&mut started.control, &e));
         }
-        // Soon, because the sensor's delay counts from the newest frame. Several can wait
-        // here when the caller was busy.
+        // The sensor's delay counts from the newest frame. Several can wait when the caller was busy.
         let captured = capture.captured();
         let newest = captured.map(|(sequence, _)| sequence);
         let since = |start: i64| now_ns().saturating_sub(start).max(0) as f64;
@@ -1491,7 +1356,6 @@ impl<C: HardwareIspBackend, I: SoftIsp<Error = io::Error> + Send + 'static> Runn
         // The viewfinder pauses while a photo needs other exposures.
         let (hidden, good): (Vec<_>, Vec<_>) =
             good.into_iter().partition(|f| started.control.processing(f.sequence).series.is_some());
-        // Skip the oldest frames while the GPU is behind or clients hold every buffer.
         self.waiting.extend(good);
         let room = (PROCESSING - self.processing.len()).min(self.free.len());
         let patience = match self.mode {
@@ -1513,7 +1377,6 @@ impl<C: HardwareIspBackend, I: SoftIsp<Error = io::Error> + Send + 'static> Runn
                 let mut locate = |part| capture.locate(frame.sequence, part).map_err(io::Error::other);
                 let part = locate(started.aim.0)?;
                 isp.set_crop(Some(part))?;
-                // The frame may show less than the app wants by now. Go by what is left of it.
                 let own = capture.shown(frame.sequence).map_err(io::Error::other)?;
                 let all = capture.locate(frame.sequence, own).map_err(io::Error::other)?;
                 let columns = f64::from(own.width) * f64::from(part.width) / f64::from(all.width);
@@ -1540,7 +1403,6 @@ impl<C: HardwareIspBackend, I: SoftIsp<Error = io::Error> + Send + 'static> Runn
         self.collect(finished)
     }
 
-    /// Take finished frames from the ISP.
     fn collect(&mut self, finished: &mut Vec<Finished>) -> io::Result<()> {
         let Some(Parts { isp, capture, started, .. }) = &mut self.parts else { return Ok(()) };
         while let Some(stats) = isp.finish()? {
@@ -1567,7 +1429,6 @@ impl<C: HardwareIspBackend, I: SoftIsp<Error = io::Error> + Send + 'static> Runn
         Ok(())
     }
 
-    /// Wait for the ISP and drop its results.
     fn drain(&mut self) -> io::Result<()> {
         self.led.off();
         match self.flash.take_if(|flash| flash.began()).and_then(Lighting::give_up) {
@@ -1590,7 +1451,6 @@ impl<C: HardwareIspBackend, I: SoftIsp<Error = io::Error> + Send + 'static> Runn
         Ok(())
     }
 
-    /// Close the hardware. Returns what the control loop found out and the line time.
     fn close(self) -> (Option<(Reached, f64)>, io::Result<()>) {
         let Some(Parts { isp, mut capture, started, .. }) = self.parts else { return (None, Ok(())) };
         let stopped = capture.teardown().map_err(io::Error::other);
@@ -1611,7 +1471,6 @@ fn requeue(capture: &mut impl PipelineBackend, frame: &Frame) -> io::Result<()> 
 impl CameraStream for SoftIspCamera {
     fn start(&mut self, mode: Mode) -> io::Result<()> {
         self.stop();
-        // Later, the scene is another one, but the light may be the same.
         if self.stopped.is_some_and(|at| at.elapsed() > SAME_APP) {
             let automatic = self.reached.filter(|_| !self.manual_exposure);
             self.reached = automatic.map(|(r, line_ns)| (r.exposure.into(), line_ns));
@@ -1688,8 +1547,7 @@ impl CameraStream for SoftIspCamera {
         self.manual_exposure = used.exposure_us.is_some() || used.gain.is_some();
         r.cancelled.store(true, Ordering::Relaxed);
         if let Some(worker) = r.worker.take() {
-            // The driver can take two seconds to return. Dropping what the start made
-            // closes the hardware.
+            // The driver can take two seconds to return.
             let wait = move || drop(worker.join());
             self.leaving = thread::Builder::new().name("parfocal-stop".into()).spawn(wait).ok();
             return;
@@ -1783,7 +1641,6 @@ mod tests {
         assert_eq!((unsteady.stride, unsteady.size), (2432, 2432 * 2028));
         let size = (4608, 3456);
         assert_eq!(plan(&all, 4608, 3456), (Some(StreamUse::Photo { size }), all.photos.clone()));
-        // Too large for the image processor, so the GPU has to do it.
         assert_eq!(plan(&StockTuning { photos: None, ..all }, 4608, 3456).0, None);
     }
 
@@ -1828,7 +1685,6 @@ mod tests {
         assert_eq!(chosen(whole, 30), [(whole, None)]);
         assert_eq!(chosen((1440, 1080), 30), [(whole, None), ((4032, 3024), None)]);
         assert_eq!(chosen(VIDEO, 120), [(whole, Some(120))]);
-        // Only recordings that ask for it get the service for merged exposures.
         let merged = ControlService { readout: (3264, 1836), hdr: true, ..service(None, &[]) };
         let services = [&services[..], &[merged]].concat();
         let mode = Mode { format: output_format(VIDEO.0, VIDEO.1, NV12).unwrap(), fps: (30, 1) };
@@ -1848,7 +1704,6 @@ mod tests {
         let frozen = merge(user, app, false);
         assert_eq!((frozen.exposure_us, frozen.gain), (Some(5000), None));
         assert!(frozen.lock_time && frozen.lock_gain);
-        // A service can see to the gain.
         let half = merge(user, app, true);
         assert_eq!((half.exposure_us, half.gain, half.lock_time, half.lock_gain), (Some(5000), None, false, false));
     }
@@ -1861,7 +1716,6 @@ mod tests {
         let twice = view(Some([0.25, 0.25, 0.5, 0.5]), raw, (1920, 1080));
         assert_eq!((twice.width, twice.height), (2312, 1300));
         assert!((twice.left + 1156 - 2312).abs() <= 2 && (twice.top + 650 - 1734).abs() <= 2, "{twice:?}");
-        // Whatever an app asks for, the ISP must accept it.
         for part in [[0.0, 0.0, 1e-9, 1e-9], [0.99, 0.99, 0.5, 0.5], [7.0, 7.0, 9.0, 9.0], [1.0, 0.0, 1e-9, 9.0]] {
             for (w, h) in [(4608, 3456), (1920, 1088), (640, 480)] {
                 let r = view(Some(part), raw, (w, h));
@@ -1894,7 +1748,6 @@ mod tests {
         for zoom in [1.0, 2.0, 10.0] {
             let crop = Some([0.5 - 0.5 / zoom, 0.5 - 0.5 / zoom, 1.0 / zoom, 1.0 / zoom]);
             let (app, shown) = (view(crop, area, target), view(crop, raw, target));
-            // Fractions of the visible picture.
             for (x, y) in [(0.5, 0.5), (0.1, 0.05), (0.8, 0.95)] {
                 let at = |start: i32, length: u32, f: f64| f64::from(start) + f64::from(length) * f;
                 let size = 390.0 / zoom;
@@ -1917,8 +1770,7 @@ mod tests {
     #[test]
     fn a_face_is_at_the_same_place_in_a_photo_with_all_pixels() {
         let (area, all) = ((4624, 3468), (9248, 6936));
-        // A square of 1000 pixels in the middle, and what is left of one at the right edge. The
-        // wide readout is a little too low for 1088 lines, which moves the edges by 14 pixels.
+        // The wide readout is a little too low for 1088 lines, which moves the edges by 14 pixels.
         for (raw, target) in [((4624, 2604), VIDEO), ((4624, 3468), (1440, 1080)), ((4624, 3468), VIDEO)] {
             for zoom in [1.0, 2.0] {
                 let crop = Some([0.5 - 0.5 / zoom, 0.5 - 0.5 / zoom, 1.0 / zoom, 1.0 / zoom]);
@@ -1935,7 +1787,6 @@ mod tests {
                 }
             }
         }
-        // The readout for photos can also be the smaller one.
         let whole = |(width, height)| Rect { left: 0, top: 0, width, height };
         let top = Rect { left: 0, top: 434, ..whole((4624, 2600)) };
         assert_eq!(moved([0.1, 0.0, 0.1, 0.1], (top, area), (whole((4624, 2600)), (4624, 2600))), None);
@@ -1960,19 +1811,15 @@ mod tests {
         fail_queue: bool,
         statistics: VecDeque<FrameStats>,
         captured: Option<(u32, i64)>,
-        /// Digital gains that the image processor was told.
         gains: Vec<f32>,
         raws: Vec<DmaBuf>,
         raws_ready: VecDeque<u32>,
-        /// When the reading of these began, or else their number.
         raw_times: VecDeque<i64>,
         raw_statistics: VecDeque<RawStatistics>,
         raws_given: Vec<u32>,
-        /// Columns of the 1920 that a frame shows, in a picture with as many.
         crop: Option<u32>,
     }
 
-    /// Finishes work only while `works` is set.
     #[derive(Default)]
     struct FakeIsp {
         busy: VecDeque<u32>,
@@ -1982,7 +1829,6 @@ mod tests {
         crop: Option<Rect>,
     }
 
-    /// Dropping the ISP waits for this, like for a GPU that hangs.
     #[derive(Default)]
     struct Hang(Option<mpsc::Receiver<()>>);
 
@@ -2119,7 +1965,6 @@ mod tests {
             None
         }
         fn finish(&mut self) -> io::Result<Option<FrameStats>> {
-            // A black picture, so that the control loop wants more light.
             let stats =
                 |sequence| FrameStats { sequence, luma_histogram: vec![1, 0], mean_rgb: [0.0; 3], sharpness: 0.0 };
             Ok(if self.works { self.busy.pop_front().map(stats) } else { None })
@@ -2191,13 +2036,9 @@ mod tests {
         p.capture.statistics.push_back(black);
         r.advance(None, &mut vec![]).unwrap();
         let p = parts(&mut r);
-        // The second frame has the sensor's new exposure, a third too short for the black
-        // picture. With the old exposure it would be the full factor of four.
         assert_eq!((p.capture.writes.len(), p.capture.gains.len()), (1, 1));
         assert!((p.capture.gains[0] - 1.33).abs() < 0.01, "{:?}", p.capture.gains);
-        // Each picture is cut according to its own frame.
         assert_eq!(p.isp.crop.unwrap().left, 5);
-        // Every frame tells the processor, because it can have been busy.
         p.capture.ready.push_back(6);
         r.advance(None, &mut vec![]).unwrap();
         assert_eq!(parts(&mut r).capture.gains.len(), 2);
@@ -2215,11 +2056,9 @@ mod tests {
         r.advance(None, &mut vec![]).unwrap();
         let raws = rx.recv().unwrap().unwrap();
         assert_eq!(raws.frames.iter().map(|f| f.timestamp_ns).collect::<Vec<_>>(), [3, 4, 5, 6, 7, 8]);
-        // Seven stay beside those, as before.
         parts(&mut r).capture.raws_ready.extend(9..16);
         r.advance(None, &mut vec![]).unwrap();
         assert_eq!(parts(&mut r).capture.raws_given, [0, 1, 2]);
-        // The images alone do not keep the buffers.
         drop(raws.lease);
         r.advance(None, &mut vec![]).unwrap();
         assert_eq!(parts(&mut r).capture.raws_given, [0, 1, 2, 3, 4, 5, 6, 7, 8]);
@@ -2261,7 +2100,6 @@ mod tests {
             decision.light.tones = tones;
             parts(&mut r).started.control.follow(decision);
             let mut finished = vec![];
-            // The first ones were on their way already.
             for _ in 0..6 {
                 parts(&mut r).capture.ready.push_back(frame);
                 r.advance(None, &mut finished).unwrap();
@@ -2289,7 +2127,6 @@ mod tests {
             let tx = tx.clone();
             r.photos.ask_burst(Box::new(move |photo| tx.send(photo.is_err()).unwrap()));
         }
-        // The photos fail without tuning. Their frames come back, and those that wait stay.
         for frame in 2..11 {
             parts(&mut r).capture.raws_ready.push_back(frame);
             r.advance(None, &mut vec![]).unwrap();
@@ -2358,7 +2195,6 @@ mod tests {
         parts(&mut r).capture.ready.push_back(0);
         r.advance(None, &mut vec![]).unwrap();
         r.drain().unwrap_err();
-        // Without its own thread, this would wait for a message that never comes.
         r.close().1.unwrap();
         drop(still_hangs);
     }
@@ -2405,8 +2241,6 @@ mod tests {
         };
         assert_eq!(zoom(false, 1920, 1920), 1.0);
         assert_eq!(zoom(false, 640, 1920), 3.0);
-        // The rest comes from the GPU until the image processor follows, and it cannot give back
-        // what a frame does not have.
         assert_eq!(zoom(true, 960, 1920), 2.0);
         assert_eq!(zoom(true, 960, 960), 2.0);
         assert_eq!(zoom(true, 1920, 960), 2.0);
@@ -2426,8 +2260,8 @@ mod tests {
             assert_eq!(finished.iter().map(|f| f.sequence).collect::<Vec<_>>(), want, "{size:?}");
         }
     }
-    /// The states of a photo with flash: number and current for one frame each. The service stays in
-    /// that of the lens until it hears that the search is over.
+    /// Number and current for one frame each. The service stays in the state of the lens until it hears
+    /// that the search is over.
     const FLASH: [(u32, u32); 13] = [
         (8, 0),
         (1, 0),
@@ -2445,12 +2279,10 @@ mod tests {
     ];
     const PHOTO_LINES: u32 = 2000;
 
-    /// A stream with services that play such states, and files in the place of the LED.
     struct Stage {
         r: Running<FakeCapture, FakeIsp>,
         led: PathBuf,
         photo: mpsc::Receiver<io::Result<crate::Photo>>,
-        /// What the service heard about the flash and the state in which it did.
         heard: Arc<Mutex<Vec<(u32, u32)>>>,
         frame: u32,
         line_ns: f64,
@@ -2466,7 +2298,6 @@ mod tests {
         values.iter().flat_map(|v| v.to_le_bytes()).collect()
     }
 
-    /// `ends`: the service goes away instead of its answer number so.
     fn play_exposure(
         mut client: UnixStream,
         script: Vec<(u32, u32)>,
@@ -2515,7 +2346,6 @@ mod tests {
         }
     }
 
-    /// Sharp, but for three answers after each request to search.
     fn play_focus(mut client: UnixStream) {
         client.write_all(&[&b"A3H4"[..], &words(&[0, 300]), &[0; 84]].concat()).unwrap();
         let (mut name, mut search) = ([0; 4], 0);
@@ -2594,7 +2424,6 @@ mod tests {
             self.photo = rx;
         }
 
-        /// The next frame is complete, and its raw image began to be read at this time.
         fn frame(&mut self, start: i64) {
             let n = self.frame;
             self.frame += 1;
@@ -2605,7 +2434,6 @@ mod tests {
             capture.raw_statistics.push_back(RawStatistics { sequence: n, data: vec![9; 8] });
             self.idle();
             let begin = Instant::now();
-            // The answer comes before the next frame, if there is a service.
             while parts(&mut self.r).session.as_ref().is_some_and(|s| !s.answered()) {
                 assert!(begin.elapsed() < Duration::from_secs(5), "no answer");
                 thread::sleep(Duration::from_micros(100));
@@ -2623,22 +2451,18 @@ mod tests {
             fs::read_to_string(self.led.join(name)).unwrap().trim().parse().unwrap()
         }
 
-        /// The torch and the main flash.
         fn light(&self) -> (u32, u32) {
             (self.file("brightness"), self.file("flash_strobe"))
         }
 
-        /// Whether this frame was exposed for the photo.
         fn series(&mut self, frame: u32) -> bool {
             parts(&mut self.r).started.control.processing(frame).series.is_some()
         }
 
-        /// Frames in no light until somebody makes a photo of them.
         fn finish(&mut self) {
             for _ in 0..20 {
                 self.frame(1);
                 if let Ok(photo) = self.photo.try_recv() {
-                    // Without tuning, that is all that one can have here.
                     assert!(photo.is_err());
                     return;
                 }
@@ -2673,15 +2497,12 @@ mod tests {
             let heard = s.heard.lock().unwrap().clone();
             assert_eq!(heard, [(0, 7), (LENS, 8)], "always, with a lens, and later that it is sharp");
             let (before, after, newest) = strobe.unwrap();
-            // Nobody sees the frames that have a part of the light.
             assert!(!s.series(newest) && s.series(newest + 1) && s.series(newest + 2));
             assert_eq!(s.file("flash_brightness"), 1_350_000);
-            // The frame of the photo is as long as the others here: 3500 lines.
             let time = i64::from(s.file("flash_timeout")) * 1000;
             assert_eq!(time, (4.0 * 3500.0 * s.line_ns) as i64 / 1_000_000 * 1_000_000 + 50_000_000);
             let exposure = (f64::from(PHOTO_LINES) * s.line_ns) as i64;
             let readout = (2.0 * s.line_ns) as i64;
-            // The first line of this one began too early, and the last of that one ends too late.
             for bad in [before + exposure - 1, after + time - readout + 1] {
                 s.frame(bad);
                 assert_eq!(s.light(), (0, 1));
@@ -2691,7 +2512,6 @@ mod tests {
             assert_eq!(s.light(), (0, 0), "off as soon as the photo is there");
             assert!(s.photo.recv_timeout(Duration::from_secs(5)).unwrap().is_err(), "no tuning");
             assert!(s.r.flash.is_none() && s.r.led.is_off());
-            // The stream goes on with its own exposure, and the next photo can come.
             for _ in 0..=delay + 1 {
                 s.frame(1);
             }
@@ -2704,7 +2524,6 @@ mod tests {
 
     #[test]
     fn a_long_photo_by_hand_is_one_frame_and_the_stream_waits_for_it() {
-        // A service with an exposure of 9.5 ms, first with the time alone by hand and then with both.
         for (gain, wanted) in [(None, 1.0), (Some(3.0), 3.0)] {
             let mut s = Stage::new(&format!("long{wanted}"), &[(0, 0)], None, 2);
             let control = &mut parts(&mut s.r).started.control;
@@ -2746,7 +2565,6 @@ mod tests {
         assert!(s.r.led.is_off());
     }
 
-    /// Go on until the main flash is on, or to this frame.
     fn play(s: &mut Stage, frames: u32) {
         s.ask(Flash::On);
         while s.frame < frames && s.light().1 == 0 {
@@ -2756,7 +2574,6 @@ mod tests {
 
     #[test]
     fn a_fault_in_each_state_ends_the_flash() {
-        // The service goes away.
         for ends in 0..FLASH.len() - 1 {
             let mut s = Stage::new(&format!("ends{ends}"), &FLASH, Some(ends), 2);
             play(&mut s, 40);
@@ -2767,7 +2584,6 @@ mod tests {
         let whole = 24;
         let mut lit = 0;
         for frames in 1..=whole {
-            // It takes too long.
             let mut s = Stage::new(&format!("late{frames}"), &FLASH, None, 2);
             play(&mut s, frames);
             lit += u32::from(!s.r.led.is_off());
@@ -2775,14 +2591,12 @@ mod tests {
             s.idle();
             assert_eq!((s.light(), s.r.led.is_off()), ((0, 0), true), "{frames}");
             s.finish();
-            // The stream ends or starts over. The photo stays for the next one.
             let mut s = Stage::new(&format!("stops{frames}"), &FLASH, None, 2);
             play(&mut s, frames);
             s.r.drain().unwrap();
             assert_eq!((s.light(), s.r.led.is_off()), ((0, 0), true), "{frames}");
             s.r.photos.forget_frames();
             assert!(s.r.photos.busy() || s.r.flash.as_ref().is_some_and(|f| !f.began()));
-            // Everything goes, like in a panic.
             let mut s = Stage::new(&format!("gone{frames}"), &FLASH, None, 2);
             play(&mut s, frames);
             s.r = running();
@@ -2804,7 +2618,6 @@ mod tests {
         }
         assert_eq!(s.file("brightness"), 0);
         s.finish();
-        // No frame has all of the light.
         let mut s = Stage::new("dark", &FLASH, None, 2);
         play(&mut s, 40);
         assert_eq!(s.light(), (0, 1));
@@ -2812,13 +2625,11 @@ mod tests {
         s.frame(1);
         assert_eq!((s.light(), s.r.flash.is_none()), ((0, 0), true));
         s.finish();
-        // We may not use the LED.
         let mut s = Stage::new("missing", &FLASH, None, 2);
         fs::remove_file(s.led.join("flash_timeout")).unwrap();
         s.ask(Flash::On);
         s.finish();
         assert!(s.heard.lock().unwrap().is_empty());
-        // The user has set the exposure.
         let mut s = Stage::new("manual", &FLASH, None, 2);
         s.r.control(|c| c.set_manual(Manual { exposure_us: Some(5000), ..Default::default() }));
         s.ask(Flash::On);

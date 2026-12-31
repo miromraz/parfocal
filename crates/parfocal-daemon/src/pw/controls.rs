@@ -1,5 +1,5 @@
-//! Camera settings as properties of the node. Names, values and coordinates are those of
-//! libcamera, because that is what camera apps already know.
+//! Camera settings as properties of the node, with libcamera's names, values and coordinates,
+//! because camera apps know those.
 
 use super::params::{id, object};
 use crate::{CameraDescription, Controls, Part};
@@ -27,7 +27,7 @@ const FOCUS_ONCE: i32 = 1;
 const FOCUS_CONTINUOUS: i32 = 2;
 const TRIGGER_START: i32 = 0;
 
-/// What clients set. `ExposureTime` and `AnalogueGain` only count in manual mode.
+/// `ExposureTime` and `AnalogueGain` only count in manual mode.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct Properties {
     crop: Option<Part>,
@@ -72,8 +72,7 @@ impl Properties {
         }
     }
 
-    /// Take over the properties in `pod`. Returns whether to search the focus now. Unknown
-    /// properties and useless values change nothing.
+    /// Returns whether to search the focus now. Useless values change nothing.
     pub fn update(&mut self, camera: &CameraDescription, pod: &Pod) -> bool {
         let mut trigger = false;
         let Ok((_, Value::Object(props))) = PodDeserializer::deserialize_any_from(pod.as_bytes()) else {
@@ -103,14 +102,13 @@ impl Properties {
     }
 }
 
-/// The first rectangle of a list. Apps with several windows mean the first one most.
+/// Apps with several windows mean the first one most.
 fn part(v: &[i32], (width, height): (u32, u32)) -> Option<Part> {
     let &[x, y, w, h, ..] = v else { return None };
     let part = [(x, width), (y, height), (w, width), (h, height)].map(|(v, all)| f64::from(v) / f64::from(all));
     (x >= 0 && y >= 0 && w > 0 && h > 0 && part.iter().all(|p| p.is_finite())).then_some(part)
 }
 
-/// The coordinates of `ScalerCrop` and `AfWindows`, a property of the node.
 pub(super) fn area(camera: &CameraDescription) -> String {
     format!("0,0,{},{}", camera.area.0, camera.area.1)
 }
@@ -192,10 +190,8 @@ mod tests {
         let auto = [(EXPOSURE_MODE, 0), (GAIN_MODE, 0), (METERING, 0), (FOCUS_MODE, 2)];
         set(&mut p, auto.map(|(key, v)| (key, Value::Int(v))).into());
         assert_eq!(p.controls(), Controls::default());
-        // The next lock must not bring the old values back.
         set(&mut p, vec![(EXPOSURE_MODE, Value::Int(1))]);
         assert_eq!(p.controls(), Controls { lock_time: true, ..Default::default() });
-        // The order within one message does not matter.
         set(&mut p, vec![(EXPOSURE_MODE, Value::Int(0)), (GAIN, Value::Float(3.0)), (GAIN_MODE, Value::Int(1))]);
         assert_eq!(p.controls(), Controls { lock_gain: true, gain: Some(3.0), ..Default::default() });
     }

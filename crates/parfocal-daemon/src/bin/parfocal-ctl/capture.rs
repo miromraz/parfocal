@@ -37,7 +37,6 @@ pub struct Found {
     resolved: ResolvedCamera,
 }
 
-/// Find the camera that `--device` names by its id or by its label in any letter case.
 pub fn find(args: &Args) -> Result<Found> {
     let wanted = args.device.as_ref().and_then(|d| d.to_str()).ok_or("--device is not valid text")?;
     let roots = Roots::default();
@@ -47,7 +46,6 @@ pub fn find(args: &Args) -> Result<Found> {
         let graph = match MediaDevice::open(&path).map_err(Into::into).and_then(|m| MediaGraph::read(&roots, &path, &m))
         {
             Ok(graph) => graph,
-            // The camera may be on another device.
             Err(e) => {
                 eprintln!("parfocal-ctl: {}: {e}", path.display());
                 continue;
@@ -67,7 +65,6 @@ pub fn find(args: &Args) -> Result<Found> {
     Err(format!("no camera named {wanted:?}, see `parfocal-ctl list`").into())
 }
 
-/// Configure a camera and get its buffers. The caller queues them and starts it.
 pub fn open(found: &Found, stream: StreamUse, count: u32) -> Result<(CamssBackend, StreamConfig, Vec<DmaBuf>)> {
     let mut backend = CamssBackend::new(CamssDevice::open(&found.path)?);
     let config = backend.configure_streams(&found.graph, &found.camera, stream)?;
@@ -192,7 +189,7 @@ pub fn wait(backend: &mut CamssBackend) -> Result<Frame> {
     }
 }
 
-/// Mean of each position in the 2x2 pattern, from every 16th pair of lines.
+/// Per position in the 2x2 pattern, from every 16th pair of lines.
 pub fn means(raw: &dng::Raw) -> [f64; 4] {
     let (mut sums, mut lines) = ([0u64; 4], 0u64);
     for pair in raw.data.chunks_exact(raw.stride as usize * 2).step_by(16) {

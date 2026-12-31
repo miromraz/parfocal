@@ -31,7 +31,6 @@ fn register(daemon: &mut Daemon<SoftIspCamera>, id: &str) {
     use parfocal_v4l2::{DeviceInfo, RawTopology};
 
     let info = DeviceInfo { driver: "test".into(), model: String::new(), bus_info: String::new(), media_version: 0 };
-    // Use the sysfs entry for /dev/null as the bridge. No device is opened.
     let graph = MediaGraph::build(&Roots::default(), (1, 3), info, RawTopology::default().parse().unwrap()).unwrap();
     let camera = Camera { id: id.into(), sensor: 1, csiphy: None, lens: None, flash: None };
     let stream = SoftIspCamera::new(crate::SharedDevice::new("unused".into()), Arc::new(graph), camera, None, (0, 0));
@@ -79,7 +78,6 @@ async fn exercise(address: &str) -> zbus::Result<()> {
     let mut bus = Bus::spawn(move || Builder::address(addr.as_str()), None).unwrap();
     bus.publish(&mut daemon, std::iter::once(&fake));
     let client = Builder::address(address)?.build().await?;
-    // Avoid activating an installed daemon while our fake server starts.
     let dbus = fdo::DBusProxy::new(&client).await?;
     while !dbus.name_has_owner(service.try_into()?).await? {
         Timer::after(Duration::from_millis(10)).await;
@@ -176,7 +174,6 @@ async fn exercise(address: &str) -> zbus::Result<()> {
     assert!(!bool::try_from(&changed["Active"])?);
     let mut removed = objects.receive_interfaces_removed().await?;
     let mut added = objects.receive_interfaces_added().await?;
-    // Hold the only slot across removal and the next scan.
     let (tx, rx) = mpsc::sync_channel(1);
     let live = std::mem::replace(&mut bus.updates, tx);
     bus.updates.send(Default::default()).unwrap();
@@ -201,7 +198,6 @@ async fn exercise(address: &str) -> zbus::Result<()> {
     let saved = daemon.camera(&fake.id).unwrap().manual();
     assert_eq!(saved.exposure_us, Some(1234));
 
-    // A same-scan rebind can inherit manual settings from the previous stream.
     daemon.unregister(&fake.id);
     register(&mut daemon, &fake.id);
     daemon.camera(&fake.id).unwrap().set_manual(saved);
@@ -278,7 +274,6 @@ async fn recover() -> zbus::Result<()> {
         assert_eq!(std::fs::read_to_string(&brightness).unwrap(), "1\n");
         bus.apply(&mut daemon);
         drop(server.take());
-        // No camera events during this outage.
         while std::fs::read_to_string(&brightness).unwrap() != "0\n" {
             Timer::after(Duration::from_millis(20)).await;
         }

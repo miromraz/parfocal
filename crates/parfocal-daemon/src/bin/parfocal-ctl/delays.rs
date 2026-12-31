@@ -1,5 +1,5 @@
-//! `parfocal-ctl measure-delays`: how many frames a sensor needs to apply a setting. They count
-//! from the frame that the sensor sends when the setting arrives.
+//! `parfocal-ctl measure-delays`: how many frames a sensor needs to apply a setting, counted from
+//! the frame that it sends when the setting arrives.
 
 use crate::{
     capture::{find, means, open, wait},
@@ -12,7 +12,6 @@ use parfocal_pipeline::{
 use parfocal_v4l2::DmaBuf;
 use std::io::Write;
 
-/// Frames per level. Longer than any plausible delay.
 const HOLD: usize = 12;
 const STEPS: usize = 8;
 
@@ -21,7 +20,6 @@ pub fn run(out: &mut impl Write, args: &Args) -> Result<bool> {
     let found = find(args)?;
     let (mut backend, config, buffers) = open(&found, StreamUse::Preview { min_size: (1280, 720) }, 6)?;
     let state = backend.sensor_state()?;
-    // As bright as the frame rate allows, to work in a dim room too.
     let (long, high) = (state.exposure_lines.max, state.analogue_gain.max);
     let base = FrameControls { exposure_lines: Some(long), analogue_gain: Some(high), ..Default::default() };
     for index in 0..buffers.len() {
@@ -57,15 +55,11 @@ struct Stream<'a> {
     backend: &'a mut CamssBackend,
     config: &'a StreamConfig,
     buffers: &'a [DmaBuf],
-    /// Sequence number of the last frame.
     last: Option<u32>,
-    /// When the last controls had arrived.
     written: i64,
 }
 
 impl Stream<'_> {
-    /// Brightness of the next frame, and when it started. The controls are written as soon as it
-    /// is complete.
     fn next(&mut self, controls: &FrameControls) -> Result<(f64, i64)> {
         let frame = wait(self.backend)?;
         self.backend.set_controls(controls)?;

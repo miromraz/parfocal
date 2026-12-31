@@ -1,9 +1,9 @@
-//! Plays a recorded session to a control service: `replay --ignored --nocapture`. The
-//! recordings are not part of this repository. PARFOCAL_SERVICE is the socket,
-//! PARFOCAL_RECORDING the file with the statistics of all frames, one after the other.
-//! PARFOCAL_DECISIONS is a text file with what the manufacturer's software decided on each:
+//! Plays a recorded session to a control service: `replay --ignored --nocapture`.
+//!
+//! PARFOCAL_SERVICE: the socket. PARFOCAL_RECORDING: the statistics of all frames, one after the
+//! other. PARFOCAL_DECISIONS: a line for each with what the manufacturer's software decided:
 //! exposure in nanoseconds, gain, white balance, colour temperature, light index, settled.
-//! PARFOCAL_FACES is a file with an `A3D3` message to send before each frame.
+//! PARFOCAL_FACES: an `A3D3` message to send before each frame.
 
 use parfocal_3a::{ControlLoop, SensorRange, Tuning};
 use parfocal_daemon::ExposureService;
@@ -29,7 +29,6 @@ const RANGE: SensorRange = SensorRange {
     digital_gain: Some((256, 4095)),
     focus: None,
 };
-/// Frames until the sensor shows new settings.
 const DELAY: u32 = 2;
 
 #[test]
@@ -42,7 +41,6 @@ fn decisions_reach_the_sensor_as_recorded() {
     let mut service = ExposureService::connect(Path::new(&path("PARFOCAL_SERVICE")), false).unwrap();
     let mut control = ControlLoop::new(RANGE, Some(&tuning), (33.3e6, 100e6), None).unwrap();
     control.follow(service.first);
-    // As in a stream, where the first answer comes after the first frame.
     control.frame_done(0, 0.0);
     let faces = std::env::var("PARFOCAL_FACES").ok().map(|file| fs::read(file).unwrap());
     let mut commands = vec![];
@@ -69,7 +67,6 @@ fn decisions_reach_the_sensor_as_recorded() {
         commands.push(d);
         control.follow(d);
         control.frame_done(sequence + d.frame - d.sequence - DELAY, 0.0);
-        // Later frames are checked against this decision, the first that shows it included.
         let s = control.applied(d.frame);
         let sensor = [s.exposure_lines, s.gain_code, s.digital_gain.unwrap(), s.vblank + RANGE.height as i32];
         let asked = [d.exposure_lines, d.gain_code, d.digital_gain_code, d.frame_lines].map(|v| v as i32);

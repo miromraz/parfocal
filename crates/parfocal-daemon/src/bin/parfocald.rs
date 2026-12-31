@@ -1,5 +1,5 @@
-//! The camera daemon. It publishes every camera that has a backend as a PipeWire node and
-//! opens the hardware only while an app uses it.
+//! Publishes every camera that has a backend as a PipeWire node, and opens the hardware only while
+//! an app uses it.
 
 use parfocal_3a::Tuning;
 use parfocal_daemon::{
@@ -62,24 +62,19 @@ fn main() -> ExitCode {
 #[derive(PartialEq)]
 struct Published {
     description: CameraDescription,
-    /// Media device, sensor, and the device nodes that this camera can use. They change
-    /// when a driver is loaded again.
     hardware: (PathBuf, Camera, BTreeMap<u32, Option<PathBuf>>),
 }
 
-/// How many times to look again after one second when something is missing, because its
-/// driver can still be starting.
+/// Once a second while something is missing, because its driver can still be starting.
 const QUICK_LOOKS: u32 = 5;
-/// After that, look this often. Nothing reports that a login made the devices accessible.
+/// Nothing reports that a login made the devices accessible.
 const SLOW: Duration = Duration::from_secs(10);
 
-/// One owner per media device, also across scans.
 type Devices = HashMap<PathBuf, Rc<SharedDevice>>;
 
 #[derive(Default)]
 struct Scan {
     found: Vec<(Published, SoftIspCamera)>,
-    /// Media devices, or single cameras on them, that could not be read this time.
     unknown: Vec<(PathBuf, Option<String>)>,
     messages: Vec<String>,
 }
@@ -92,7 +87,6 @@ fn find_cameras(profiles: &Profiles, mains_hz: Option<u32>, devices: &mut Device
         let graph = match MediaDevice::open(&path).map_err(Into::into).and_then(|m| MediaGraph::read(&roots, &path, &m))
         {
             Ok(graph) => Arc::new(graph),
-            // A device can disappear between listing and opening.
             Err(e) => {
                 scan.messages.push(format!("{}: {e}", path.display()));
                 scan.unknown.push((path, None));
@@ -105,7 +99,6 @@ fn find_cameras(profiles: &Profiles, mains_hz: Option<u32>, devices: &mut Device
         let device = devices.entry(path.clone()).or_insert_with(|| SharedDevice::new(path.clone()));
         for camera in graph.cameras() {
             let resolved = profiles.resolve(&board, &graph, &camera);
-            // One bad file or sensor must not take the other cameras down.
             let tuning = resolved.tuning.as_ref().and_then(|file| {
                 let text = fs::read_to_string(&file.path).map_err(|e| e.to_string());
                 text.and_then(|t| Tuning::parse(&t).map_err(|e| e.to_string()))
@@ -115,7 +108,6 @@ fn find_cameras(profiles: &Profiles, mains_hz: Option<u32>, devices: &mut Device
             let limits = camss::sizes(&graph, &camera).and_then(|s| Ok((s, camss::gain_codes(&graph, &camera)?)));
             let (sizes, codes) = match limits {
                 Ok(limits) => limits,
-                // The device node can appear after the media device.
                 Err(e) => {
                     scan.messages.push(format!("{}: {e}", camera.id));
                     scan.unknown.push((path.clone(), Some(camera.id)));
@@ -161,7 +153,6 @@ fn find_cameras(profiles: &Profiles, mains_hz: Option<u32>, devices: &mut Device
     Ok(scan)
 }
 
-/// The LED of the phone, for photos with flash.
 fn platform_led(profiles: &Profiles, board: &[String]) -> Option<PathBuf> {
     flash::led(profiles.platform(board)?.flash_led.as_deref()?)
 }
@@ -173,7 +164,6 @@ extern "C" fn stop(_: libc::c_int) {
 }
 
 fn run(data: &std::path::Path, mains_hz: Option<u32>) -> Result<()> {
-    // Let the camera and torch owners clean up on shutdown.
     for signal in [libc::SIGINT, libc::SIGTERM] {
         // SAFETY: the handler only stores to a static atomic.
         if unsafe { libc::signal(signal, stop as *const () as libc::sighandler_t) } == libc::SIG_ERR {
@@ -218,7 +208,6 @@ fn run(data: &std::path::Path, mains_hz: Option<u32>) -> Result<()> {
                 streaming = true;
             }
         }
-        // While streaming, wake up to notice stalled sensors and returned buffers.
         wait(&fds, if streaming { 30 } else { 1000 })?;
 
         #[cfg(feature = "dbus")]
@@ -268,12 +257,10 @@ struct Cameras {
     mains_hz: Option<u32>,
     published: Vec<Published>,
     devices: Devices,
-    /// What the last scan complained about. A repeated scan prints only what is new.
     complaints: HashSet<String>,
 }
 
 impl Cameras {
-    /// Compare the hardware with the published cameras, and add or remove the difference.
     /// Returns false when something is missing that can work later.
     fn update(
         &mut self,
@@ -323,8 +310,8 @@ impl Cameras {
     }
 }
 
-/// Whether a published camera is still there. One that could not be read may only be busy or
-/// half-way through a change next to it, so apps keep it until a scan shows that it is gone.
+/// A camera that could not be read may only be busy, so apps keep it until a scan shows that it
+/// is gone.
 fn stays<'a>(
     old: &Published,
     mut found: impl Iterator<Item = &'a Published>,
@@ -334,7 +321,6 @@ fn stays<'a>(
     found.any(|new| new == old) || unknown.iter().any(|(p, i)| p == path && i.as_ref().is_none_or(|i| i == id))
 }
 
-/// Wait until one of the descriptors is readable or the time is up.
 fn wait(fds: &[RawFd], timeout_ms: i32) -> io::Result<()> {
     let mut list: Vec<_> = fds.iter().map(|&fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 }).collect();
     // SAFETY: the array lives across the call and has the given length.

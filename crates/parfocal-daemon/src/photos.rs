@@ -1,5 +1,5 @@
 //! Photos while a stream runs. Its newest raw frames wait here, so that a photo shows the moment
-//! when somebody asked for it. A thread develops it, and the stream goes on.
+//! when somebody asked for it.
 
 use crate::{shading_service::PhotoShading, stream::isp_settings, Part};
 use parfocal_3a::{light_index, ControlLoop, Decision, FocusState, Processing, Tuning};
@@ -25,63 +25,48 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Buffers for raw frames: a photo takes up to seven of them, and one for the night twelve.
-/// The driver needs some to miss none.
+/// A photo takes up to seven raw frames, and one for the night twelve. The driver needs the rest.
 pub(crate) const RAWS: u32 = 7 + CAPTURING as u32;
 pub(crate) const NIGHT_RAWS: u32 = 12 + CAPTURING as u32;
 const CAPTURING: usize = 3;
 /// Merged photos want this many frames from before the shutter.
 const HELD: usize = 5;
-/// After this time a photo gets made from the frames that are there.
 const PATIENCE: Duration = Duration::from_secs(10);
 /// The original takes every third frame for a burst.
 const EVERY: i32 = 3;
-/// Photos of a burst in the works at once. While the hardware finishes one, it develops the next.
+/// Photos of a burst at once. While the hardware finishes one, it develops the next.
 const WORKERS: usize = 6;
-/// How many photos of a burst can wait for their frames.
 const WAITING: usize = 16;
 /// How many frames later than asked an exposure can show.
 const LATE: u32 = 6;
 
-/// A finished photo with all that the sensor sees.
 #[derive(Debug)]
 pub struct Photo {
     /// Ordinary memory, which programs can read like a file.
     pub picture: OwnedFd,
-    /// Without padding.
     pub format: PixelFormat,
-    /// The part that the stream showed.
     pub shown: Rect,
     pub exposure_us: f64,
     pub gain: f32,
     pub frames: u32,
     pub kind: Kind,
-    /// Android's measure of the light, higher in the dark.
     pub light_index: f32,
-    /// How many times longer the original exposes the shadows than the highlights in this light, 1 without a
-    /// control service that says it.
+    /// How many times longer the original exposes the shadows than the highlights, 1 if unknown.
     pub contrast: f32,
-    /// The scene has more range than one exposure, by the original's rule.
     pub wide: bool,
-    /// Made twice as wide and high after the noise was gone.
     pub enlarged: bool,
-    /// Faces that the stream showed when somebody asked for the photo, as parts of it.
     pub faces: Vec<Part>,
-    /// The phone's lamp lit it.
     pub flash: bool,
     /// Start of the frame, in CLOCK_MONOTONIC.
     pub timestamp_ns: i64,
 }
 
-/// The newest raw frames, for a program that makes photos of its own.
 pub struct RawFrames {
-    /// Oldest first.
     pub frames: Vec<RawFrame>,
     /// The sensor gets the buffers back when every copy of this is closed.
     pub lease: OwnedFd,
 }
 
-/// A frame as the sensor sent it, and what the stream's picture of it was made with.
 pub struct RawFrame {
     /// A DMA-BUF.
     pub buffer: OwnedFd,
@@ -97,7 +82,6 @@ pub struct RawFrame {
     pub focus: Option<FocusState>,
 }
 
-/// For programs.
 pub(crate) fn name_of(state: FocusState) -> &'static str {
     match state {
         FocusState::Scanning => "scanning",
@@ -108,79 +92,61 @@ pub(crate) fn name_of(state: FocusState) -> &'static str {
 
 pub type RawReply = Box<dyn FnOnce(io::Result<RawFrames>) + Send>;
 
-/// Gets one raw frame that belongs to nobody else.
 pub type FrameReply = Box<dyn FnOnce(io::Result<RawFrame>) + Send>;
 
-/// Gets the photo, or why there is none. It runs in some thread and must not wait.
+/// Runs in some thread and must not wait.
 pub type Reply = Box<dyn FnOnce(io::Result<Photo>) + Send>;
 
-/// What somebody wants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Order {
     #[default]
     Normal,
     /// All pixels of a sensor that has four of them for each colour filter. The stream stops for
-    /// it. In little light a normal photo is better, and gets enlarged.
+    /// it. In little light a normal photo gets enlarged.
     Full,
     /// One frame, at least `EVERY` after that of the last order like this. Several can wait.
     Burst,
 }
 
-/// A photo that somebody waits for.
 struct Wanted {
     reply: Reply,
     enlarge: bool,
-    /// As parts of the readout.
     faces: Vec<Part>,
 }
 
-/// Raw frames for a photo, while they come.
 struct Series {
-    /// Without a photo, another program borrows the frames one after the other.
     wanted: Option<Wanted>,
     plan: Plan,
     /// Exposures other than the stream's. The number of a frame says which one it has.
     exposures: Vec<Decision>,
-    /// The exposures that the photo still needs, in the order of the plan.
     missing: VecDeque<Option<u8>>,
     frames: Vec<(Frame, Processing)>,
     since: Instant,
-    /// The newest frame when the exposures were asked for.
     asked: Option<u32>,
-    /// For a photo with flash: when it is on, in CLOCK_MONOTONIC. That is never before `light` was called.
+    /// When the flash is on, in CLOCK_MONOTONIC. That is never before `light` was called.
     lit: Option<Range<i64>>,
 }
 
 #[derive(Default)]
 pub(crate) struct Photos {
     tuning: Option<Arc<[u8]>>,
-    /// For photos of several frames.
     merged: Option<Arc<[u8]>>,
     choice: Option<Choice>,
-    /// What the app is set to.
     pub mode: Wish,
     scene: Option<Scene>,
     wanted: Option<Wanted>,
     series: Option<Series>,
-    /// Somebody else has it while a photo with all pixels is in the works, which needs a lot of
-    /// memory.
+    /// Shared while a photo with all pixels is in the works, which needs a lot of memory.
     alone: Arc<()>,
-    /// Oldest first.
     held: VecDeque<(Frame, Processing)>,
-    /// Photos of a burst that wait for their frames, and the frame of the last one.
     burst: VecDeque<Reply>,
     burst_frame: Option<u32>,
-    /// How many raw frames another program wants to get at once.
     pub hold: usize,
-    /// One that waits for them, and for how many.
     borrower: Option<(usize, RawReply)>,
-    /// Raw frames that other programs have, until they close the other end.
     away: Vec<(UnixStream, Vec<u32>)>,
-    /// Photos in the works, and the raw frames that these threads read.
     workers: Vec<(JoinHandle<()>, Vec<u32>)>,
 }
 
-/// What a stream knows about its frames.
 pub(crate) struct Taken<'a> {
     pub tuning: Option<&'a Tuning>,
     pub line_ns: f64,
@@ -189,7 +155,6 @@ pub(crate) struct Taken<'a> {
 }
 
 impl Photos {
-    /// `tuning` is for photos of one frame, and `merged` for the others.
     pub fn new(tuning: &Option<Arc<[u8]>>, merged: &Option<Arc<[u8]>>, mode: Wish, hold: u32) -> Self {
         let choice = merged.as_ref().map(|data| Choice::new(data)).transpose();
         let choice = choice.inspect_err(|e| eprintln!("photos of one frame only: {e}")).ok().flatten();
@@ -200,12 +165,10 @@ impl Photos {
         self.collects() || !self.burst.is_empty() || !self.workers.is_empty()
     }
 
-    /// Somebody else needs the raw frames or the memory.
     fn collects(&self) -> bool {
         self.wanted.is_some() || self.series.is_some() || Arc::strong_count(&self.alone) > 1
     }
 
-    /// `enlarge`: with twice the width and height. The caller checks `busy`.
     pub fn ask(&mut self, reply: Reply, enlarge: bool, faces: Vec<Part>) {
         self.wanted = Some(Wanted { reply, enlarge, faces });
     }
@@ -225,7 +188,6 @@ impl Photos {
         });
     }
 
-    /// The flash is on for this time.
     pub fn light(&mut self, time: Range<i64>) {
         self.series.iter_mut().for_each(|series| series.lit = Some(time.clone()));
     }
@@ -234,7 +196,7 @@ impl Photos {
         self.series.as_ref().is_some_and(|series| series.lit.is_some())
     }
 
-    /// There is no light, so make the photo without. Frames from before can have had some.
+    /// Make the photo without flash. Frames from before can have had some light.
     pub fn no_light(&mut self, capture: &mut impl HardwareIspBackend) -> io::Result<()> {
         if let Some(series) = self.series.take_if(|series| series.lit.is_some()) {
             self.wanted = series.wanted;
@@ -242,17 +204,14 @@ impl Photos {
         self.held.drain(..).try_for_each(|(frame, _)| capture.give_raw(frame.index)).map_err(io::Error::other)
     }
 
-    /// Whether one more photo of a burst can wait now.
     pub fn burst_fits(&self) -> bool {
         !self.collects() && self.burst.len() < WAITING
     }
 
-    /// The caller checks `burst_fits`.
     pub fn ask_burst(&mut self, reply: Reply) {
         self.burst.push_back(reply);
     }
 
-    /// Lend the newest raw frames to another program.
     pub fn lend(&mut self, count: usize, reply: RawReply) {
         self.borrower = Some((count, reply));
     }
@@ -283,18 +242,15 @@ impl Photos {
         self.series = Some(series).filter(|_| !frames.is_empty());
     }
 
-    /// Whether the frames go to another program one after the other.
     pub fn exposes(&self) -> bool {
         self.series.as_ref().is_some_and(|series| series.wanted.is_none())
     }
 
-    /// As if the photo had been asked for that much earlier.
     #[cfg(test)]
     pub fn age(&mut self, by: Duration) {
         self.series.as_mut().unwrap().since -= by;
     }
 
-    /// This is busy until the result is gone.
     pub fn reserve(&self) -> Arc<()> {
         self.alone.clone()
     }
@@ -310,14 +266,12 @@ impl Photos {
         }
     }
 
-    /// The scene of the newest frame, for the choice of the next photo.
     pub fn look(&mut self, scene: Scene) {
         if self.scene.replace(scene) != Some(scene) {
             self.choice.iter_mut().for_each(|choice| drop(choice.frame(&scene, self.mode)));
         }
     }
 
-    /// `expose` says how to expose photos with these corrections in stops.
     pub fn advance(
         &mut self,
         capture: &mut impl HardwareIspBackend,
@@ -406,7 +360,6 @@ impl Photos {
             ours.set_nonblocking(true)?;
             let frames = newest.into_iter().map(frame).collect::<io::Result<Vec<_>>>()?;
             self.away.push((ours, indices));
-            // Nobody has these if the reply fails, because that closes the other end.
             reply(match frames.is_empty() {
                 true => Err(io::Error::new(io::ErrorKind::ResourceBusy, "no raw frames yet")),
                 false => Ok(RawFrames { frames, lease: theirs.into() }),
@@ -414,12 +367,10 @@ impl Photos {
         }
         let done = |s: &mut Series| s.wanted.is_none() && (s.late() || s.missing.is_empty() && s.frames.is_empty());
         for (frame, _) in self.series.take_if(done).into_iter().flat_map(|series| series.frames) {
-            // The borrower is gone.
             control.series([]);
             capture.give_raw(frame.index).map_err(io::Error::other)?;
         }
         let newest = self.held.back().map(|(frame, _)| frame.sequence).filter(|_| self.workers.len() < WORKERS);
-        // Without a new frame since the last photo, the newest one is older than that.
         let later = |n: u32| self.burst_frame.is_none_or(|last| n.wrapping_sub(last) as i32 >= EVERY);
         if newest.is_some_and(later) {
             if let Some(reply) = self.burst.pop_front() {
@@ -453,7 +404,6 @@ impl Photos {
         wanted.map_or(Ok(()), |wanted| self.develop(wanted, plan, frames, lit.is_some(), &buffers, raw, &taken))
     }
 
-    /// Make a photo of these frames in a thread.
     #[allow(clippy::too_many_arguments)]
     fn develop(
         &mut self,
@@ -488,8 +438,6 @@ impl Photos {
         Ok(())
     }
 
-    /// Choose the kind of the photo, and collect its frames from now on. There are buffers for
-    /// `room` of them.
     fn begin(
         &mut self,
         wanted: Wanted,
@@ -519,8 +467,7 @@ impl Photos {
             match expose(&stops) {
                 Ok(found) => exposures = found,
                 Err(e) => {
-                    // ponytail: only a control service knows these exposures. Without one, take them from
-                    // `ControlLoop` when a phone without a service gets a library for them.
+                    // Only a control service knows these exposures.
                     eprintln!("a photo with the exposure of the viewfinder: {e}");
                     chosen = plan(Wish::Plain);
                 }
@@ -534,7 +481,6 @@ impl Photos {
             all if exposures.is_empty() => all.iter().map(|_| None).collect(),
             all => all.into_iter().map(number).collect(),
         };
-        // The stream has no frame that was exposed for as long as the user wants.
         if let Some(long) = control.long() {
             (exposures, missing) = (vec![long], [Some(0)].into());
         }
@@ -548,7 +494,6 @@ impl Photos {
             asked: None,
             lit: None,
         };
-        // The newest one shows the moment when somebody asked.
         if series.plan.before || series.plan.kind == Kind::Single && series.exposures.is_empty() {
             let old = self.held.len().saturating_sub(series.missing.len());
             series.frames = self.held.split_off(old).into();
@@ -563,7 +508,6 @@ impl Series {
         self.since.elapsed() > PATIENCE && !self.frames.is_empty()
     }
 
-    /// Make do with the frames that are there and have the usual exposure, which come first.
     fn shorten(&mut self) {
         let usual = self.frames[0].1.series;
         let count = match self.frames.iter().take_while(|(_, used)| used.series == usual).count() {
@@ -578,22 +522,20 @@ impl Series {
         self.plan.wide = wide;
     }
 
-    /// Whether a frame has all the light that the photo needs. The sensor reads one line after the
-    /// other, and each of them has seen its exposure time until then.
+    /// The sensor reads one line after the other, and each of them has seen its exposure time until
+    /// then.
     fn lit(&self, frame: &Frame, used: &Processing, line_ns: f64, height: u32) -> bool {
         let lines = |count: u32| (f64::from(count) * line_ns) as i64;
         let (first, last) = (frame.timestamp_ns - lines(used.exposure.lines), frame.timestamp_ns + lines(height));
         self.lit.as_ref().is_none_or(|lit| lit.start <= first && last <= lit.end)
     }
 
-    /// Returns a frame that the photo does not need.
     fn take(&mut self, frame: Frame, used: Processing, control: &mut ControlLoop) -> Option<(Frame, Processing)> {
         if self.missing.front() == Some(&used.series) {
             self.missing.pop_front();
             self.frames.push((frame, used));
             return None;
         }
-        // Ask for the exposures, and once more for those that got lost.
         let left = self.missing.len() as u32;
         if self.missing.iter().any(Option::is_some) && self.asked.is_none_or(|n| frame.sequence > n + left + LATE) {
             self.asked = Some(frame.sequence);
@@ -604,22 +546,18 @@ impl Series {
     }
 }
 
-/// What the choice of a photo looks at, without a control service.
 pub(crate) fn scene(used: &Processing, line_ns: f64, zoom: f32) -> Scene {
     let gain = used.exposure.gain * used.digital_gain;
     let lux = light_index(f64::from(used.exposure.lines) * line_ns, gain.into()) as f32;
-    // ponytail: nothing measures the range of the scene here, so only the user chooses more of it.
+    // Nothing measures the range of the scene here, so only the user chooses more of it.
     Scene { lux, gain, contrast: 1.0, bright: None, zoom }
 }
 
-/// Android's measure of the light. The control service knows it best.
 pub(crate) fn light_index_of(used: &Processing, line_ns: f64) -> f32 {
     used.light.map_or_else(|| scene(used, line_ns, 1.0).lux, |light| light.lux)
 }
 
-/// Raw frames and all that a photo of them needs.
 pub(crate) struct Raw {
-    /// In the order of the plan.
     pub frames: Vec<(Frame, DmaBuf, Processing)>,
     pub plan: Plan,
     pub format: PixelFormat,
@@ -632,7 +570,6 @@ pub(crate) struct Raw {
 }
 
 impl Raw {
-    /// The first frame as it is.
     pub fn frame(self) -> io::Result<RawFrame> {
         let format = self.format;
         let order = BayerOrder::ALL.into_iter().find(|order| order.packed() == format.fourcc);
@@ -649,7 +586,6 @@ impl Raw {
         })
     }
 
-    /// `stock` is the manufacturer's tuning for this size, and `merged` that for several frames.
     pub fn develop(self, stock: &[u8], merged: Option<&[u8]>, enlarge: bool) -> io::Result<Photo> {
         let Self { frames, plan, format: raw, tuning, line_ns, mut shown, shading, faces, flash } = self;
         let whole = Rect { left: 0, top: 0, width: raw.width, height: raw.height };
@@ -657,7 +593,6 @@ impl Raw {
             .iter()
             .map(|(_, buffer, used)| (buffer, isp_settings(tuning.as_ref(), used, line_ns, (whole, None))))
             .collect();
-        // The one that decides what the photo shows.
         let last = plan.before || plan.kind == Kind::Single;
         let (frame, _, used) = if last { frames.last() } else { frames.first() }.ok_or(io::ErrorKind::NotFound)?;
         let (mut developer, mut format) = Developer::open(stock, merged, raw).map_err(io::Error::other)?;
@@ -731,7 +666,6 @@ mod tests {
         let mut photos = Photos::default();
         photos.ask_lit(Box::new(drop), false, vec![], decision_for_tests());
         let mut used = used();
-        // Lines of the readout, of the exposure and of the frame, as in a short and a long one.
         for (height, exposure, frame) in [(3468, 2109, 3510), (3468, 4000, 4010), (1128, 100, 3510), (1734, 3500, 3510)]
         {
             for start in (0..2 * frame).step_by(97) {

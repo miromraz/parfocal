@@ -1,8 +1,9 @@
-//! Runs on a phone with free cameras: `hardware --ignored --nocapture`. Takes the
-//! directory with the profiles from PARFOCAL_DATA. With PARFOCAL_OUT it saves the last
-//! picture of each camera there as raw NV12. With PARFOCAL_GPU the hardware image processor
-//! stays unused, with PARFOCAL_OWN_CONTROL the control services, and PARFOCAL_TRACE prints the brightness of every picture. PARFOCAL_SIZE is
-//! `WIDTHxHEIGHT` or `photo` for the largest, and PARFOCAL_FPS a rate above 30.
+//! Runs on a phone with free cameras: `hardware --ignored --nocapture`.
+//!
+//! PARFOCAL_DATA: directory with the profiles. PARFOCAL_OUT: save the last picture of each camera
+//! there as raw NV12. PARFOCAL_GPU: do not use the hardware image processor. PARFOCAL_OWN_CONTROL:
+//! do not use the control services. PARFOCAL_TRACE: print the brightness of every picture.
+//! PARFOCAL_SIZE: `WIDTHxHEIGHT` or `photo`. PARFOCAL_FPS: a rate above 30.
 
 use parfocal_3a::Tuning;
 use parfocal_daemon::{
@@ -20,7 +21,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Label, stream and raw sizes.
 type Found = (String, SoftIspCamera, Vec<(u32, u32)>);
 
 fn cameras() -> Vec<Found> {
@@ -55,8 +55,6 @@ fn cameras() -> Vec<Found> {
     found
 }
 
-/// A client holds some buffers while capture starts over. They stay valid, the others go
-/// on being filled, and the picture keeps its brightness.
 #[test]
 #[ignore = "needs a phone with Qualcomm CAMSS and Vulkan"]
 fn capture_restarts_under_a_client() {
@@ -91,7 +89,6 @@ fn capture_restarts_under_a_client() {
     }
 }
 
-/// Each camera delivers finished pictures at a steady rate, twice in a row.
 #[test]
 #[ignore = "needs a phone with Qualcomm CAMSS and Vulkan"]
 fn finished_pictures() {
@@ -169,7 +166,6 @@ fn finished_pictures() {
     }
 }
 
-/// A photo right after the viewfinder keeps the lens and the brightness.
 #[test]
 #[ignore = "needs a phone with Qualcomm CAMSS and Vulkan"]
 fn photo_after_the_viewfinder() {
@@ -199,8 +195,6 @@ fn photo_after_the_viewfinder() {
     }
 }
 
-/// The picture changes in the frame that is said to have the new settings. Everything that
-/// controls the exposure builds on that.
 #[test]
 #[ignore = "needs a phone with Qualcomm CAMSS and Vulkan"]
 fn settings_show_when_they_should() {
@@ -213,7 +207,6 @@ fn settings_show_when_they_should() {
         let wanted = std::env::var("PARFOCAL_SIZE").unwrap_or("1280x720".into());
         let size = |m: &&Mode| wanted == format!("{}x{}", m.format.width, m.format.height);
         camera.start(*output_modes(&sizes).iter().find(size).unwrap()).unwrap();
-        // Time and gain change on their own, in short and in long frames.
         let steps = [(20_000, 8.0), (10_000, 8.0), (20_000, 8.0), (20_000, 3.0), (20_000, 8.0), (50_000, 8.0)];
         let steps = steps.into_iter().chain([(50_000, 3.0), (50_000, 8.0), (20_000, 8.0)]);
         let mut seen = vec![];
@@ -243,7 +236,6 @@ fn settings_show_when_they_should() {
             if (before.1, before.2) == (now.1, now.2) || before.2 < now.2 {
                 continue;
             }
-            // Between the brightness of three frames before and three frames after.
             let (old, new) = (seen[i - 3].3, seen[i + 3].3);
             let share = |i: usize| (seen[i].3 - old) / (new - old);
             let shares = [i - 1, i, i + 1].map(share);
@@ -258,7 +250,6 @@ fn settings_show_when_they_should() {
     assert_eq!(wrong, 0, "changes in the wrong frame");
 }
 
-/// What an app asks for changes the picture, and goes away again.
 #[test]
 #[ignore = "needs a phone with Qualcomm CAMSS and Vulkan"]
 fn controls_change_the_picture() {
@@ -306,8 +297,6 @@ fn controls_change_the_picture() {
     camera.stop();
 }
 
-/// Closing a camera that still starts returns at once, and the next camera gets the
-/// hardware, also when both share some.
 #[test]
 #[ignore = "needs a phone with Qualcomm CAMSS and Vulkan"]
 fn closing_during_the_start() {
@@ -335,9 +324,8 @@ fn closing_during_the_start() {
     }
 }
 
-/// Photos beside a stream, the first one without any preparation. The stream has no gap at the
-/// others. With PARFOCAL_FULL, they have all pixels, and it has. PARFOCAL_MODE is hdr, plain or
-/// night. PARFOCAL_ZOOM shows the middle so many times larger.
+/// PARFOCAL_FULL: with all pixels, and then the stream has a gap. PARFOCAL_MODE: hdr, plain or
+/// night. PARFOCAL_ZOOM: shows the middle so many times larger.
 #[test]
 #[ignore = "needs a phone with Qualcomm's converters and the manufacturer's tuning"]
 fn photos_beside_a_stream() {
@@ -361,7 +349,6 @@ fn photos_beside_a_stream() {
             Ok("hdr") => camera.prepare_photos(Wish::HighDynamicRange, 0).unwrap(),
             Ok("plain") => camera.prepare_photos(Wish::Plain, 0).unwrap(),
             Ok("night") => camera.prepare_photos(Wish::Night, 0).unwrap(),
-            // An app that changes its mind while the stream runs.
             Ok("change") => {
                 for wish in [Wish::HighDynamicRange, Wish::Night, Wish::Plain, Wish::Night] {
                     camera.prepare_photos(wish, 0).unwrap();
@@ -431,9 +418,8 @@ fn photos_beside_a_stream() {
     }
 }
 
-/// Two photos with flash, but without light: PARFOCAL_LED is an empty directory for pipes in the place of
-/// the LED. Prints what gets written there and when. PARFOCAL_FLASH is `auto` instead of `on`, and with
-/// PARFOCAL_FULL they should have all pixels.
+/// Without light: PARFOCAL_LED is an empty directory for pipes in the place of the LED. Prints what
+/// gets written there and when. PARFOCAL_FLASH: `auto` instead of `on`. PARFOCAL_FULL: all pixels.
 #[test]
 #[ignore = "needs a phone with Qualcomm's converters, the manufacturer's tuning and a control service"]
 fn photos_with_flash() {
@@ -446,7 +432,6 @@ fn photos_with_flash() {
     let (tx, writes) = std::sync::mpsc::channel();
     for name in ["brightness", "flash_brightness", "flash_timeout", "flash_strobe"] {
         assert!(std::process::Command::new("mkfifo").arg(led.join(name)).status().unwrap().success());
-        // With both ends open, it never ends.
         let pipe = fs::OpenOptions::new().read(true).write(true).open(led.join(name)).unwrap();
         let tx = tx.clone();
         std::thread::spawn(move || {
@@ -500,7 +485,6 @@ fn photos_with_flash() {
         let mut last = std::collections::HashMap::new();
         let mut strobe = (0, 0);
         for (at, what, value) in writes.try_iter() {
-            // The readout of the newest frame that the stream showed.
             let frame = frames.iter().rposition(|start| *start <= at).unwrap();
             let into = (at - frames[frame]) as f64 / 1e6;
             println!("{:8.1} ms  {what} {value}  {into:.1} ms after the start of frame {}", ms(at), frame as i64 - 44);

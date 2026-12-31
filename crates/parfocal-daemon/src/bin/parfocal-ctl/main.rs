@@ -161,7 +161,7 @@ fn list(out: &mut impl Write, args: &Args) -> Result<bool> {
         let cameras = graph.cameras();
         let rule = profiles.bridge(&graph.bridge);
         if cameras.is_empty() && rule.is_none() {
-            continue; // A codec or another device without cameras.
+            continue;
         }
         writeln!(out, "\n{} {} ({})", path.display(), graph.bridge.info.driver, graph.bridge.info.model)?;
         writeln!(out, "  compatible: {}", joined(graph.bridge.compatible()))?;
@@ -197,8 +197,8 @@ fn list(out: &mut impl Write, args: &Args) -> Result<bool> {
         }
     }
 
-    // Drivers such as v4l2loopback have a video node and no media device. Nodes with a
-    // device tree entry are codecs and scalers, and opening one can power it up.
+    // Nodes without a media device, as from v4l2loopback. Those with a device tree entry are codecs
+    // and scalers, and opening one can power it up.
     let mut header = false;
     for path in roots.nodes("video")?.into_iter().filter(|p| !in_graph.contains(p)) {
         if roots.device_at(&path)?.of_node.is_some() {
@@ -206,7 +206,7 @@ fn list(out: &mut impl Write, args: &Args) -> Result<bool> {
         }
         let node = match VideoNode::open(&path) {
             Ok(node) => node,
-            Err(e) if e.errno() == Some(libc::ENODEV) => continue, // Not a capture node.
+            Err(e) if e.errno() == Some(libc::ENODEV) => continue,
             Err(e) => {
                 eprintln!("parfocal-ctl: {e}");
                 complete = false;
@@ -222,7 +222,6 @@ fn list(out: &mut impl Write, args: &Args) -> Result<bool> {
     Ok(complete)
 }
 
-/// Returns false when a device could not be read.
 fn dump_graph(out: &mut impl Write, args: &Args) -> Result<bool> {
     let roots = Roots::default();
     let paths = match &args.device {
@@ -236,7 +235,7 @@ fn dump_graph(out: &mut impl Write, args: &Args) -> Result<bool> {
     for path in paths {
         if let Err(e) = dump_device(out, &roots, &path, args.raw) {
             if e.downcast_ref::<io::Error>().is_some() {
-                return Err(e); // Writing the output failed.
+                return Err(e);
             }
             eprintln!("parfocal-ctl: {}: {e}", path.display());
             complete = false;
@@ -300,7 +299,6 @@ fn dump_entity(out: &mut impl Write, graph: &MediaGraph, entity: &Entity) -> Res
     };
     for pad in graph.pads.iter().filter(|p| p.id.entity == entity.id) {
         write!(out, "    pad {} {}", pad.id.index, if pad.is_source { "source" } else { "sink" })?;
-        // Not every pad has a format, for example those of statistics queues.
         if let Some(Ok(format)) = subdev.as_ref().map(|s| s.format(pad.id.index, Which::Active)) {
             write!(out, ": {format}")?;
         }
@@ -335,8 +333,7 @@ fn dump_entity(out: &mut impl Write, graph: &MediaGraph, entity: &Entity) -> Res
     Ok(())
 }
 
-/// Sensor modes, with the part of the pixel array each one reads. TRY formats belong to
-/// this file handle, so a running camera is not disturbed.
+/// TRY formats belong to this file handle, so a running camera is not disturbed.
 fn dump_modes(out: &mut impl Write, sensor: &Subdev) -> Result<()> {
     for code in sensor.bus_codes(0).unwrap_or_default() {
         for (width, height) in sensor.frame_sizes(0, code).unwrap_or_default() {

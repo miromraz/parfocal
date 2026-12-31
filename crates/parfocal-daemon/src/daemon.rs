@@ -2,14 +2,12 @@ use crate::{Controls, FrontendEvent, Mode};
 use parfocal_v4l2::DmaBuf;
 use std::{collections::HashMap, io};
 
-/// Owns the sensor, processing pipeline and one pool of finished frames.
 pub trait CameraStream {
-    /// Allocate fresh output buffers and start capture.
     fn start(&mut self, mode: Mode) -> io::Result<()>;
     fn buffers(&self) -> &[DmaBuf];
     fn release(&mut self, buffer: u32) -> io::Result<()>;
     fn control(&mut self, controls: Controls, focus: bool);
-    /// Close all devices, including after a partial start.
+    /// Also called after a partial start.
     fn stop(&mut self);
 }
 
@@ -21,7 +19,6 @@ struct Camera<C> {
     users: usize,
 }
 
-/// One owner per camera. PipeWire counts all links to its output as one subscription.
 pub struct Daemon<C: CameraStream> {
     cameras: HashMap<String, Camera<C>>,
     serial: u64,
@@ -45,7 +42,6 @@ impl<C: CameraStream> Daemon<C> {
         Ok(())
     }
 
-    /// Forget a camera that is gone. Its stream stops first.
     pub fn unregister(&mut self, id: &str) {
         if let Some(mut camera) = self.cameras.remove(id) {
             if camera.users > 0 {
@@ -59,7 +55,6 @@ impl<C: CameraStream> Daemon<C> {
         self.cameras.get(id).map(|c| c.incarnation)
     }
 
-    /// Access camera controls even while no client is streaming.
     #[cfg(feature = "dbus")]
     pub fn camera(&mut self, id: &str) -> Option<&mut C> {
         self.cameras.get_mut(id).map(|c| &mut c.stream)
@@ -69,7 +64,7 @@ impl<C: CameraStream> Daemon<C> {
         self.cameras.get_mut(id).filter(|c| c.users > 0).map(|c| &mut c.stream)
     }
 
-    /// Release every subscription after a capture error. A late Stop is harmless.
+    /// A late Stop is harmless.
     pub fn fail(&mut self, id: &str) {
         if let Some(c) = self.cameras.get_mut(id).filter(|c| c.users != 0) {
             c.users = 0;
@@ -146,7 +141,6 @@ mod tests {
 
     #[cfg(feature = "dbus")]
     impl Daemon<crate::SoftIspCamera> {
-        // A restart keeps the subscription while the camera has no readings.
         pub(crate) fn simulate_restart(&mut self, id: &str) {
             self.cameras.get_mut(id).unwrap().users = 1;
         }

@@ -1,5 +1,4 @@
-//! The client for a service that finds faces in the finished pictures. See
-//! `docs/control-service.md`.
+//! The client for a service that finds faces, see `docs/control-service.md`.
 
 use crate::{
     service::{connect, unknown, Fields, Wire, STARTING, TIMEOUT},
@@ -8,20 +7,14 @@ use crate::{
 use parfocal_v4l2::{DmaBuf, Frame, PixelFormat, Rect};
 use std::{io, path::Path};
 
-/// Largest picture that the service takes.
 const LARGEST: (u32, u32) = (320, 240);
 const HEAD: usize = 52;
 const ANSWER: usize = 688;
-/// Most faces in an answer.
 const FACES: usize = 10;
-/// Bytes of the part that is for the services for exposure and focus.
 const RESULT: usize = 496;
 
-/// The faces in a frame.
 pub(crate) struct Faces {
-    /// `A3D3`, the message for the services for exposure and focus.
     pub message: Vec<u8>,
-    /// As parts of the readout.
     pub found: Vec<Part>,
 }
 
@@ -35,14 +28,11 @@ impl Faces {
     }
 }
 
-/// A session with a service that finds faces.
 pub(crate) struct FaceService {
     wire: Wire,
     readout: (u32, u32),
-    /// The stream's buffers, and what is in them.
     pictures: Vec<DmaBuf>,
     format: PixelFormat,
-    /// The frame that it works on.
     frame: u32,
 }
 
@@ -55,13 +45,11 @@ impl FaceService {
         Ok(Self { wire, readout, pictures, format, frame: 0 })
     }
 
-    /// The service still works on an earlier frame. The ones that come meanwhile go without.
     pub fn busy(&self) -> bool {
         self.wire.waiting > 0
     }
 
-    /// Hand over a small grey copy of a frame, which shows the part `shown` of the readout. The
-    /// caller still has the frame's buffer.
+    /// `shown` is the part of the readout in the picture. The caller still has the frame's buffer.
     pub fn submit(&mut self, frame: &Frame, shown: Rect) -> io::Result<()> {
         let picture = self.pictures.get(frame.index as usize).ok_or_else(|| unknown("picture"))?;
         // SAFETY: the frame is finished, and it only goes back to the driver after this call.
@@ -82,7 +70,7 @@ impl FaceService {
     }
 }
 
-/// The size of the copy: 320x240, or 320x180 of a wide picture, as in stock Android.
+/// 320x240, or 320x180 of a wide picture, as in stock Android.
 fn small(format: PixelFormat) -> (u32, u32) {
     (LARGEST.0, (LARGEST.0 * format.height / format.width / 4 * 4).min(LARGEST.1))
 }
@@ -96,25 +84,21 @@ fn request(frame: u32, picture: &[u8], format: PixelFormat, readout: (u32, u32),
     request.extend((-1i32).to_le_bytes());
     request.extend([readout.0, readout.1].map(u32::to_le_bytes).concat());
     request.extend([shown.left, shown.top].map(i32::to_le_bytes).concat());
-    // The size twice: once for the part, and the readout as the unit of the answer.
     request.extend([shown.width, shown.height, readout.0, readout.1].map(u32::to_le_bytes).concat());
     shrink(picture, format, size, &mut request);
     request
 }
 
-/// Append the averages of the brightness. The areas are those of our libcamera fork, with which the
-/// service was tested.
+/// The areas are those of our libcamera fork, with which the service was tested.
 fn shrink(picture: &[u8], format: PixelFormat, (columns, rows): (u32, u32), out: &mut Vec<u8>) {
     let (width, stride) = (format.width as usize, format.stride as usize);
     let edge = |i: u32, all: u32, count: u32| (i * all / count) as usize;
-    // All lines of a viewfinder, and four or more for each row of larger pictures.
     let step = (format.height / rows / 4).max(1) as usize;
     let mut sums = vec![0u16; width];
     for row in 0..rows {
         sums.fill(0);
         let mut lines = 0;
         for line in (edge(row, format.height, rows)..edge(row + 1, format.height, rows)).step_by(step) {
-            // At most eight, so 16 bits are enough.
             let line = &picture[line * stride..][..width];
             sums.iter_mut().zip(line).for_each(|(sum, v)| *sum += u16::from(*v));
             lines += 1;
@@ -131,7 +115,6 @@ fn shrink(picture: &[u8], format: PixelFormat, (columns, rows): (u32, u32), out:
 fn faces(answer: &[u8], readout: (u32, u32)) -> Faces {
     let fields = Fields(answer);
     let result = &answer[16..16 + RESULT];
-    // Its number of faces stands for two lists: as found, and calmed down.
     let count = fields.long(16 + 8) as usize;
     let published = fields.long(16 + RESULT) as usize;
     let number = |list: usize, face: usize, field: usize| fields.long(28 + 240 * list + 24 * face + 4 * field);
@@ -166,7 +149,6 @@ pub(crate) mod tests {
         time::{Duration, Instant},
     };
 
-    /// An answer with these faces: left, top, width and height in the readout.
     pub fn answer(frame: u32, faces: &[[u32; 4]]) -> Vec<u8> {
         let list = |faces: &[[u32; 4]]| {
             let mut list: Vec<u8> = (1..)
@@ -188,7 +170,6 @@ pub(crate) mod tests {
     }
 
     impl FaceService {
-        /// Send an empty picture. A real one needs a camera's memory.
         pub fn ask(&mut self, frame: u32) {
             let whole = Rect { left: 0, top: 0, width: self.readout.0, height: self.readout.1 };
             let picture = vec![0; self.format.size as usize];
@@ -212,7 +193,6 @@ pub(crate) mod tests {
     fn a_request_has_the_layout_of_the_service() {
         let format = output_format(1920, 1088, NV12).unwrap();
         let mut picture = vec![50; format.size as usize];
-        // The right half is brighter, and the padding of a line does not count.
         for line in picture.chunks_exact_mut(format.stride as usize) {
             line[960..1920].fill(150);
             line[1920..].fill(255);
@@ -230,7 +210,6 @@ pub(crate) mod tests {
 
     #[test]
     fn small_copies_average_the_whole_picture() {
-        // Every size that a stream can have, with a ramp from top to bottom and noise between lines.
         for (w, h, rows) in
             [(1440, 1080, 240), (1920, 1088, 180), (640, 480, 240), (3840, 2176, 180), (2016, 1136, 180)]
         {
@@ -271,7 +250,6 @@ pub(crate) mod tests {
         };
         let one = ask(3).unwrap();
         assert_eq!((one.message.len(), &one.message[..4]), (500, &b"A3D3"[..]));
-        // The list that the other services take: number, trust and place of the first face.
         assert_eq!(
             [12, 16, 20, 24, 28, 32, 36].map(|at| Fields(&one.message).long(at)),
             [1, 1, 900, 462, 347, 924, 867]
@@ -280,9 +258,7 @@ pub(crate) mod tests {
         assert!(one.found[0].iter().zip([0.1, 0.1, 0.2, 0.25]).all(|(got, want)| (got - want).abs() < 1e-3));
         let none = ask(4).unwrap();
         assert_eq!((none.found.len(), Fields(&none.message).long(12)), (0, 0));
-        // No sensor is that wide.
         assert_eq!(ask(5).unwrap().message, Faces::none().message);
-        // The answer for another frame.
         assert!(ask(6).is_err());
         server.join().unwrap();
         assert!(ask(7).is_err(), "the service is gone");

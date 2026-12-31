@@ -1,6 +1,5 @@
-//! A client for services that decide exposure, white balance and focus instead of our own
-//! control, for example with the phone manufacturer's libraries. The messages are described
-//! in `docs/control-service.md`.
+//! A client for services that decide exposure, white balance and focus instead of our own control.
+//! The messages are described in `docs/control-service.md`.
 
 use parfocal_3a::{Decision, Light};
 use std::{
@@ -13,7 +12,7 @@ use std::{
     time::Duration,
 };
 
-/// A service that takes longer is broken. The first answer can take a third of a second.
+/// The first answer can take a third of a second.
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(2);
 /// For the greeting. A service that systemd starts now has its libraries to load first.
 pub(crate) const STARTING: Duration = Duration::from_secs(8);
@@ -27,30 +26,24 @@ const GREETING: usize = 12 + DECISION;
 const BRIGHT: usize = 12;
 /// Of the colour matrix, the tone curve and the notes for photo programs behind those.
 const LOOK: usize = 36 + 512 + 64;
-/// Of a photo with flash: its state, the current and the light.
+/// Bytes of the state, current and light of a photo with flash.
 const LAMP: usize = 12;
 /// Of the numbers for a sensor that merges exposures, right behind each decision.
 const MERGE: usize = 40;
-/// Most exposures that one request for photos can ask for.
 pub const PHOTOS: usize = 4;
-/// Statistics that may wait for an answer. More would only make the answers late.
+/// More waiting statistics would only make the answers late.
 const WAITING: usize = 2;
 
-/// Writes requests and reads the answers in a thread, so that frames never wait for a
-/// service.
 pub(crate) struct Wire {
     socket: UnixStream,
     requests: Sender<Job>,
     answers: Receiver<io::Result<Vec<u8>>>,
-    /// Requests without an answer yet.
     pub waiting: usize,
 }
 
 pub(crate) struct Job {
-    /// Slow work that comes first.
     pub before: Option<Box<dyn FnOnce() -> io::Result<()> + Send>>,
     pub request: Vec<u8>,
-    /// Length of the answer.
     pub answer: usize,
 }
 
@@ -67,7 +60,6 @@ impl Wire {
                 let sent = ready.and_then(|()| socket.write_all(&request));
                 let result = sent.and_then(|()| socket.read_exact(&mut answer));
                 let failed = result.is_err();
-                // Messages without an answer only report failures.
                 if failed || length > 0 {
                     let _ = results.send(result.map(|()| answer));
                 }
@@ -79,7 +71,6 @@ impl Wire {
         Ok(Self { socket: own, requests, answers, waiting: 0 })
     }
 
-    /// How long the next answers may take.
     pub fn patience(&self, time: Duration) -> io::Result<()> {
         self.socket.set_read_timeout(Some(time))
     }
@@ -104,11 +95,9 @@ impl Wire {
         Ok(Some(answer))
     }
 
-    /// Send a request, wait for its answer and drop the answers before it.
     pub fn ask(&mut self, request: Vec<u8>, answer: usize) -> io::Result<Vec<u8>> {
         self.send(request, answer);
         loop {
-            // The thread gives up by itself.
             let answer = self.answers.recv().map_err(|_| ErrorKind::BrokenPipe)??;
             self.waiting -= 1;
             if self.waiting == 0 {
@@ -132,15 +121,12 @@ pub(crate) fn connect(path: &Path) -> io::Result<UnixStream> {
     Ok(socket)
 }
 
-/// What the user or an app asks of automatic exposure.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Wishes {
-    /// In stops.
     pub compensation: f32,
     pub lock: bool,
-    /// The picture without a tone curve and as dark as the frames of a photo.
     pub flat: bool,
-    /// Left, top, width and height of the part that counts, in fractions of the readout.
+    /// Left, top, width and height in fractions of the readout.
     pub touch: Option<[f32; 4]>,
     pub held: Held,
 }
@@ -155,10 +141,8 @@ pub enum Held {
     Time(u64),
 }
 
-/// Behind a decision, once somebody has asked for a photo with flash.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Lamp {
-    /// One of the numbers below, or 0 without such a photo.
     pub state: u32,
     pub ma: u32,
     /// How many times brighter it makes the scene.
@@ -172,39 +156,30 @@ pub(crate) const COMPLETE: u32 = 5;
 /// The decision is that of the photo, with the main flash if there is a current.
 pub(crate) const PHOTO: u32 = 9;
 
-/// How to take one photo, in the sensor driver's units.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PhotoExposure {
     pub frame_lines: u32,
     pub exposure_lines: u32,
     pub gain_code: u32,
     pub digital_gain_code: u32,
-    /// Gain of the sensor, analogue and digital together.
+    /// Of the sensor, analogue and digital together.
     pub gain: f32,
-    /// Gain that the image processor adds.
     pub isp_gain: f32,
     /// The gain that noise filters should count with.
     pub safe_gain: f32,
-    /// How many times longer the shadows are exposed than the highlights.
     pub contrast: f32,
 }
 
-/// A session with a service for exposure and white balance.
 pub struct ExposureService {
     wire: Wire,
-    /// What the service would start the sensor with.
     pub first: Decision,
     photos: bool,
-    /// It takes the statistics as the driver wrote them, and decides on colours and tones, too.
+    /// Takes the statistics as the driver wrote them, and decides on colours and tones, too.
     look: bool,
-    /// It can plan photos with flash, and somebody has asked for one.
     flash: bool,
-    /// It takes `Held`.
     pub(crate) halves: bool,
     asked: bool,
-    /// The sensor merges exposures.
     merges: bool,
-    /// What belongs to the last decision that was received.
     pub(crate) lamp: Option<Lamp>,
     wishes: Wishes,
 }
@@ -236,20 +211,16 @@ impl ExposureService {
         })
     }
 
-    /// Hand over the statistics of a frame, which was taken with these settings. It is left
-    /// out while the service is behind.
     pub fn submit(&mut self, sequence: u32, lines: u32, gain_code: u32, statistics: &[u8]) -> io::Result<()> {
         if self.wire.waiting >= WAITING {
             return Ok(());
         }
-        // The second one also asks for bright parts, and the third for all.
         let name = match (self.photos, self.look) {
             (_, true) => b"A3Q3",
             (true, _) => b"A3Q2",
             _ => b"A3Q1",
         };
         let size = if self.look { statistics.len() } else { STATISTICS };
-        // These are not the exposures that the service compares them with.
         let (lines, gain_code) = if self.merges { (0, 0) } else { (lines, gain_code) };
         let mut request = Vec::with_capacity(28 + size);
         request.extend(name);
@@ -266,7 +237,6 @@ impl ExposureService {
         Ok(())
     }
 
-    /// Of an answer to statistics, without the lamp and the numbers for merged exposures.
     fn length(&self) -> usize {
         match (self.photos, self.look) {
             (_, true) => DECISION + BRIGHT + LOOK,
@@ -275,7 +245,7 @@ impl ExposureService {
         }
     }
 
-    /// Plan a photo with flash, with the next statistics. `always`: also in good light.
+    /// With the next statistics. `always`: also in good light.
     /// `focuses`: somebody can move the lens and says `focused` after that.
     pub(crate) fn flash(&mut self, always: bool, focuses: bool) -> io::Result<()> {
         if !self.flash {
@@ -299,7 +269,6 @@ impl ExposureService {
         self.wire.send([*b"A3P1", flags.to_le_bytes()].concat(), 0);
     }
 
-    /// For the statistics from now on.
     pub fn wish(&mut self, wishes: Wishes) {
         if self.wishes == wishes {
             return;
@@ -307,7 +276,7 @@ impl ExposureService {
         if self.halves && self.wishes.held != wishes.held {
             let (kind, ns, gain) = match wishes.held {
                 Held::Neither => (0u32, 0, 0.0),
-                // It ends the session for anything else.
+                // The service ends the session for anything else.
                 Held::Gain(gain) => (1, 0, gain.clamp(1.0, 256.0)),
                 Held::Time(ns) => (3, ns.clamp(10_000, 1_000_000_000), 0.0),
             };
@@ -323,16 +292,13 @@ impl ExposureService {
         self.wire.send(request, 0);
     }
 
-    /// The faces for all statistics from now on, as an `A3D3` message.
     pub fn faces(&mut self, message: &[u8]) {
         self.wire.send(message.to_vec(), 0);
     }
 
-    /// The next decision, if there is one.
     pub fn receive(&mut self) -> io::Result<Option<Decision>> {
         let Some(mut answer) = self.wire.receive()? else { return Ok(None) };
         let merge = self.merges.then(|| merge(&mut answer, DECISION));
-        // The first ones after the request for a flash can still be without a lamp.
         let (answer, lamp) = answer.split_at(self.length());
         let lamp = Some(Fields(lamp)).filter(|_| lamp.len() == LAMP);
         // The share has no end when there is no other light, and `max` makes 0 of what is no number.
@@ -340,10 +306,9 @@ impl ExposureService {
         Ok(Some(Decision { merge, ..decision(answer)? }))
     }
 
-    /// Ask how to take a series of up to four photos now. Each gets a brightness correction in
-    /// stops, or `None` for the exposure of a single photo. The result has `None` for a photo
-    /// that the sensor cannot take. This waits for the service, about 20 milliseconds, and
-    /// drops decisions that nobody has received yet.
+    /// Up to four photos, each with a correction in stops, or `None` for the exposure of a single photo.
+    /// The result has `None` for a photo that the sensor cannot take. Waits about 20 milliseconds,
+    /// and drops decisions that nobody has received yet.
     pub fn photos(&mut self, stops: &[Option<f32>]) -> io::Result<Vec<Option<PhotoExposure>>> {
         if !self.photos || stops.len() > PHOTOS {
             return Err(ErrorKind::Unsupported.into());
@@ -376,8 +341,8 @@ impl ExposureService {
     }
 }
 
-/// Append the statistics without the blocks that services do not know. `None` when they are not
-/// what a service expects.
+/// Leaves out the blocks that services do not know. `None` when the statistics are not what a
+/// service expects.
 fn add_known_blocks(data: &[u8], request: &mut Vec<u8>) -> Option<()> {
     let start = request.len();
     request.extend(data.get(..8)?);
@@ -395,7 +360,6 @@ fn add_known_blocks(data: &[u8], request: &mut Vec<u8>) -> Option<()> {
     (size == STATISTICS).then_some(())
 }
 
-/// Little-endian fields at offsets that the caller has checked.
 pub(crate) struct Fields<'a>(pub &'a [u8]);
 
 impl Fields<'_> {
@@ -412,7 +376,6 @@ impl Fields<'_> {
     }
 }
 
-/// Take the numbers for merged exposures out of an answer that has them at `at`.
 fn merge(answer: &mut Vec<u8>, at: usize) -> [u16; 20] {
     let bytes: Vec<u8> = answer.drain(at..at + MERGE).collect();
     std::array::from_fn(|i| u16::from_le_bytes([bytes[2 * i], bytes[2 * i + 1]]))
@@ -484,7 +447,6 @@ pub(crate) mod tests {
     use super::*;
     use std::{os::unix::net::UnixListener, path::PathBuf, thread::JoinHandle, time::Instant};
 
-    /// A socket with one client and what the service does with it.
     pub fn serve(name: &str, service: impl FnOnce(UnixStream) + Send + 'static) -> (PathBuf, JoinHandle<()>) {
         let path = std::env::temp_dir().join(format!("parfocal-{}-{name}.sock", std::process::id()));
         let _ = std::fs::remove_file(&path);
@@ -504,7 +466,6 @@ pub(crate) mod tests {
         data
     }
 
-    /// The answer for those who ask for bright parts, too.
     fn bright(mut reply: Vec<u8>, numbers: [u32; 3]) -> Vec<u8> {
         reply[3] = b'2';
         reply.extend(numbers.map(u32::to_le_bytes).concat());
@@ -558,7 +519,6 @@ pub(crate) mod tests {
                 assert_eq!((&request[..4], fields.long(4), fields.wide(8)), (&b"A3Q2"[..], sequence, 0));
                 assert_eq!([16, 20, 24].map(|at| fields.long(at)), [1000, 64, STATISTICS as u32]);
                 assert_eq!((fields.long(28), fields.long(32)), (1, STATISTICS as u32 - 8));
-                // The block that only we know is gone, and the one behind it is not.
                 assert_eq!(fields.long(28 + STATISTICS - 100) & 0xffff, 0x8003);
                 let reply = reply(sequence, sequence + 4, 2000);
                 client.write_all(&bright(reply, [70, 180, sequence - 5])).unwrap();
@@ -574,7 +534,6 @@ pub(crate) mod tests {
             held: Held::Gain(2.0),
         };
         service.wish(wishes);
-        // Nothing new, so nothing goes out.
         service.wish(wishes);
         for sequence in [5, 6] {
             service.submit(sequence, 1000, 64, &statistics()).unwrap();
@@ -601,7 +560,6 @@ pub(crate) mod tests {
         let got = wait(&mut service).unwrap();
         assert_eq!((got.sequence, got.bright), (6, Some((70, 180))));
         server.join().unwrap();
-        // The service is gone.
         service.submit(7, 0, 0, &statistics()).unwrap();
         assert!(wait(&mut service).is_err());
         assert!(service.submit(7, 0, 0, &[0; 100]).is_err(), "these are not statistics");
@@ -630,7 +588,6 @@ pub(crate) mod tests {
             }
         });
         let mut service = ExposureService::connect(&path, false).unwrap();
-        // The first answer is on its way when somebody asks for the photo.
         service.submit(5, 1000, 64, &statistics()).unwrap();
         service.flash(false, true).unwrap();
         service.focused();
@@ -643,7 +600,6 @@ pub(crate) mod tests {
         assert!(wait(&mut service).is_ok_and(|got| got.sequence == 7));
         assert_eq!(service.lamp.unwrap().share, 0.0);
         server.join().unwrap();
-        // This one has never heard of it.
         let (path, server) = serve("no-flash", |mut client| client.write_all(&super::tests::greeting()).unwrap());
         let error = ExposureService::connect(&path, false).unwrap().flash(true, false).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Unsupported);
@@ -667,7 +623,6 @@ pub(crate) mod tests {
                 if knows == 8 {
                     expected.extend([half(1, 0, 2.5), half(3, 20_000_000, 0.0), half(3, 10_000, 0.0), half(0, 0, 0.0)]);
                 }
-                // The other wishes say nothing new, but for the last ones.
                 let found: Vec<_> = got.windows(20).filter(|w| w.starts_with(b"A3X1")).map(<[u8]>::to_vec).collect();
                 assert_eq!(found, expected);
             });
@@ -676,7 +631,6 @@ pub(crate) mod tests {
             for held in [Held::Gain(2.5), Held::Gain(2.5), Held::Time(20_000_000), Held::Time(1), Held::Neither] {
                 service.wish(Wishes { held, ..Default::default() });
             }
-            // An answer, or none, comes after all of them were written.
             service.submit(1, 0, 0, &statistics()).unwrap();
             thread::sleep(Duration::from_millis(50));
             drop(service);

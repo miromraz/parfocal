@@ -170,7 +170,6 @@ fn main() -> io::Result<()> {
         unsafe {
             libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut time);
         }
-        // Model four sensor frames waiting while a second camera takes two seconds to start.
         if seq <= 4 {
             time.tv_sec -= 2;
         }

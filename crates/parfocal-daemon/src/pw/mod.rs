@@ -221,7 +221,6 @@ struct Connection {
     lost: Rc<Cell<bool>>,
 }
 
-/// One client connection, with a driver stream for each camera.
 pub struct PipeWireFrontend {
     connection: Option<Connection>,
     context: ContextRc,
@@ -294,7 +293,7 @@ impl PipeWireFrontend {
         nodes.map(|(id, node)| (id.as_str(), &*node.stream, node.state.borrow().camera.priority()))
     }
 
-    /// Tell the apps what the autofocus does, `None` while the camera is off or without one.
+    /// `None` while the camera is off or without autofocus.
     pub fn set_focus_state(&self, id: &str, state: Option<FocusState>) {
         let Some(node) = self.connection.as_ref().and_then(|c| c.nodes.get(id)) else { return };
         let state = state.map_or("", name_of);
@@ -308,13 +307,12 @@ impl PipeWireFrontend {
         self.main.loop_().fd()
     }
 
-    /// Camera whose stream ended during the last dispatch, if any.
     pub fn failed_camera(&self) -> Option<&str> {
         self.failed.as_deref()
     }
 
-    /// Dispatch on readability and once per frame (also when the pool is exhausted).
-    /// While disconnected call periodically to retry. The poll descriptor stays valid.
+    /// Call it on readability and once per frame, also when the pool is exhausted, and periodically
+    /// while disconnected. The poll descriptor stays valid.
     pub fn dispatch(&mut self) -> io::Result<()> {
         self.failed = None;
         self.restore_nodes();

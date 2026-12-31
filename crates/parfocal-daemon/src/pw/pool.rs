@@ -18,8 +18,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// PipeWire wakes a client for each picture. If it has not looked yet when the next one comes, it
-/// sees only that. Slow motion has 4.2 ms from one to the next.
+/// A client that has not looked yet when the next picture comes sees only that one. Slow motion has
+/// 4.2 ms from one to the next.
 const APART: Duration = Duration::from_micros(2500);
 const SUSPEND_AFTER: Duration = Duration::from_millis(500);
 /// The camera goes on for so long while its clients pause, like WirePlumber's own limit.
@@ -114,7 +114,6 @@ impl Pool {
             suspend(core, stream.node_id())?;
             self.suspending = true;
         }
-        // A busy buffer rotates to the back. Try the rest, at most one pass.
         for _ in 0..self.slots.len() {
             // SAFETY: store only a non-null result from this stream. remove_buffer
             // invalidates the slot before the main loop can publish again.
@@ -176,7 +175,7 @@ impl Pool {
 
     /// False if the caller can immediately reuse the slot.
     pub fn send(&mut self, stream: &Stream, index: u32, sequence: u32, pts: i64, rotation: u32) -> io::Result<bool> {
-        // ponytail: this holds up the main loop, a timer would not.
+        // This holds up the main loop, a timer would not.
         thread::sleep(APART.saturating_sub(self.last_frame.elapsed()));
         let slot = self.slots.get_mut(index as usize).ok_or_else(invalid)?;
         if slot.sent.is_some() {
@@ -185,9 +184,8 @@ impl Pool {
         if !slot.dequeued || stream.state() != StreamState::Streaming {
             return Ok(false);
         }
-        // A new pipewiresrc schedules every frame relative to the first PTS it
-        // sees. A stale first frame makes it hold fresh buffers past suspend,
-        // even after renegotiation. Any frame can be a new client's first.
+        // A new pipewiresrc schedules every frame relative to the first PTS it sees. After a stale one it
+        // holds fresh buffers past suspend. Any frame can be a new client's first.
         // SAFETY: the live stream uses CLOCK_MONOTONIC, like the capture timestamps.
         let now = unsafe { pipewire::sys::pw_stream_get_nsec(stream.as_raw_ptr()) } as i64;
         if now.saturating_sub(pts) >= SUSPEND_AFTER.as_nanos() as i64 {
@@ -210,8 +208,8 @@ impl Pool {
                     kind if kind == SPA_META_VideoTransform
                         && meta.size as usize >= size_of::<spa_meta_videotransform>() =>
                     {
-                        // The mounting rotation counts clockwise, the transform counterclockwise.
-                        // PipeWire's libcamera plugin converts it the same way.
+                        // The mounting rotation counts clockwise, the transform counterclockwise, as in
+                        // PipeWire's libcamera plugin.
                         (*meta.data.cast::<spa_meta_videotransform>()).transform = (360 - rotation % 360) / 90 % 4;
                     }
                     _ => {}

@@ -1,5 +1,5 @@
-//! The client for a service that corrects the lens shading. How much a lens darkens each colour
-//! depends on the light, so the edges would get a tint. See `docs/control-service.md`.
+//! The client for a service that corrects the lens shading, which depends on the colour of the
+//! light. See `docs/control-service.md`.
 
 use crate::{
     focus_service::block,
@@ -19,37 +19,30 @@ const GAINS: usize = 4 * 17 * 13;
 const CELLS: [u32; 2] = [32, 24];
 const CELL: usize = 24;
 const ROOM: usize = 3072 * CELL;
-/// Full scale of the measurements.
 const BITS: u32 = 14;
 const WHITE: u32 = (1 << BITS) - 1;
 
-/// The brightness of the cells in a frame.
 #[derive(Clone)]
 pub(crate) struct Cells(Arc<[u8]>);
 
 impl Cells {
-    /// From the driver's statistics.
     pub fn of(statistics: &[u8]) -> Option<Self> {
-        // The driver adds what it made of each cell.
         let cells = block(statistics, 0x8005)?.get(48..).filter(|c| c.len() == (CELLS[0] * CELLS[1]) as usize * 48)?;
         Some(Self(cells.chunks_exact(48).flat_map(|cell| &cell[..CELL]).copied().collect()))
     }
 }
 
-/// What it takes to correct the lens shading of one photo.
 #[derive(Clone)]
 pub(crate) struct PhotoShading {
     path: Arc<Path>,
     readout: [u32; 2],
     light: (f32, f32),
     cells: Cells,
-    /// The photos of a session share a connection. It saves most of the time, and the service takes only four.
+    /// A shared connection saves most of the time, and the service takes only four.
     wire: Arc<Mutex<Option<Wire>>>,
 }
 
 impl PhotoShading {
-    /// The same for a photo with all lines of the sensor. The stream can lack some at the top and
-    /// bottom. Its outer cells stand for those.
     pub fn whole(mut self, lines: u32) -> Self {
         let [_, height] = self.readout;
         let row = |i: u32| {
@@ -63,13 +56,11 @@ impl PhotoShading {
         self
     }
 
-    /// Wait for the corrected gains. Photos have a mesh of their own, and do not depend on the
-    /// frames before.
+    /// Photos have a mesh of their own, and do not depend on the frames before.
     pub fn correct(&self, lux: f32, mesh: &ShadingMesh) -> io::Result<Vec<f32>> {
         let request = request(self.readout, darkest(lux, self.light), &self.cells, mesh, false);
         let mut kept = self.wire.lock().unwrap_or_else(PoisonError::into_inner);
         let ask = |mut wire: Wire| wire.ask(request.clone(), 4 + 4 * GAINS).map(|answer| (wire, answer));
-        // The service can have ended since the last photo.
         let again = kept.take().and_then(|wire| ask(wire).ok());
         let (wire, answer) = again.map_or_else(|| ask(open(&self.path)?), Ok)?;
         let gains = gains(&answer)?;
@@ -78,16 +69,13 @@ impl PhotoShading {
     }
 }
 
-/// A session with a service for lens shading.
 pub(crate) struct ShadingService {
     wire: Wire,
     path: Arc<Path>,
-    /// See `PhotoShading`.
     photos: Arc<Mutex<Option<Wire>>>,
     readout: [u32; 2],
     /// See `shading_light` in the tuning.
     light: (f32, f32),
-    /// The frame that it works on.
     frame: u32,
 }
 
@@ -103,7 +91,6 @@ impl ShadingService {
         })
     }
 
-    /// For a photo of the scene in `cells`.
     pub fn photo(&self, cells: &Cells) -> PhotoShading {
         PhotoShading {
             path: self.path.clone(),
@@ -114,24 +101,20 @@ impl ShadingService {
         }
     }
 
-    /// The service still works on an earlier frame, so this one would be late.
     pub fn busy(&self) -> bool {
         self.wire.waiting > 0
     }
 
-    /// Correct `mesh`, which the tuning has for this light, with what a frame shows.
     pub fn submit(&mut self, frame: u32, lux: f32, cells: &Cells, mesh: &ShadingMesh) {
         self.frame = frame;
         self.wire.send(request(self.readout, darkest(lux, self.light), cells, mesh, true), 4 + 4 * GAINS);
     }
 
-    /// Corrected gains, and the frame that they come from.
     pub fn receive(&mut self) -> io::Result<Option<(u32, Vec<f32>)>> {
         self.wire.receive()?.map(|answer| Ok((self.frame, gains(&answer)?))).transpose()
     }
 }
 
-/// A new session of the service.
 fn open(path: &Path) -> io::Result<Wire> {
     let mut wire = Wire::new(connect(path)?)?;
     wire.send(b"C\0\0\0\0".to_vec(), 0);
@@ -156,7 +139,6 @@ fn darkest(lux: f32, (bright, dark): (f32, f32)) -> u8 {
     (1.0 + 3.0 * share + 0.5) as u8
 }
 
-/// `slowly`: change little from frame to frame.
 fn request(readout: [u32; 2], darkest: u8, cells: &Cells, mesh: &ShadingMesh, slowly: bool) -> Vec<u8> {
     let longs = |values: &[u32]| values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>();
     // Cells of whole pixel pairs.
@@ -211,7 +193,6 @@ mod tests {
             let mut request = vec![0; 5];
             client.read_exact(&mut request).unwrap();
             assert_eq!(request, b"C\0\0\0\0");
-            // The second answer is no lens shading.
             for (level, gain) in [(1, 1.5), (4, 0.5)] {
                 let mut request = vec![0; REQUEST];
                 client.read_exact(&mut request).unwrap();
@@ -221,7 +202,6 @@ mod tests {
                     [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map(long),
                     [17, 13, 38, 38, 8, 120, 90, 4624, 3468, 144, 144]
                 );
-                // Behind the settings, the cells without what the driver added, then the mesh.
                 assert_eq!(
                     [28 + 1, 28 + 7, 28 + 13, 28 + 7 + 6 * 767 + 5, 28 + 7 + 6 * 768].map(long),
                     [768, 0, 1, 767, 0]
@@ -247,7 +227,6 @@ mod tests {
         assert_eq!(ask(8, 300.0).unwrap_err().kind(), io::ErrorKind::InvalidData);
         server.join().unwrap();
 
-        // A photo has its own connection, and nothing to do with the frames before.
         let (path, server) = serve("photo-shading", move |mut client| {
             client.read_exact(&mut [0; 5]).unwrap();
             for gain in [1.5, 1.25] {
@@ -259,12 +238,10 @@ mod tests {
             }
         });
         let photo = PhotoShading { path: path.into(), ..service.photo(&cells) };
-        // The second one shares the connection.
         assert_eq!(photo.correct(300.0, &mesh).unwrap(), vec![1.5; GAINS]);
         assert!(service.photo(&cells).wire.lock().unwrap().is_some());
         assert_eq!(photo.correct(300.0, &mesh).unwrap(), vec![1.25; GAINS]);
         server.join().unwrap();
-        // The service has ended. The next photo starts it again.
         let (path, server) = serve("photo-shading-again", move |mut client| {
             client.read_exact(&mut vec![0; 5 + REQUEST]).unwrap();
             client.write_all(&answer(0, 1.75)).unwrap();
@@ -294,7 +271,6 @@ mod tests {
         assert_eq!(rows(&whole), want);
     }
 
-    /// The gains that the original gave the hardware for photos, from the same light and cells.
     #[test]
     #[ignore = "needs a Galaxy A52 with the service, and recorded photos"]
     fn photos_as_recorded() {
@@ -308,7 +284,6 @@ mod tests {
             let (width, height) = (fields.long(8), fields.long(12));
             let stride = (width * 5 / 4).next_multiple_of(16);
             let tree = fs::read(file.with_extension("tree")).unwrap();
-            // The driver knows each size with the order of its sensor only.
             let open = |order: BayerOrder| {
                 let raw = PixelFormat { width, height, fourcc: order.packed(), stride, size: stride * height };
                 Developer::open(&tree, None, raw)

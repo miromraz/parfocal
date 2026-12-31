@@ -21,37 +21,26 @@ use std::{
 };
 
 pub(crate) struct Session {
-    /// Of the camera, for messages.
     name: String,
     exposure: ExposureService,
-    /// The newest one.
     decision: Decision,
-    /// For a photo with flash, oldest first.
     lamps: Vec<(Decision, Lamp)>,
     line_ns: f64,
     readout: (u32, u32),
     focus: Option<FocusService>,
-    /// Where the focus service wants to measure.
     windows: Option<FocusWindows>,
     /// Statistics for the focus, until the phase image of their frame is there.
     unsharp: Option<RawStatistics>,
-    /// The last frame whose statistics the services got.
     served: Option<u32>,
-    /// Frames since the last phase image.
     blind: u32,
     shading: Option<ShadingService>,
-    /// What the newest frames show, for the lens shading.
     cells: VecDeque<(u32, Cells)>,
-    /// Corrected lens shading with the frames that it comes from, newest last.
     gains: VecDeque<(u32, Vec<f32>)>,
     detector: Option<FaceService>,
-    /// The newest ones.
     faces: Faces,
-    /// How many there were in each of the newest pictures.
     crowd: VecDeque<usize>,
 }
 
-/// More frames than a decision needs to show.
 const RECENT: usize = 8;
 
 /// Samsung's camera shows more of a group after so many pictures with faces.
@@ -60,27 +49,24 @@ const CROWD: usize = 11;
 /// After this many frames, focus without phase images. Until then they may only be late.
 const BLIND: u32 = 10;
 
-/// Whether the services should get this frame after the last one that they got. A lens follows
-/// 60 steps a second, and the statistics of every frame in slow motion would keep the processor busy.
+/// A lens follows 60 steps a second, and the statistics of every frame in slow motion would keep the
+/// processor busy.
 fn due(served: Option<u32>, sequence: u32, frame_ns: f64) -> bool {
     served.is_none_or(|last| f64::from(sequence.wrapping_sub(last)) * frame_ns > 16e6)
 }
 
-/// Services for readouts that they know. One of them has to be there now, or the stream needs
-/// the readout for its frame rate.
+/// One of the services has to be there now, or the stream needs the readout for its frame rate.
 pub(crate) fn readouts(services: &[ControlService]) -> Vec<(u32, u32)> {
     services.iter().filter(|s| s.fps.is_some() || s.exposure.exists()).map(|s| s.readout).collect()
 }
 
-/// Whether one of them moves the lens.
 pub(crate) fn focuses(services: &[ControlService]) -> bool {
     services.iter().filter_map(|s| s.focus.as_ref()).any(|f| f.socket.exists())
 }
 
 impl Session {
-    /// Connect with the services for a readout and give them `control`, before the stream
-    /// starts. `recorded` is the size of the picture if it is for a recording. `None` means
-    /// that our own control has to do it.
+    /// Call it before the stream starts. `recorded` is the size of the picture if it is for a
+    /// recording. `None` means that our own control has to do it.
     pub fn open(
         name: &str,
         services: &[ControlService],
@@ -108,7 +94,6 @@ impl Session {
                 eprintln!("{name}: {} moves the lens", path.display());
                 control.follow_focus(Some(connected.start()), FocusState::Scanning);
                 if control.manual().focus_once {
-                    // The app has not seen any result yet.
                     connected.set_once(true);
                     connected.trigger();
                 }
@@ -144,7 +129,6 @@ impl Session {
         })
     }
 
-    /// Look for faces in the pictures of this stream, if the phone has a service for that.
     pub fn find_faces(&mut self, services: &[ControlService], pictures: &[DmaBuf], format: PixelFormat) {
         let path = services.iter().find(|s| s.readout == self.readout).and_then(|s| s.faces.as_ref());
         let Some(path) = path else { return };
@@ -157,8 +141,6 @@ impl Session {
         }
     }
 
-    /// Give a finished picture to the face service, if it waits for one. The driver must not have
-    /// it back yet.
     pub fn look(&mut self, frame: &Frame, capture: &mut impl HardwareIspBackend) {
         let Some(detector) = self.detector.as_mut().filter(|d| !d.busy()) else { return };
         let shown = capture.shown(frame.sequence).map_err(io::Error::other);
@@ -167,12 +149,10 @@ impl Session {
         }
     }
 
-    /// Those in the newest pictures, as parts of the readout.
     pub fn faces(&self) -> &[Part] {
         &self.faces.found
     }
 
-    /// How many faces each of the last few pictures had at least.
     pub fn face_count(&self) -> usize {
         self.crowd.iter().copied().min().filter(|_| self.crowd.len() == CROWD).unwrap_or(0)
     }
@@ -196,7 +176,6 @@ impl Session {
         self.spread(Faces::none());
     }
 
-    /// Tell the other services, also when a face is gone.
     fn spread(&mut self, faces: Faces) {
         self.exposure.faces(&faces.message);
         if let Some(focus) = &mut self.focus {
@@ -209,24 +188,20 @@ impl Session {
         self.faces = faces;
     }
 
-    /// Where to measure contrast.
     pub fn windows(&self) -> Option<&FocusWindows> {
         self.windows.as_ref()
     }
 
-    /// Search the focus again.
     pub fn trigger_focus(&mut self) {
         if let Some(focus) = &mut self.focus {
             focus.trigger();
         }
     }
 
-    /// Whether no search goes on. Without a service for the lens, there is none.
     pub fn focus_rests(&self) -> bool {
         self.focus.as_ref().is_none_or(|focus| focus.state() != FocusState::Scanning)
     }
 
-    /// Plan a photo with flash. The decisions for it come from `lamps`.
     pub fn flash(&mut self, always: bool, control: &ControlLoop) -> io::Result<()> {
         let manual = control.manual();
         if manual.exposure_us.is_some() || manual.gain.is_some() || manual.lock_time || manual.lock_gain {
@@ -239,24 +214,21 @@ impl Session {
         self.exposure.flash(always, self.focus.is_some() && manual.focus.is_none())
     }
 
-    /// Whether the newest statistics have their decision. Frames of a series have none.
     #[cfg(test)]
     pub fn answered(&self) -> bool {
         self.exposure.idle() && self.focus.as_ref().is_none_or(|focus| !focus.busy())
     }
 
-    /// New decisions for a photo with flash.
     pub fn lamps(&mut self) -> Vec<(Decision, Lamp)> {
         mem::take(&mut self.lamps)
     }
 
-    /// The search that such a decision wanted is over.
     pub fn focused(&mut self) {
         self.exposure.focused();
     }
 
-    /// Exchange measurements and decisions with the services. `shown` and `meter` are the
-    /// parts of the readout to show and to measure. After an error the session is over.
+    /// `shown` and `meter` are the parts of the readout to show and to measure. After an error the
+    /// session is over.
     pub fn advance(
         &mut self,
         control: &mut ControlLoop,
@@ -271,7 +243,6 @@ impl Session {
                 decision.light.led = if photo { lamp.share } else { 0.0 };
                 self.lamps.push((decision, lamp));
                 if photo {
-                    // The stream goes on as it is.
                     continue;
                 }
             }
@@ -280,7 +251,6 @@ impl Session {
         }
         while let Some(statistics) = capture.take_raw_statistics() {
             if control.processing(statistics.sequence).series.is_some() {
-                // It would follow an exposure that it did not choose.
                 continue;
             }
             if let Some(cells) = self.shading.as_ref().and_then(|_| Cells::of(&statistics.data)) {
@@ -313,7 +283,6 @@ impl Session {
         Ok(())
     }
 
-    /// Correct the lens shading for a decision with the frame that it was made from.
     fn shade(&mut self, decision: &Decision, capture: &impl HardwareIspBackend) {
         let Some(service) = self.shading.as_mut().filter(|s| !s.busy()) else { return };
         let Some((frame, cells)) = self.cells.iter().find(|(frame, _)| *frame == decision.sequence) else { return };
@@ -334,13 +303,11 @@ impl Session {
         Ok(())
     }
 
-    /// The lens shading for a decision that was made from this frame. The service can have left
-    /// out some frames.
+    /// For a decision that was made from this frame. The service can have left out some frames.
     pub fn shading_gains(&self, frame: u32) -> Option<&[f32]> {
         self.gains.iter().rev().find(|(from, _)| *from <= frame).map(|(_, gains)| &gains[..])
     }
 
-    /// For the lens shading of a photo that is taken now.
     pub fn photo_shading(&self) -> Option<PhotoShading> {
         Some(self.shading.as_ref()?.photo(&self.cells.back()?.1))
     }
@@ -369,7 +336,6 @@ impl Session {
         if phase.is_some() {
             self.blind = 0;
         } else if capture.has_phase() && self.blind < BLIND {
-            // It is still on the way.
             self.unsharp = Some(statistics);
             return Ok(());
         }
@@ -397,7 +363,7 @@ impl Session {
         };
         self.exposure.wish(Wishes {
             compensation: manual.exposure_compensation,
-            // It would run away from an exposure that it did not choose.
+            // The service would run away from an exposure that it did not choose.
             lock: held == Held::Neither
                 && (manual.lock_time || manual.lock_gain || manual.exposure_us.is_some() || manual.gain.is_some()),
             flat: manual.flat,
@@ -406,20 +372,17 @@ impl Session {
         });
     }
 
-    /// End it, and let our own control go on.
     pub fn fail(self, control: &mut ControlLoop, error: &io::Error) {
         eprintln!("{}: the control service failed: {error}, using our own control", self.name);
         control.unfollow();
         control.unfollow_focus();
     }
 
-    /// Expose a photo as the service wants it, with a sensor mode of this line time, and as `control` has it if
-    /// the exposure is by hand. The light is that of the viewfinder's last frame.
+    /// For a sensor mode of this line time. The light is that of the viewfinder's last frame.
     pub fn photo(&mut self, line_ns: f64, control: &mut ControlLoop) -> io::Result<()> {
         control.share(self.exposure.halves);
         let d = &self.decision;
         let photo = match control.held() {
-            // The service has an exposure that it did not choose then.
             (Some(_), Some(_)) => PhotoExposure {
                 frame_lines: d.frame_lines,
                 exposure_lines: d.exposure_lines,
@@ -436,7 +399,6 @@ impl Session {
         Ok(())
     }
 
-    /// The same for frames of this stream, each with a brightness correction in stops.
     pub fn series(&mut self, stops: &[f32]) -> io::Result<Vec<Decision>> {
         if self.decision.merge.is_some() {
             return Err(io::Error::new(io::ErrorKind::Unsupported, "the sensor merges exposures"));
@@ -450,14 +412,12 @@ impl Session {
         photos.ok_or_else(|| io::Error::other("no exposure for a photo"))
     }
 
-    /// The newest decision, which describes the scene.
     pub fn decision(&self) -> &Decision {
         &self.decision
     }
 
-    /// Keep the session for the photo that may follow a viewfinder.
     pub fn keep(mut self) -> Kept {
-        // It holds the memory of the stream's pictures.
+        // The detector holds the memory of the stream's pictures.
         self.detector = None;
         let kept = Arc::new(Mutex::new(Some(self)));
         let slot = kept.clone();
@@ -471,14 +431,12 @@ impl Session {
     }
 }
 
-/// A session that ends by itself.
 pub(crate) type Kept = Arc<Mutex<Option<Session>>>;
 
 pub(crate) fn take(kept: &Kept) -> Option<Session> {
     kept.lock().unwrap_or_else(PoisonError::into_inner).take()
 }
 
-/// A decision with the exposure of a photo. `scale` is the ratio of the line times.
 fn taken_with(last: Decision, p: PhotoExposure, scale: f64) -> Decision {
     let scaled = |lines: u32| (f64::from(lines) * scale).round().max(1.0) as u32;
     let mut light = last.light;
@@ -533,7 +491,6 @@ mod tests {
         assert!(due(Some(500), 0, 4e6));
     }
 
-    /// A face, and then that it is gone.
     fn expect_faces(client: &mut UnixStream) {
         for face in [[1, 1, 900, 1000, 700, 800, 900], [0; 7]] {
             let mut message = [0; 500];
@@ -594,7 +551,6 @@ mod tests {
             Session::open("test", &services, (4624, 3468), range.line_ns, None, &mut control, None).unwrap();
         assert!(session.focus.is_some());
         let format = output_format(1440, 1080, NV12).unwrap();
-        // A missing service changes nothing.
         session.find_faces(&[service("/nowhere".into())], &[], format);
         assert!(session.detector.is_none());
         session.find_faces(&services, &[], format);
@@ -608,13 +564,11 @@ mod tests {
             }
         };
         wait(&mut session, true);
-        // The detector has ended by itself.
         three.join().unwrap();
         session.detector.as_mut().unwrap().ask(6);
         wait(&mut session, false);
         one.join().unwrap();
         two.join().unwrap();
-        // A group is one that stays.
         let mut see = |faces: usize, times: usize| {
             (0..times).for_each(|_| session.spread(Faces { message: vec![], found: vec![[0.0; 4]; faces] }));
             session.face_count()
