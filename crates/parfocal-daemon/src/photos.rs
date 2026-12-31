@@ -509,7 +509,7 @@ impl Photos {
                 Err(e) => {
                     // ponytail: only a control service knows these exposures. Without one, take them from
                     // `ControlLoop` when a phone without a service gets a library for them.
-                    eprintln!("no exposures for high dynamic range: {e}");
+                    eprintln!("a photo with the exposure of the viewfinder: {e}");
                     chosen = plan(Wish::Plain);
                 }
             }

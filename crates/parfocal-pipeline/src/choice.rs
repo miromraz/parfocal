@@ -64,8 +64,8 @@ impl Plan {
     }
 
     /// How to expose each raw frame, in the order to take them. A number is a correction in
-    /// stops of the exposure for photos with high dynamic range, with that of the user. `None` stands for the exposure
-    /// of an ordinary photo. The time and gain for both come from the exposure control.
+    /// stops of the exposure for photos, with that of the user. `None` stands for the exposure
+    /// of the viewfinder. The time and gain for both come from the exposure control.
     pub fn exposures(&self) -> Vec<Option<f32>> {
         let frames = |i: usize| std::iter::repeat_n(self.stops(i), self.pictures[i].1);
         self.order().into_iter().flat_map(frames).collect()
@@ -197,7 +197,9 @@ impl Choice {
         let equal = |kind: u32| {
             let count = (kind & 15) as usize;
             match kind >> 4 {
-                5 => Plan::equal(Kind::Merged, count),
+                // The original asks for new frames with the exposure of a photo, which can be longer than that of the
+                // viewfinder and then needs less gain.
+                5 => Plan { pictures: vec![(Some(0.0), count)], ..Plan::equal(Kind::Merged, count) },
                 8 => Plan { before: true, ..Plan::equal(Kind::Merged, count) },
                 11 => Plan::equal(Kind::Night, count),
                 _ => Plan::single(),
@@ -269,9 +271,11 @@ mod tests {
         let mut choice = choice();
         let mut plan =
             |lux, zoom, wish| choice.frame(&Scene { lux, gain: 1.0, contrast: 1.0, bright: Some((0, 0)), zoom }, wish);
+        let merged = Plan { pictures: vec![(Some(0.0), 3)], ..Plan::equal(Kind::Merged, 3) };
         assert_eq!(plan(200.0, 1.0, Wish::Automatic), Plan::single());
-        assert_eq!(plan(300.0, 1.0, Wish::Automatic), Plan::equal(Kind::Merged, 3));
-        assert_eq!(plan(200.0, 2.0, Wish::Automatic), Plan::equal(Kind::Merged, 3));
+        assert_eq!(plan(300.0, 1.0, Wish::Automatic), merged);
+        assert_eq!(plan(200.0, 2.0, Wish::Automatic), merged);
+        assert_eq!(merged.exposures(), [Some(0.0); 3]);
         assert_eq!(plan(400.0, 1.0, Wish::Automatic), Plan { before: true, ..Plan::equal(Kind::Merged, 5) });
         assert_eq!(plan(400.0, 1.0, Wish::Night), Plan::equal(Kind::Night, 12));
         assert_eq!(plan(200.0, 1.0, Wish::Night), Plan::single());
