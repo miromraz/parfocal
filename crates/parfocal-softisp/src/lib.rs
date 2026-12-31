@@ -1,4 +1,4 @@
-//! A zero-copy Vulkan ISP for MIPI packed RAW10.
+//! A zero-copy Vulkan ISP for raw Bayer and monochrome frames.
 //!
 //! The camera and consumer share one linear DMA-BUF per image with [VulkanIsp].
 //! Import pools once, then submit indices. Only the metering counters are mapped.
@@ -38,7 +38,7 @@ use buffer::{Buffer, Memory};
 use dispatch::{Dispatch, Slot};
 use gpu::Gpu;
 use parfocal_3a::{FrameStats, LensShading};
-use parfocal_v4l2::{BayerOrder, DmaBuf, FourCc, PixelFormat, Rect};
+use parfocal_v4l2::{BayerOrder, DmaBuf, FourCc, Packing, PixelFormat, RawFormat, Rect};
 use std::collections::VecDeque;
 use std::io::{self, Error, ErrorKind};
 use std::os::fd::{AsFd, BorrowedFd};
@@ -52,7 +52,7 @@ pub enum Demosaic {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct IspParams {
-    /// R, Gr, Gb and B as fractions of full scale. Rounded to RAW10 codes.
+    /// R, Gr, Gb and B as fractions of full scale. Rounded to the input bit depth.
     pub black_level: [f32; 4],
     pub digital_gain: f32,
     pub white_balance: [f32; 3],
@@ -107,7 +107,29 @@ pub const YUYV: FourCc = FourCc(u32::from_le_bytes(*b"YUYV"));
 pub const ARGB8888: FourCc = FourCc(u32::from_le_bytes(*b"AR24"));
 const ARGB32: FourCc = FourCc(u32::from_le_bytes(*b"BA24"));
 
-const PROCESSED: u32 = 4;
+const PROCESSED: u32 = u32::MAX;
+
+fn raw_code(f: PixelFormat, bayer: Option<BayerOrder>) -> io::Result<u32> {
+    let raw =
+        RawFormat::from_fourcc(f.fourcc).ok_or_else(|| Error::other(format!("unsupported raw format {}", f.fourcc)))?;
+    if raw.bayer != bayer
+        || !(4..=16384).contains(&f.width)
+        || !(4..=16384).contains(&f.height)
+        || f.stride < raw.packing.line_bytes(f.width)
+        || f.stride > f.size / f.height
+    {
+        return Err(Error::other(format!("invalid dimensions, stride, size or Bayer order for {f:?}")));
+    }
+    // shaders/raw.glsl. Packed RAW10 keeps the four fast pipeline codes.
+    let packing = match raw.packing {
+        Packing::Packed10 => 0,
+        Packing::Eight => 1,
+        Packing::Packed12 => 2,
+        Packing::Word10 => 3,
+        Packing::Word12 => 4,
+    };
+    Ok((packing << 3) | bayer.map_or(4, |b| b as u32))
+}
 
 fn output_code(code: FourCc) -> io::Result<u32> {
     match code {
@@ -215,6 +237,20 @@ impl VulkanIsp {
         })
     }
 
+    /// None selects monochrome and requires a matching greyscale fourcc.
+    pub fn import_sensor(
+        &mut self,
+        buffers: &[DmaBuf],
+        format: PixelFormat,
+        bayer: Option<BayerOrder>,
+    ) -> io::Result<()> {
+        self.idle()?;
+        let code = raw_code(format, bayer)?;
+        self.raw = Some(Pool::import(&self.gpu, buffers, format, code, self.output.as_ref())?);
+        self.crop = None;
+        Ok(())
+    }
+
     pub fn device_name(&self) -> &str {
         &self.gpu.name
     }
@@ -233,6 +269,10 @@ impl VulkanIsp {
 
     /// A standalone linear allocation, e.g. for replaying a raw file.
     pub fn allocate_dmabuf(&self, bytes: u32) -> io::Result<DmaBuf> {
+        if !self.gpu.can_export {
+            return DmaBuf::allocate(bytes as usize)
+                .map_err(|e| Error::other(format!("no Vulkan DMA-BUF export and no system allocation: {e}")));
+        }
         let mut b = Buffer::new(&self.gpu, bytes as usize, Memory::Export)?;
         Ok(b.dma.take().unwrap())
     }
@@ -242,6 +282,11 @@ impl VulkanIsp {
         check_output(format)?;
         if count == 0 {
             return Err(Error::other("empty output pool"));
+        }
+        if !self.gpu.can_export {
+            let buffers = (0..count).map(|_| self.allocate_dmabuf(format.size)).collect::<io::Result<Vec<_>>>()?;
+            self.import_output(&buffers, format)?;
+            return Ok(buffers);
         }
         let mut pool = Pool { buffers: Vec::new(), format, code: output_code(format.fourcc)? };
         let mut result = Vec::new();
@@ -309,10 +354,13 @@ impl VulkanIsp {
         if p.demosaic == Demosaic::Malvar && (o.width > c.width || o.height > c.height) {
             return Err(Error::other("Malvar demosaicing does not support enlargement"));
         }
-        let black = p.black_level.map(|b| (b * 1023.).round() as u32);
-        let gains = p.white_balance.map(|v| v * p.digital_gain);
+        let white = (1u32 << RawFormat::from_fourcc(f.fourcc).unwrap().packing.bits()) - 1;
+        let black = p.black_level.map(|b| (b * white as f32).round() as u32);
+        let mono = src.code & 4 != 0;
+        let gains = if mono { [p.digital_gain; 3] } else { p.white_balance.map(|v| v * p.digital_gain) };
+        let matrix = if mono { IspParams::default().colour_matrix } else { p.colour_matrix };
         if p.black_level.iter().any(|&v| !(0.0..1.0).contains(&v))
-            || black.contains(&1023)
+            || black.contains(&white)
             || gains.iter().any(|&v| !v.is_finite() || v <= 0.)
             || p.digital_gain <= 0.
             || p.colour_matrix.iter().flatten().any(|v| !v.is_finite())
@@ -334,9 +382,9 @@ impl VulkanIsp {
             window,
             black,
             gain,
-            row(p.colour_matrix[0], self.grid_size[0]),
-            row(p.colour_matrix[1], self.grid_size[1]),
-            row(p.colour_matrix[2], 0),
+            row(matrix[0], self.grid_size[0]),
+            row(matrix[1], self.grid_size[1]),
+            row(matrix[2], 0),
         ])
     }
 }
@@ -345,26 +393,7 @@ impl SoftIsp for VulkanIsp {
     type Error = Error;
 
     fn import_raw(&mut self, buffers: &[DmaBuf], format: PixelFormat, bayer: BayerOrder) -> io::Result<()> {
-        self.idle()?;
-        let f = format;
-        if f.fourcc != bayer.packed()
-            || !(4..=16384).contains(&f.width)
-            || !(4..=16384).contains(&f.height)
-            || f.width % 4 != 0
-            || f.stride < f.width / 4 * 5
-            || f.stride > f.size / f.height
-        {
-            return Err(Error::other("invalid packed RAW10 format, stride, size or Bayer order"));
-        }
-        let phase = match bayer {
-            BayerOrder::RGGB => 0,
-            BayerOrder::GRBG => 1,
-            BayerOrder::GBRG => 2,
-            BayerOrder::BGGR => 3,
-        };
-        self.raw = Some(Pool::import(&self.gpu, buffers, f, phase, self.output.as_ref())?);
-        self.crop = None;
-        Ok(())
+        self.import_sensor(buffers, format, Some(bayer))
     }
 
     fn import_processed(&mut self, buffers: &[DmaBuf], format: PixelFormat) -> io::Result<()> {

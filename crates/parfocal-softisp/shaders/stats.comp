@@ -9,9 +9,9 @@ layout(binding = 2, std430) buffer Meter {
 };
 
 uint linear10(uvec2 xy) {
-    uint b = black[phase(xy)];
-    uint span = 1023u - b;
-    return ((max(raw10(xy), b) - b) * 1023u + span / 2u) / span;
+    uint b = black[mono() ? 0u : phase(xy)];
+    uint span = white() - b;
+    return ((max(sampleAt(xy), b) - b) * 1023u + span / 2u) / span;
 }
 
 void main() {
@@ -28,6 +28,7 @@ void main() {
     uint c = linear10(base + (delta ^ uvec2(0, 1)));
     uint d = linear10(base + (delta ^ 1u));
     uint g = (b + c + 1u) / 2u;
+    if (mono()) a = g = d = (a + b + c + d + 2u) / 4u;
     atomicAdd(bins[(54u * a + 183u * g + 19u * d) >> 10], 1u);
     if (min(min(a, b), min(c, d)) > 0u && max(max(a, b), max(c, d)) < 1023u) {
         atomicAdd(sumR, a);

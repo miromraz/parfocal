@@ -22,9 +22,9 @@ float linear(ivec2 pos) {
     // Reflect at the sensor edge. Clamping would change the Bayer phase.
     // Unused lanes may extend past the reflected region on very small sensors.
     uvec2 xy = uvec2(max(ivec2(0), min(abs(pos), 2 * ivec2(src.xy) - 2 - abs(pos))));
-    uint channel = phase(xy);
+    uint channel = mono() ? 0u : phase(xy);
     float b = float(black[channel]);
-    float v = max(0., float(raw10(xy)) - b) / (1023. - b);
+    float v = max(0., float(sampleAt(xy)) - b) / (float(white()) - b);
     if (!fast && red.w > 0.) {
         vec2 last = vec2(red.w, green.w) - 1.;
         vec2 loc = vec2(xy) * last / vec2(src.xy - 1u);
@@ -59,6 +59,7 @@ vec4 four(ivec2 pos) {
 
 vec3 demosaic(int i, uint cfa) {
     float x = tile[i];
+    if (mono()) return vec3(x);
     float h = tile[i-1] + tile[i+1];
     float v = tile[i-pitch] + tile[i+pitch];
     float d = tile[i-pitch-1] + tile[i-pitch+1] + tile[i+pitch-1] + tile[i+pitch+1];

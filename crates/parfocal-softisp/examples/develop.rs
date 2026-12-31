@@ -3,7 +3,7 @@
 mod support;
 
 use parfocal_softisp::{output_format, Demosaic, IspParams, SoftIsp, VulkanIsp, ARGB8888};
-use parfocal_v4l2::{BayerOrder, PixelFormat};
+use parfocal_v4l2::{FourCc, PixelFormat, RawFormat};
 use serde::Deserialize;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
@@ -15,7 +15,7 @@ struct Capture {
     height: u32,
     stride: u32,
     bayer: String,
-    bit_depth: u8,
+    bit_depth: u32,
     fourcc: String,
     sequence: u32,
     black_level: Option<[u16; 4]>,
@@ -27,16 +27,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("usage: develop INPUT.bin INPUT.toml WIDTHxHEIGHT OUT.ppm [GAIN [R G B]]".into());
     }
     let meta: Capture = toml::from_str(&fs::read_to_string(&args[2])?)?;
-    let bayer = BayerOrder::ALL.into_iter().find(|b| format!("{b:?}") == meta.bayer).ok_or("unknown Bayer order")?;
-    if meta.bit_depth != 10 || meta.fourcc != bayer.packed().to_string() {
-        return Err("expected packed RAW10 matching the Bayer order".into());
+    let fourcc = FourCc(u32::from_le_bytes(meta.fourcc.as_bytes().try_into()?));
+    let layout = RawFormat::from_fourcc(fourcc).ok_or("unsupported raw format")?;
+    let bayer = layout.bayer.map_or_else(|| "mono".to_string(), |b| format!("{b:?}"));
+    if meta.bit_depth != layout.packing.bits() || meta.bayer != bayer {
+        return Err("fourcc does not match the bit depth or Bayer order".into());
     }
     let size = meta.stride.checked_mul(meta.height).ok_or("frame size overflow")?;
-    let raw = PixelFormat { width: meta.width, height: meta.height, stride: meta.stride, size, fourcc: bayer.packed() };
+    let raw = PixelFormat { width: meta.width, height: meta.height, stride: meta.stride, size, fourcc };
     let (w, h) = args[3].split_once('x').ok_or("expected WIDTHxHEIGHT")?;
     let output = output_format(w.parse()?, h.parse()?, ARGB8888)?;
     let params = IspParams {
-        black_level: meta.black_level.unwrap_or([0; 4]).map(|b| f32::from(b) / 1023.),
+        black_level: meta.black_level.unwrap_or([0; 4]).map(|b| f32::from(b) / ((1u32 << meta.bit_depth) - 1) as f32),
         digital_gain: args.get(5).map(|s| s.parse()).transpose()?.unwrap_or(1.),
         white_balance: if args.len() == 9 { [args[6].parse()?, args[7].parse()?, args[8].parse()?] } else { [1.; 3] },
         demosaic: Demosaic::Malvar,
@@ -49,9 +51,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     eprintln!("{}  {}x{} {bayer:?} stride {} to {}", isp.device_name(), raw.width, raw.height, raw.stride, args[3]);
     let input = isp.allocate_dmabuf(size)?;
     let bytes = fs::read(&args[1])?;
-    support::write_dma(&input, bytes.get(..size as usize).ok_or("short RAW10 file")?)?;
+    support::write_dma(&input, bytes.get(..size as usize).ok_or("short raw file")?)?;
     drop(bytes);
-    isp.import_raw(&[input], raw, bayer)?;
+    isp.import_sensor(&[input], raw, layout.bayer)?;
     let buffers = isp.allocate_output(1, output)?;
     isp.submit(meta.sequence, 0, 0, &params)?;
     let stats = loop {

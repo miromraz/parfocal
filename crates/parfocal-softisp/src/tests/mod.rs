@@ -455,3 +455,82 @@ fn rejects_bad_layouts() {
     assert!(check_output(f).is_err());
     assert_eq!(output_format(13, 15, ARGB32).unwrap().size, 780);
 }
+
+#[test]
+fn raw_layouts_and_monochrome() {
+    let mut isp = device();
+    for row in [
+        [b"RGGB", b"GRBG", b"GBRG", b"BA81", b"GREY"],
+        [b"pRAA", b"pgAA", b"pGAA", b"pBAA", b"Y10P"],
+        [b"pRCC", b"pgCC", b"pGCC", b"pBCC", b"Y12P"],
+        [b"RG10", b"BA10", b"GB10", b"BG10", b"Y10 "],
+        [b"RG12", b"BA12", b"GB12", b"BG12", b"Y12 "],
+    ] {
+        for (phase, code) in row.into_iter().enumerate() {
+            let fourcc = FourCc(u32::from_le_bytes(*code));
+            let raw = RawFormat::from_fourcc(fourcc).unwrap();
+            let stride = raw.packing.line_bytes(20) + 3;
+            let f = PixelFormat { width: 20, height: 12, stride, size: 12 * stride, fourcc };
+            let bayer = BayerOrder::ALL.get(phase).copied();
+            let code = raw_code(f, bayer).unwrap();
+            assert!(raw_code(PixelFormat { stride: stride - 4, ..f }, bayer).is_err());
+            let mut bytes = vec![0; f.size as usize];
+            let white = (1 << raw.packing.bits()) - 1;
+            let values = [white / 2 + 1, white / 3, white / 3, white / 5];
+            for (y, line) in bytes.chunks_exact_mut(stride as usize).enumerate() {
+                for x in 0..20 {
+                    let v: u16 = if phase == 4 {
+                        if x % 2 == 0 {
+                            0
+                        } else {
+                            white
+                        }
+                    } else {
+                        values[phase ^ (x % 2 + 2 * (y % 2))]
+                    };
+                    match raw.packing {
+                        Packing::Eight => line[x] = v as u8,
+                        Packing::Packed10 => {
+                            line[x / 4 * 5 + x % 4] = (v >> 2) as u8;
+                            line[x / 4 * 5 + 4] |= ((v & 3) << (x % 4 * 2)) as u8;
+                        }
+                        Packing::Packed12 => {
+                            line[x / 2 * 3 + x % 2] = (v >> 4) as u8;
+                            line[x / 2 * 3 + 2] |= ((v & 15) << (x % 2 * 4)) as u8;
+                        }
+                        _ => line[x * 2..x * 2 + 2].copy_from_slice(&v.to_le_bytes()),
+                    }
+                }
+            }
+            if isp.gpu.memory_fd.is_some() {
+                let dma = isp.allocate_dmabuf(f.size).unwrap();
+                support::write_dma(&dma, &bytes).unwrap();
+                isp.import_sensor(&[dma], f, bayer).unwrap();
+            } else {
+                let mut buf = Buffer::new(&isp.gpu, f.size as usize, Memory::Host).unwrap();
+                buf.write(&bytes).unwrap();
+                isp.raw = Some(Pool { buffers: vec![buf], format: f, code });
+            }
+            output(&mut isp, output_format(20, 12, ARGB8888).unwrap(), 1, false);
+            let mut params = IspParams::default();
+            if bayer.is_none() {
+                params.white_balance = [2., 1., 0.5];
+            }
+            isp.submit(7, 0, 0, &params).unwrap();
+            let stats = finish(&mut isp);
+            let image = pixels(&isp, 0);
+            if bayer.is_none() {
+                assert!(image.chunks_exact(8).all(|p| p == [0, 0, 0, 255, 255, 255, 255, 255]), "{fourcc}");
+                assert_eq!(stats.mean_rgb, [stats.mean_rgb[0]; 3]);
+            } else {
+                for (i, c) in [0, 1, 3].into_iter().enumerate() {
+                    let v = f32::from(values[c]) / f32::from(white);
+                    let expected = (v * 1023.).round() / 1023.;
+                    assert!((stats.mean_rgb[i] - expected).abs() < 0.00001, "{fourcc} {stats:?}");
+                    let gamma = ((1.055 * v.powf(1. / 2.4) - 0.055) * 255.).round() as u8;
+                    assert!(image.chunks_exact(4).all(|p| p[2 - i].abs_diff(gamma) <= 1), "{fourcc}");
+                }
+            }
+        }
+    }
+}

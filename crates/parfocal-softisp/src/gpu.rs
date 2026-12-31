@@ -53,7 +53,7 @@ pub struct Gpu {
 impl Gpu {
     pub fn open(require_dma: bool) -> Result<Self> {
         // SAFETY: Vulkan's loader stays loaded for the entire instance lifetime.
-        let entry = unsafe { Entry::load() }.map_err(Error::other)?;
+        let entry = unsafe { Entry::load() }.map_err(|e| Error::other(format!("cannot load Vulkan 1.1: {e}")))?;
         let app = vk::ApplicationInfo::default().application_name(c"parfocal").api_version(vk::API_VERSION_1_1);
         // SAFETY: application metadata lives through create_instance.
         let handle = unsafe { entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None) }
@@ -67,6 +67,9 @@ impl Gpu {
             let props = unsafe { api.get_physical_device_properties(gpu) };
             props.device_type == vk::PhysicalDeviceType::CPU
         });
+        if devices.is_empty() {
+            return Err(Error::other("no Vulkan devices, need Vulkan 1.1 compute"));
+        }
         let mut issues = Vec::new();
         for gpu in devices {
             // SAFETY: all property queries use a physical device of api.

@@ -105,7 +105,7 @@ impl Slot {
             8
         };
         let meter = [src, [step, u32::from(window.is_some()), 0, 0], area, black];
-        let aligned = stride % 4 == 0 && (code != 0 || width % 4 == 0);
+        let aligned = src[3] < 4 && stride % 4 == 0 && (code != 0 || width % 4 == 0);
         let unshaded = frame.params[5][3] == 0;
         let native = (width, height) == (crop_w, crop_h);
         let pipeline = match frame.demosaic {
