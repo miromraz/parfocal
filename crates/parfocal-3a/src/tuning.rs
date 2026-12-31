@@ -23,6 +23,8 @@ pub struct Tuning {
     #[serde(default)]
     pub colour_matrix: Vec<ColourMatrix>,
     pub lens_shading: Option<LensShading>,
+    pub calibration: Option<[Calibration; 2]>,
+    pub noise: Option<NoiseModel>,
     /// For a service that corrects the lens shading: up to the first light index it counts nearly
     /// all of the picture, and from the second one only what is not too dark.
     pub shading_light: Option<(f32, f32)>,
@@ -72,6 +74,52 @@ pub struct ColourMatrix {
     pub rows: [[f32; 3]; 3],
 }
 
+/// Measured under one light. Gains are G/R and G/B on the grey patches.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Calibration {
+    pub gains: [f32; 2],
+    pub matrix: [[f32; 3]; 3],
+    pub shading: LensShading,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NoiseModel {
+    pub readout: (u32, u32),
+    pub samples: Vec<Noise>,
+}
+
+/// In sensor codes after black subtraction, variance = read + shot * signal.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Noise {
+    pub gain: f32,
+    pub black: [f32; 4],
+    pub read: f32,
+    pub shot: f32,
+}
+
+impl NoiseModel {
+    fn at(&self, size: (u32, u32), gain: f32) -> Option<Noise> {
+        if self.readout != size {
+            return None;
+        }
+        let samples = &self.samples;
+        let i = samples.partition_point(|s| s.gain < gain);
+        let a = *samples.get(i.saturating_sub(1))?;
+        let Some(b) = samples.get(i).filter(|_| i > 0) else { return Some(a) };
+        let t = (gain - a.gain) / (b.gain - a.gain);
+        let mix = |x: f32, y: f32| x + t * (y - x);
+        Some(Noise {
+            gain,
+            black: std::array::from_fn(|i| mix(a.black[i], b.black[i])),
+            read: mix(a.read.sqrt(), b.read.sqrt()).powi(2),
+            shot: mix(a.shot, b.shot),
+        })
+    }
+}
+
 /// Gain grids in row order, stretched over the full sensor area.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -82,6 +130,24 @@ pub struct LensShading {
     pub gr: Vec<f32>,
     pub gb: Vec<f32>,
     pub b: Vec<f32>,
+}
+
+impl LensShading {
+    pub fn at(&self, channel: usize, x: f32, y: f32) -> f32 {
+        let plane = [&self.r, &self.gr, &self.gb, &self.b][channel];
+        let (columns, rows) = (self.columns, self.rows);
+        let split = |at: f32, points: usize| {
+            let at = at.clamp(0.0, 1.0) * (points - 1) as f32;
+            let first = (at as usize).min(points - 2);
+            (first, at - first as f32)
+        };
+        let ((column, fx), (row, fy)) = (split(x, columns), split(y, rows));
+        let line = |row: usize| {
+            let i = row * columns + column;
+            plane[i] + (plane[i + 1] - plane[i]) * fx
+        };
+        line(row) + (line(row + 1) - line(row)) * fy
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,11 +168,29 @@ impl Tuning {
             ("black_level", tuning.is_none_or(|t| t.black_level.is_none())),
             ("exposure_delay", tuning.is_none_or(|t| t.exposure_delay.is_none())),
             ("gain_delay", tuning.is_none_or(|t| t.gain_delay.is_none())),
-            ("colour_matrix", tuning.is_none_or(|t| t.colour_matrix.is_empty())),
-            ("lens_shading", tuning.is_none_or(|t| t.lens_shading.is_none())),
+            ("colour_matrix", tuning.is_none_or(|t| t.colour_matrix.is_empty() && t.calibration.is_none())),
+            ("lens_shading", tuning.is_none_or(|t| t.shading().is_none())),
         ];
         let names: Vec<_> = missing.into_iter().filter_map(|(name, absent)| absent.then_some(name)).collect();
         (!names.is_empty()).then(|| format!("uncalibrated fields: {}", names.join(", ")))
+    }
+
+    pub fn black_at(&self, size: (u32, u32), gain: f32) -> Option<[f32; 4]> {
+        self.noise
+            .as_ref()
+            .and_then(|model| model.at(size, gain))
+            .map(|n| n.black)
+            .or_else(|| self.black_level.map(|b| b.map(f32::from)))
+    }
+
+    pub fn variance(&self, size: (u32, u32), gain: f32) -> [f32; 2] {
+        let Some(n) = self.noise.as_ref().and_then(|model| model.at(size, gain)) else { return [0.; 2] };
+        let span = ((1u32 << self.bit_depth) - 1) as f32 - n.black.iter().sum::<f32>() * 0.25;
+        [n.read / (span * span), n.shot / span]
+    }
+
+    pub fn shading(&self) -> Option<&LensShading> {
+        self.lens_shading.as_ref().or_else(|| self.calibration.as_ref().map(|c| &c[0].shading))
     }
 
     pub fn parse(text: &str) -> Result<Self, TuningError> {
@@ -133,7 +217,42 @@ impl Tuning {
         if t.colour_matrix.iter().flat_map(|m| m.rows.iter().flatten()).any(|v| !v.is_finite()) {
             return fail("colour_matrix has a value that is not finite");
         }
-        if let Some(s) = &t.lens_shading {
+        let white = ((1u32 << t.bit_depth) - 1) as f32;
+        if let Some(model) = &t.noise {
+            if model.readout.0 == 0 || model.readout.1 == 0 || model.samples.is_empty() {
+                return fail("noise needs a readout size and measured samples");
+            }
+            if !model.samples.is_sorted_by(|a, b| a.gain < b.gain)
+                || model.samples.iter().any(|n| {
+                    !n.gain.is_finite()
+                        || n.gain <= 0.
+                        || !n.read.is_finite()
+                        || n.read < 0.
+                        || !n.shot.is_finite()
+                        || n.shot <= 0.
+                        || n.black.iter().any(|b| !(0.0..white).contains(b))
+                })
+            {
+                return fail(
+                    "noise needs rising gains, black below white and finite non-negative variance with positive slope",
+                );
+            }
+        }
+        if let Some([a, b]) = &t.calibration {
+            if t.lens_shading.is_some() || !t.colour_matrix.is_empty() {
+                return fail("calibration replaces colour_matrix and lens_shading");
+            }
+            if (a.shading.columns, a.shading.rows) != (b.shading.columns, b.shading.rows)
+                || [a, b].iter().any(|c| {
+                    c.gains.iter().any(|g| !(0.25..=8.).contains(g))
+                        || c.matrix.iter().flatten().any(|x| !x.is_finite())
+                })
+                || 1.1 * a.gains[0] / a.gains[1] >= b.gains[0] / b.gains[1]
+            {
+                return fail("calibration needs warm then cool light with at least 10% change in B/R, finite matrices and matching grids");
+            }
+        }
+        for s in t.lens_shading.iter().chain(t.calibration.iter().flatten().map(|c| &c.shading)) {
             let cells = s.columns.checked_mul(s.rows).filter(|_| s.columns >= 2 && s.rows >= 2);
             for grid in [&s.r, &s.gr, &s.gb, &s.b] {
                 if Some(grid.len()) != cells || grid.iter().any(|v| !(v.is_finite() && *v > 0.0)) {
@@ -232,6 +351,28 @@ mod tests {
             let warning = Tuning::calibration_warning(Some(&tuning)).unwrap();
             assert_eq!(warning.contains("black_level"), black.is_none());
             assert!(warning.contains("exposure_delay, gain_delay, colour_matrix, lens_shading"));
+        }
+    }
+
+    #[test]
+    fn computed_noise_model() {
+        let mut t = Tuning::parse(MINIMAL).unwrap();
+        let size = (4032, 3024);
+        assert_eq!(t.variance(size, 1.), [0.; 2]);
+        t.noise = Some(NoiseModel {
+            readout: size,
+            samples: vec![
+                Noise { gain: 1., black: [63.; 4], read: 1., shot: 1. },
+                Noise { gain: 3., black: [65.; 4], read: 9., shot: 3. },
+            ],
+        });
+        assert_eq!(t.black_at(size, 2.), Some([64.; 4]));
+        assert_eq!(t.variance(size, 2.), [4. / (959. * 959.), 2. / 959.]);
+        assert_eq!(t.black_at(size, 0.), Some([63.; 4]));
+        assert_eq!(t.black_at(size, 4.), Some([65.; 4]));
+        for other in [(2016, 1512), (4032, 2272)] {
+            assert_eq!(t.variance(other, 2.), [0.; 2]);
+            assert_eq!(t.black_at(other, 4.), Some([64.; 4]));
         }
     }
 

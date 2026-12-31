@@ -11,7 +11,10 @@ pub use control::{ControlLoop, Manual, Processing, Reached, SensorRange, Setting
 pub use decision::{Decision, Light};
 pub use exposure::{Exposure, ExposureLimits, MeanLumaExposure};
 pub use focus::{ContrastFocus, FocusState};
-pub use tuning::{light_index, ColourMatrix, ExposurePlan, GainModel, LensRange, LensShading, Tuning, TuningError};
+pub use tuning::{
+    light_index, Calibration, ColourMatrix, ExposurePlan, GainModel, LensRange, LensShading, Noise, NoiseModel, Tuning,
+    TuningError,
+};
 pub use white_balance::GreyWorld;
 
 /// After black level subtraction and before any gain.

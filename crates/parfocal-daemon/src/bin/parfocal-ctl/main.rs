@@ -1,5 +1,6 @@
 //! Diagnostic tool: shows what parfocal sees on this machine and captures raw frames.
 
+mod calibrate;
 mod capture;
 mod delays;
 mod dng;
@@ -36,6 +37,10 @@ capture-raw  save frames as the sensor sent them: native .bin, .toml facts and .
 measure-delays --device CAMERA
              find out how many frames the sensor needs to apply exposure and gain,
              for its tuning file. Point the camera at something with steady light.
+calibrate-noise --device CAMERA    covered lens and uniform flat, five gains
+calibrate-shading --device CAMERA  one flat for a monochrome camera
+calibrate-colour --device CAMERA   flat and 24-patch chart in warm light, then daylight
+             Follow the prompts. Updates the matched tuning file under --data.
 --data DIR   profile directory (default /usr/share/parfocal)
 ";
 
@@ -73,7 +78,10 @@ fn parse_args(args: impl Iterator<Item = String>) -> std::result::Result<Args, S
             "--digital-gain" => capture.controls.digital_gain = Some(number(value()?)?),
             "--vblank" => capture.controls.vblank = Some(number(value()?)?),
             "--focus" => capture.controls.focus = Some(number(value()?)?),
-            "list" | "dump-graph" | "capture-raw" | "measure-delays" if parsed.command.is_empty() => {
+            "list" | "dump-graph" | "capture-raw" | "measure-delays" | "calibrate-noise" | "calibrate-shading"
+            | "calibrate-colour"
+                if parsed.command.is_empty() =>
+            {
                 parsed.command = arg
             }
             _ => return Err(format!("unexpected argument {arg}")),
@@ -83,7 +91,11 @@ fn parse_args(args: impl Iterator<Item = String>) -> std::result::Result<Args, S
     match parsed.command.as_str() {
         "" => Err("no command given".into()),
         "list" if parsed.device.is_some() => Err("list takes no --device".into()),
-        "capture-raw" | "measure-delays" if parsed.device.is_none() => Err("--device is missing".into()),
+        c if (c.starts_with("calibrate-") || matches!(c, "capture-raw" | "measure-delays"))
+            && parsed.device.is_none() =>
+        {
+            Err("--device is missing".into())
+        }
         "capture-raw" if parsed.capture.frames == 0 => Err("--frames has to be at least 1".into()),
         c if parsed.raw && c != "dump-graph" => Err("--raw belongs to dump-graph".into()),
         _ if !capturing && parsed.capture != Default::default() => Err("capture options need capture-raw".into()),
@@ -108,7 +120,8 @@ fn main() -> ExitCode {
         "list" => list(out, &args),
         "dump-graph" => dump_graph(out, &args),
         "capture-raw" => capture::run(out, &args),
-        _ => delays::run(out, &args),
+        "measure-delays" => delays::run(out, &args),
+        _ => calibrate::run(out, &args),
     };
     match done {
         Ok(true) => ExitCode::SUCCESS,

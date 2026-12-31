@@ -68,6 +68,13 @@ fn a52q_tells_identical_sensors_apart() {
     assert_eq!(rule.backend, BackendKind::QcomCamssRdi, "SM7125 uses the SM7150 backend");
     let labels = |p: &Profiles| ["camera@37", "camera@3f"].map(|n| phone.label(p, n).unwrap());
     assert_eq!(labels(&shipped), ["Depth Camera", "Macro Camera"]);
+    let paths: std::collections::HashSet<_> = phone
+        .graph
+        .cameras()
+        .iter()
+        .map(|c| shipped.resolve(&phone.board, &phone.graph, c).tuning.unwrap().path)
+        .collect();
+    assert_eq!(paths.len(), 5);
     assert_eq!(phone.label(&shipped, "cci@ac4a000/i2c-bus@0/camera@2d").unwrap(), "Main Camera");
     assert_eq!(phone.label(&shipped, "cci@ac4a000/i2c-bus@1/camera@2d").unwrap(), "Ultra-Wide Camera");
 

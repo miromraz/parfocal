@@ -33,7 +33,7 @@ pub struct Found {
     backend: BackendKind,
     graph: MediaGraph,
     camera: Camera,
-    resolved: ResolvedCamera,
+    pub resolved: ResolvedCamera,
 }
 
 pub fn find(args: &Args) -> Result<Found> {
@@ -158,7 +158,12 @@ pub fn run(out: &mut impl Write, args: &Args) -> Result<bool> {
                 black: tuning.as_ref().and_then(|t| {
                     let white = (1u32 << layout.packing.bits()) - 1;
                     let scale = (1u32 << t.bit_depth) - 1;
-                    Some(t.black_level?.map(|b| ((u32::from(b) * white + scale / 2) / scale) as u16))
+                    let size = (config.format.width, config.format.height);
+                    let black = match state {
+                        Some(s) => t.black_at(size, t.gain.gain(s.analogue_gain.value))?,
+                        None => t.black_level?.map(f32::from),
+                    };
+                    Some(black.map(|b| (b * white as f32 / scale as f32).round() as u16))
                 }),
                 model: sensor,
             };
