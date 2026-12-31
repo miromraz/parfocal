@@ -145,6 +145,7 @@ impl Photos {
                 }
                 .into(),
             ),
+            ("LightIndex", f64::from(photo.light_index).into()),
             ("Contrast", f64::from(photo.contrast).into()),
             ("WideRange", photo.wide.into()),
             ("Enlarged", photo.enlarged.into()),

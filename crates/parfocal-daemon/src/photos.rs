@@ -56,6 +56,8 @@ pub struct Photo {
     pub gain: f32,
     pub frames: u32,
     pub kind: Kind,
+    /// Android's measure of the light, higher in the dark.
+    pub light_index: f32,
     /// How many times longer the original exposes the shadows than the highlights in this light, 1 without a
     /// control service that says it.
     pub contrast: f32,
@@ -639,6 +641,7 @@ impl Raw {
             gain: used.exposure.gain * used.digital_gain,
             frames: made.frames as u32,
             kind: made.kind,
+            light_index: used.light.map_or_else(|| scene(used, line_ns, 1.0).lux, |light| light.lux),
             contrast: used.light.map_or(1.0, |light| light.contrast),
             wide: plan.wide,
             enlarged: enlarge,
