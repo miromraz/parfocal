@@ -23,9 +23,12 @@ pub(crate) struct Raws {
 /// Links from the CSID behind `pixels`, its link to the pixel path, to the node for raw frames.
 pub(crate) fn links(graph: &MediaGraph, pixels: &Link) -> Option<[Link; 2]> {
     let vfe = graph.entities.get(&pixels.sink.entity)?.name.strip_suffix("pix")?;
-    // Source pad 3 of a CSID carries virtual channel 0 to the third RDI, also while PIX runs.
-    let named = |l: &&Link| graph.entities.get(&l.sink.entity).is_some_and(|e| e.name == format!("{vfe}rdi2"));
-    let first = graph.outgoing(pixels.source.entity).filter(|l| l.source.index == 3).find(named)?;
+    // Source pad 3 of a CSID carries virtual channel 0 to the third RDI, also while PIX runs. On
+    // the SM7150 that RDI makes the pixel path report an error with every frame. The first one,
+    // on source pad 1 like the pixel path, does not.
+    let (pad, rdi) = if super::camss::delivers_whole(graph) { (1, "rdi0") } else { (3, "rdi2") };
+    let named = |l: &&Link| graph.entities.get(&l.sink.entity).is_some_and(|e| e.name == format!("{vfe}{rdi}"));
+    let first = graph.outgoing(pixels.source.entity).filter(|l| l.source.index == pad).find(named)?;
     Some([*first, *graph.outgoing(first.sink.entity).next()?])
 }
 
