@@ -225,6 +225,7 @@ pub struct CamssBackend {
     ipe_failed: bool,
     /// Buffers for raw frames beside the processed ones, or 0.
     keep_raw: u32,
+    recording: bool,
     /// Sizes to choose from for processed pictures.
     readouts: Vec<(u32, u32)>,
     fps: u32,
@@ -246,6 +247,7 @@ impl CamssBackend {
             tuning: None,
             ipe_failed: false,
             keep_raw: 0,
+            recording: false,
             readouts: vec![],
             fps: 30,
             phase: false,
@@ -432,6 +434,12 @@ impl CamssBackend {
 
         // A missing or broken focus motor makes a fixed-focus camera, not an error.
         let lens = camera.lens.and_then(|id| open(id).ok()).filter(|l| l.control(control::FOCUS_ABSOLUTE).is_ok());
+        // The mode stays until somebody sets another one, so do it for every stream.
+        if let Some(lens) = lens.as_ref().filter(|l| l.control(control::OIS_MODE).is_ok()) {
+            if let Err(e) = lens.set_controls(&[(control::OIS_MODE, self.recording.into())], None) {
+                eprintln!("{}: the lens keeps its way to steady the picture: {e}", camera.id);
+            }
+        }
         let hblank = sensor.control(control::HBLANK)?.value;
         let line_ns = (f64::from(format.width) + f64::from(hblank)) * 1e9 / sensor.pixel_rate()?.max(1) as f64;
         if output == Output::Raw {
@@ -737,6 +745,10 @@ impl CamssBackend {
 impl HardwareIspBackend for CamssBackend {
     fn keep_raw(&mut self, buffers: u32) {
         self.keep_raw = buffers;
+    }
+
+    fn record(&mut self, recording: bool) {
+        self.recording = recording;
     }
 
     fn raw_frames(&self) -> Option<(PixelFormat, BayerOrder, &[DmaBuf])> {

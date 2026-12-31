@@ -653,6 +653,7 @@ impl Job {
             eprintln!("{}: {e}, going on without it", self.camera.id);
         }
         backend.keep_raw(self.raws);
+        backend.record(records(self.mode));
         // The sensors have phase images only at their usual rate.
         let phase = session::focuses(&self.services) && !fast(self.mode);
         backend.set_readouts(session::readouts(&self.services), self.mode.fps.0 / self.mode.fps.1, phase);

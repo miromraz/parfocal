@@ -8,6 +8,9 @@ pub mod control {
         V4L2_CID_FOCUS_ABSOLUTE as FOCUS_ABSOLUTE, V4L2_CID_HBLANK as HBLANK, V4L2_CID_LINK_FREQ as LINK_FREQ,
         V4L2_CID_PIXEL_RATE as PIXEL_RATE, V4L2_CID_TEST_PATTERN as TEST_PATTERN, V4L2_CID_VBLANK as VBLANK,
     };
+    /// `V4L2_CID_SAMSUNG_OIS_MODE`, how the controller of a moving lens steadies the picture: 0 for
+    /// photos, 1 for recordings. It is in `linux/samsung-ois-mcu.h` of the driver, not in mainline.
+    pub const OIS_MODE: u32 = 0x0098_0900 + 0x1380;
 }
 
 /// Selection targets.

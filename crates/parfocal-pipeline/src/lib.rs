@@ -243,6 +243,9 @@ pub trait HardwareIspBackend: PipelineBackend {
     /// buffers. 0 is the default and means none. Call it before `configure_streams`.
     fn keep_raw(&mut self, _buffers: u32) {}
 
+    /// Whether the pictures are for a recording. Call it before `configure_streams`.
+    fn record(&mut self, _recording: bool) {}
+
     /// Format and buffers of these raw frames. `None` if the hardware cannot deliver them.
     fn raw_frames(&self) -> Option<(PixelFormat, BayerOrder, &[DmaBuf])> {
         None
