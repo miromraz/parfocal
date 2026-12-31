@@ -195,12 +195,19 @@ pub struct IspSettings<'a> {
 
 /// Windows for measuring contrast, in units of the hardware.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FocusWindows {
-    /// Left, top, width and height in pixels of the readout.
-    pub cells: [[u16; 4]; 25],
-    /// Registers of the filters.
-    pub filter: [u32; 12],
+pub enum FocusWindows {
+    Cells {
+        /// Left, top, width and height in pixels of the readout.
+        cells: [[u16; 4]; 25],
+        /// Registers of the filters.
+        filter: [u32; 12],
+    },
+    /// The one window of the SM7150, as its driver takes it.
+    Block([u8; FOCUS_BLOCK]),
 }
+
+/// Bytes of the SM7150's block of settings for the focus.
+pub const FOCUS_BLOCK: usize = 280;
 
 /// Measurements as the driver wrote them.
 #[derive(Debug, Clone)]

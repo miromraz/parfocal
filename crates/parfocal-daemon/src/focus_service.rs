@@ -2,7 +2,7 @@
 
 use crate::service::{connect, unknown, Fields, Job, Wire};
 use parfocal_3a::{Decision, FocusState};
-use parfocal_pipeline::{FocusWindows, PhaseFrame};
+use parfocal_pipeline::{FocusWindows, PhaseFrame, FOCUS_BLOCK};
 use parfocal_v4l2::Rect;
 use std::{
     fs::File,
@@ -18,10 +18,14 @@ use std::{
 
 const GREETING: usize = 96;
 const ANSWER: usize = 288;
+/// The same from a service that takes everything the driver measured.
+const WHOLE_ANSWER: usize = 24 + FOCUS_BLOCK;
 const WINDOWS: usize = 25;
 /// Pixels in a line of the phase image, and the size of the file for it.
 const PHASE_WIDTH: usize = 472;
 const PHASE_FILE: u64 = 3_264_512;
+/// More than any image from focus pixels has.
+const LARGEST_PHASE_FILE: u64 = 1 << 24;
 /// Parts of a request's flags.
 const CONTRAST: u32 = 1;
 const PHASE: u32 = 2 | 4;
@@ -45,6 +49,17 @@ pub struct Shot {
     pub frame_ns: f64,
     /// Lines of the readout.
     pub height: u32,
+    pub taken: Taken,
+}
+
+/// The settings of the drivers for a frame.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Taken {
+    pub number: u32,
+    pub exposure_lines: u32,
+    pub gain_code: u32,
+    /// When the lens was sent somewhere, in frames, and the code.
+    pub lens: (f64, i32),
 }
 
 /// What the service has decided.
@@ -62,6 +77,8 @@ pub struct FocusService {
     wire: Wire,
     /// The service reads phase images from here.
     phase: Option<Arc<File>>,
+    /// It takes all that the driver measured, and codes of the lens driver.
+    whole: bool,
     /// Lowest and highest code of the lens driver.
     range: (i32, i32),
     /// The service's lens position, and its last pair with a code inside `range`.
@@ -83,15 +100,21 @@ impl FocusService {
     pub fn connect(path: &Path, range: (i32, i32), start: (i32, i32)) -> io::Result<Self> {
         let mut socket = connect(path)?;
         let (greeting, phase) = greeting(&mut socket)?;
-        if &greeting[..4] != b"A3H3" || Fields(&greeting).long(4) != 0 {
+        let fields = Fields(&greeting);
+        let whole = &greeting[..4] == b"A3H4";
+        if !whole && &greeting[..4] != b"A3H3" || fields.long(4) != 0 {
             return Err(unknown("greeting"));
         }
-        if phase.as_ref().is_some_and(|f| f.metadata().map_or(0, |m| m.len()) != PHASE_FILE) {
+        let size = phase.as_ref().map(|f| f.metadata().map_or(0, |m| m.len()));
+        if size.is_some_and(|size| if whole { size > LARGEST_PHASE_FILE } else { size != PHASE_FILE }) {
             return Err(unknown("file for phase images"));
         }
+        let place = (fields.long(8) as i32).clamp(range.0, range.1);
+        let start = if whole { (place, place) } else { start };
         Ok(Self {
             wire: Wire::new(socket)?,
             phase: phase.map(Arc::new),
+            whole,
             range,
             position: start.0,
             known: start,
@@ -103,6 +126,11 @@ impl FocusService {
             view: [0; 9],
             watch: Watch::default(),
         })
+    }
+
+    /// The code of the lens driver that a stream begins with.
+    pub fn start(&self) -> i32 {
+        self.known.1
     }
 
     /// Search on request only, or all the time. A request can come first.
@@ -136,6 +164,9 @@ impl FocusService {
 
     /// Begin a stream, before its first frame. `shot` is how that will be taken.
     pub fn begin(&mut self, shot: &Shot) {
+        if self.whole {
+            return;
+        }
         for _ in 0..EARLY {
             self.sequence += 1;
             let mut request = head(self.sequence, if self.once { REST } else { CONTINUOUS }, self.position, shot);
@@ -151,8 +182,11 @@ impl FocusService {
 
     /// Hand over the statistics of a frame, and its phase image if there is one.
     pub fn submit(&mut self, shot: &Shot, statistics: &[u8], phase: Option<PhaseFrame>) -> io::Result<()> {
-        let contrast = contrast(statistics).ok_or_else(|| unknown("focus statistics"))?;
         let phase = self.phase.clone().zip(phase);
+        if self.whole {
+            return self.submit_whole(shot, statistics, phase);
+        }
+        let contrast = contrast(statistics).ok_or_else(|| unknown("focus statistics"))?;
         // Without phase images a service does not notice that the scene has changed.
         let settled = self.state != FocusState::Scanning && !self.once && phase.is_none();
         self.wanted |= self.watch.lost(settled.then_some(contrast.1));
@@ -174,14 +208,46 @@ impl FocusService {
         Ok(())
     }
 
+    fn submit_whole(
+        &mut self,
+        shot: &Shot,
+        statistics: &[u8],
+        phase: Option<(Arc<File>, PhaseFrame)>,
+    ) -> io::Result<()> {
+        self.sequence += 1;
+        let search = mem::take(&mut self.wanted);
+        if search {
+            self.search = Some(self.sequence);
+        }
+        let flags = u32::from(phase.is_some()) | (u32::from(search) << 4) | (u32::from(self.once) << 5);
+        let Taken { number, exposure_lines, gain_code, lens } = shot.taken;
+        let (stride, size) = phase.as_ref().map_or((0, 0), |(_, frame)| (frame.stride as u32, frame.data.len() as u32));
+        let mut request = b"A3F2".to_vec();
+        let mut add = |values: &[u32]| values.iter().for_each(|v| request.extend(v.to_le_bytes()));
+        add(&[self.sequence, flags, number, ((shot.frame_ns / 1e6) as f32).to_bits(), exposure_lines, gain_code]);
+        add(&[lens.1 as u32, ((f64::from(number) - lens.0) as f32).to_bits(), stride, size, statistics.len() as u32]);
+        request.extend(statistics);
+        let write = |(file, frame): (Arc<File>, PhaseFrame)| -> io::Result<()> {
+            if frame.data.len() as u64 > file.metadata()?.len() {
+                return Err(unknown("phase image"));
+            }
+            file.write_all_at(&frame.data, 0)
+        };
+        let before = phase.map(|phase| Box::new(move || write(phase)) as Box<dyn FnOnce() -> io::Result<()> + Send>);
+        self.wire.run(Job { before, request, answer: WHOLE_ANSWER });
+        Ok(())
+    }
+
     pub fn receive(&mut self) -> io::Result<Option<Move>> {
         let Some(answer) = self.wire.receive()? else { return Ok(None) };
         let fields = Fields(&answer);
         let expected = self.sequence - self.wire.waiting as u32;
-        if &answer[..4] != b"A3S1" || fields.long(4) != 0 || fields.long(8) != expected {
+        let name = if self.whole { b"A3S2" } else { b"A3S1" };
+        if &answer[..4] != name || fields.long(4) != 0 || fields.long(8) != expected {
             return Err(unknown("answer"));
         }
-        let (position, code) = (fields.long(12) as i32, fields.long(16) as i32);
+        let position = fields.long(12) as i32;
+        let (code, state) = if self.whole { (position, 16) } else { (fields.long(16) as i32, 36) };
         let lens = code.clamp(self.range.0, self.range.1);
         // The service's table goes further than the lens may. Codes and positions are in
         // proportion, so the position where the lens stops lies between two known ones.
@@ -193,7 +259,7 @@ impl FocusService {
             let share = f64::from(lens - at) / f64::from(code - at);
             from + (f64::from(position - from) * share).round() as i32
         };
-        let done = match fields.long(36) {
+        let done = match fields.long(state) {
             2 => Some(FocusState::Focused),
             3 => Some(FocusState::Failed),
             _ => None,
@@ -206,9 +272,13 @@ impl FocusService {
             self.state = done.unwrap_or(if keeps { self.state } else { FocusState::Scanning });
         }
         let word = |i: usize| u16::from_le_bytes([answer[40 + 2 * i], answer[41 + 2 * i]]);
-        let windows = FocusWindows {
-            cells: std::array::from_fn(|i| [0, 1, 2, 3].map(|j| word(4 * i + j))),
-            filter: std::array::from_fn(|i| fields.long(240 + 4 * i)),
+        let windows = if self.whole {
+            FocusWindows::Block(std::array::from_fn(|i| answer[24 + i]))
+        } else {
+            FocusWindows::Cells {
+                cells: std::array::from_fn(|i| [0, 1, 2, 3].map(|j| word(4 * i + j))),
+                filter: std::array::from_fn(|i| fields.long(240 + 4 * i)),
+            }
         };
         Ok(Some(Move { lens: Some(lens).filter(|_| follows), state: self.state, windows }))
     }
@@ -455,7 +525,8 @@ pub(crate) mod tests {
     }
 
     fn shot() -> Shot {
-        Shot { decision: decision_for_tests(), frame_ns: 33.3e6, height: 3468 }
+        let taken = Taken { number: 40, exposure_lines: 1000, gain_code: 128, lens: (37.5, 1995) };
+        Shot { decision: decision_for_tests(), frame_ns: 33.3e6, height: 3468, taken }
     }
 
     fn wait(service: &mut FocusService) -> Move {
@@ -521,7 +592,8 @@ pub(crate) mod tests {
         assert!(service.busy());
         let got = wait(&mut service);
         assert_eq!((got.lens, got.state), (Some(374), FocusState::Scanning));
-        assert_eq!((got.windows.cells[24], got.windows.filter[11]), ([96, 97, 98, 99], 511));
+        let FocusWindows::Cells { cells, filter } = got.windows else { panic!("other windows") };
+        assert_eq!((cells[24], filter[11]), ([96, 97, 98, 99], 511));
         for (lens, state) in [(759, FocusState::Scanning), (374, FocusState::Focused)] {
             service.submit(&shot(), &statistics(77), None).unwrap();
             let got = wait(&mut service);
@@ -534,6 +606,58 @@ pub(crate) mod tests {
             service.submit(&shot(), &statistics(77), None).unwrap();
             assert_eq!(wait(&mut service).state, state);
         }
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_service_can_take_all_that_the_driver_measured() {
+        let path = std::env::temp_dir().join(format!("parfocal-{}-whole", std::process::id()));
+        let shared = File::options().read(true).write(true).create(true).truncate(true).open(&path).unwrap();
+        shared.set_len(5000).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        // Flags of each request, and the answer's code and state.
+        let script = [(1u32, 2100u32, 1u32), (0, 9000, 2), (0x10, 2000, 2), (0x20, 2000, 2), (0x30, 2050, 3)];
+        let (path, server) = serve("focus-whole", move |mut client| {
+            let greeting = [&b"A3H4"[..], &[0, 1995u32].map(u32::to_le_bytes).concat(), &[0; 84]].concat();
+            send_with_file(&client, &greeting, &shared);
+            for (i, (flags, code, state)) in (1..).zip(script) {
+                let mut request = [0; 48 + 11];
+                client.read_exact(&mut request).unwrap();
+                let fields = Fields(&request);
+                let (stride, size) = if flags & 1 != 0 { (2520, 5000) } else { (0, 0) };
+                assert_eq!((&request[..4], &request[48..]), (&b"A3F2"[..], &b"measurement"[..]));
+                assert_eq!([4, 8, 12, 20, 24, 28].map(|at| fields.long(at)), [i, flags, 40, 1000, 128, 1995]);
+                assert_eq!((fields.float(16), fields.float(32)), (33.3, 2.5));
+                assert_eq!([36, 40, 44].map(|at| fields.long(at)), [stride, size, 11]);
+                if flags & 1 != 0 {
+                    let mut last = [0; 1];
+                    shared.read_exact_at(&mut last, 4999).unwrap();
+                    assert_eq!(last, [7]);
+                }
+                let mut answer = [&b"A3S2"[..], &[0, i, code, state, 0].map(u32::to_le_bytes).concat()].concat();
+                answer.extend([9; FOCUS_BLOCK]);
+                client.write_all(&answer).unwrap();
+            }
+        });
+        let mut service = FocusService::connect(&path, (1447, 2334), (0, 0)).unwrap();
+        service.begin(&shot());
+        assert_eq!((service.start(), service.busy()), (1995, false));
+        let ask = |service: &mut FocusService, phase| {
+            service.submit(&shot(), b"measurement", phase).unwrap();
+            let got = wait(service);
+            assert_eq!(got.windows, FocusWindows::Block([9; FOCUS_BLOCK]));
+            (got.lens, got.state)
+        };
+        let phase = PhaseFrame { stride: 2520, data: vec![7; 5000] };
+        assert_eq!(ask(&mut service, Some(phase)), (Some(2100), FocusState::Scanning));
+        assert_eq!(ask(&mut service, None), (Some(2334), FocusState::Focused), "it stays in its range");
+        service.trigger();
+        assert_eq!(ask(&mut service, None), (Some(2000), FocusState::Focused));
+        service.set_once(true);
+        // Nobody asked yet, so the lens stays.
+        assert_eq!(ask(&mut service, None), (None, FocusState::Focused));
+        service.trigger();
+        assert_eq!(ask(&mut service, None), (Some(2050), FocusState::Failed));
         server.join().unwrap();
     }
 
@@ -555,7 +679,7 @@ pub(crate) mod tests {
         }
         for line in std::fs::read_to_string(recording.join("frames.txt")).unwrap().lines() {
             let v: Vec<f64> = line.split_whitespace().map(|v| v.parse().unwrap()).collect();
-            let mut shot = Shot { frame_ns: 1e9 / v[3], height: 3468, ..shot() };
+            let mut shot = Shot { frame_ns: 1e9 / v[3], ..shot() };
             (shot.decision.light.lux, shot.decision.gain, shot.decision.exposure_ns) =
                 (v[1] as f32, v[2] as f32, v[4] as u64);
             let statistics = std::fs::read(recording.join(format!("{}.qcis", v[0]))).unwrap();

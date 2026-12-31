@@ -398,7 +398,7 @@ impl CamssBackend {
 
         if !focus.is_empty() {
             // Contrast is enough to focus, and a picture matters more.
-            match Phase::open(graph, &focus, (format.width, format.height)) {
+            match Phase::open(graph, &focus, format, whole_readout.then_some(readout_ns)) {
                 Ok(phase) => active.phase = Some(phase),
                 Err(e) => {
                     eprintln!("{}: no phase images: {e}", camera.id);
@@ -715,6 +715,7 @@ impl PipelineBackend for CamssBackend {
                 frame.timestamp_ns -= active.readout_ns;
                 active.captured = Some((frame.sequence, frame.timestamp_ns));
                 active.raws.iter_mut().for_each(|raws| raws.saw(frame));
+                active.phase.iter_mut().for_each(|phase| phase.saw(frame));
             }
             return Ok(frame);
         };
@@ -722,6 +723,7 @@ impl PipelineBackend for CamssBackend {
             frame.timestamp_ns -= active.readout_ns;
             active.captured = Some((frame.sequence, frame.timestamp_ns));
             active.raws.iter_mut().for_each(|raws| raws.saw(&frame));
+            active.phase.iter_mut().for_each(|phase| phase.saw(&frame));
             // Every frame has settings, unless something is wrong with it.
             let Some((windows, shot)) = isp.update_of(frame.sequence)?.filter(|_| !frame.corrupt) else {
                 pool.queue(frame.index, None)?;

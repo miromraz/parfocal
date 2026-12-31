@@ -126,6 +126,8 @@ pub struct ControlLoop {
     special: Option<(u8, Decision)>,
     /// A service outside moves the lens.
     guided: Option<FocusState>,
+    /// Where the lens was sent last, and when, in frames from the start of frame 0.
+    lens: Option<(f64, i32)>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -244,6 +246,7 @@ impl ControlLoop {
             special: None,
             decision: None,
             guided: None,
+            lens: None,
         };
         // Written before the stream starts, so every frame has them.
         let settings = new.settings();
@@ -479,6 +482,10 @@ impl ControlLoop {
     pub fn accepted(&mut self, settings: Settings, since_ns: f64) {
         let after = self.written.back().map_or(0, |w| w.after);
         let passed = u32::try_from(after).map_or(0, |sequence| self.started(sequence, since_ns));
+        if let Some(code) = settings.focus.filter(|code| self.lens.is_none_or(|(_, last)| last != *code)) {
+            let frames = |sequence| f64::from(sequence) + since_ns / self.frame_ns(sequence);
+            self.lens = Some((u32::try_from(after).map_or(-1.0, frames), code));
+        }
         if self.requested.is_none() {
             self.requested = Some(self.settings());
         }
@@ -491,10 +498,20 @@ impl ControlLoop {
     /// How many frames after `sequence` are too early for settings that arrive this long after
     /// its start.
     fn started(&self, sequence: u32, since_ns: f64) -> u32 {
+        ((since_ns + self.early_ns) / self.frame_ns(sequence)) as u32
+    }
+
+    /// From the start of frame `sequence` to that of the next one.
+    pub fn frame_ns(&self, sequence: u32) -> f64 {
         // The length of a frame changes one frame before the exposure.
         let blank = self.visible(sequence, self.delays.0 - 1).settings.vblank;
-        let lines = f64::from(self.range.height) + f64::from(blank);
-        ((since_ns + self.early_ns) / (lines * self.range.line_ns)) as u32
+        (f64::from(self.range.height) + f64::from(blank)) * self.range.line_ns
+    }
+
+    /// Where the lens was sent last, and when, in frames from the start of frame 0. That is
+    /// before 0 when nothing moved it since the stream started.
+    pub fn lens(&self) -> Option<(f64, i32)> {
+        self.lens
     }
 
     /// The newest settings that frame `sequence` can show, for a setting with `delay`.
@@ -1105,6 +1122,23 @@ mod tests {
         assert_eq!(control.used(9), Exposure { lines: request.exposure_lines as u32, gain: 2.0 });
         assert_eq!(control.used(10), Exposure { lines: 1000, gain: 2.0 });
         assert_eq!(control.frame_done(13, 0.0), None);
+    }
+
+    #[test]
+    fn the_time_of_a_lens_move_is_known() {
+        let mut control = ControlLoop::new(RANGE, Some(&tuning(3, 2)), FRAME_NS, None).unwrap();
+        control.accepted(control.initial(), 0.0);
+        assert_eq!(control.lens(), Some((-1.0, 1817)));
+        control.follow_focus(Some(2000), FocusState::Scanning);
+        let since = control.frame_ns(7) * 1.25;
+        let asked = control.frame_done(7, since).unwrap();
+        control.accepted(asked, since);
+        assert_eq!(control.lens(), Some((8.25, 2000)));
+        // The exposure changes and the lens does not.
+        control.set_manual(Manual { gain: Some(4.0), ..Default::default() });
+        let asked = control.frame_done(9, 0.0).unwrap();
+        control.accepted(asked, 0.0);
+        assert_eq!(control.lens(), Some((8.25, 2000)));
     }
 
     #[test]

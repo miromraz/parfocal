@@ -103,19 +103,19 @@ impl Raws {
 
 /// The two outputs count on their own, and their times differ: pictures have that of their
 /// first line, and raw frames the one when they were complete.
-struct Numbers {
+pub(crate) struct Numbers {
     readout_ns: i64,
     /// Number and time of the last pictures, oldest first.
     pictures: VecDeque<(u32, i64)>,
-    waiting: VecDeque<Frame>,
+    pub waiting: VecDeque<Frame>,
 }
 
 impl Numbers {
-    fn new(readout_ns: i64) -> Self {
+    pub fn new(readout_ns: i64) -> Self {
         Self { readout_ns, pictures: VecDeque::new(), waiting: VecDeque::new() }
     }
 
-    fn saw(&mut self, sequence: u32, start_ns: i64) {
+    pub fn saw(&mut self, sequence: u32, start_ns: i64) {
         self.pictures.push_back((sequence, start_ns));
         if self.pictures.len() > 16 {
             self.pictures.pop_front();
@@ -124,7 +124,7 @@ impl Numbers {
 
     /// The oldest raw frame once its picture is known, with that one's number and time.
     /// Without them, the picture was lost.
-    fn next(&mut self) -> Option<(Frame, Option<(u32, i64)>)> {
+    pub fn next(&mut self) -> Option<(Frame, Option<(u32, i64)>)> {
         let start = self.waiting.front()?.timestamp_ns - self.readout_ns;
         let found = self.pictures.iter().find(|p| (p.1 - start).abs() <= TOLERANCE_NS).copied();
         let passed = self.pictures.back().is_some_and(|p| p.1 > start + TOLERANCE_NS);

@@ -10,7 +10,7 @@ use crate::{
         ife::{change_shading, ife, shading_mesh, LENS_SHADING},
         temperature, Shot, Tree,
     },
-    Error, FocusWindows, IspSettings, RawStatistics, Result, ShadingMesh,
+    Error, FocusWindows, FOCUS_BLOCK, IspSettings, RawStatistics, Result, ShadingMesh,
 };
 use parfocal_3a::{light_index, FrameStats, LensShading};
 use parfocal_v4l2::{BayerOrder, FourCc, MbusFormat, MetaQueue, Rect};
@@ -140,7 +140,8 @@ impl Titan170 {
         let shot = shot(settings);
         let mut blocks = if self.whole {
             let filters = self.stock.as_ref().and_then(|stock| stock.tree.member("ife")?.member("focus"));
-            filters.map(|filters| focus(filters, windows.focus, self.readout)).transpose()?.into_iter().collect()
+            let own = filters.map(|filters| focus(filters, windows.focus, self.readout)).transpose()?;
+            settings.focus.and_then(|focus| chosen(focus, self.readout)).or(own).into_iter().collect()
         } else {
             common(&windows, settings.focus, self.readout)
         };
@@ -365,17 +366,18 @@ fn common(windows: &Windows, focus: Option<&FocusWindows>, readout: (u32, u32)) 
             let (left, top) = (windows.focus.left + column * cell.0 as i32, windows.focus.top + row * cell.1 as i32);
             rect(Rect { left, top, width: cell.0, height: cell.1 })
         });
-        FocusWindows { cells, filter: FOCUS_FILTER }
+        (cells, FOCUS_FILTER)
     };
     // The driver refuses windows outside the readout, and with them all other settings.
-    let inside = |f: &&FocusWindows| {
-        let fits = |start: u16, length: u16, all: u32| u32::from(start) + u32::from(length) <= all;
-        f.cells.iter().all(|c| fits(c[0], c[2], readout.0) && fits(c[1], c[3], readout.1))
+    let fits = |start: u16, length: u16, all: u32| u32::from(start) + u32::from(length) <= all;
+    let inside = |c: &[u16; 4]| fits(c[0], c[2], readout.0) && fits(c[1], c[3], readout.1);
+    let (cells, filter) = match focus {
+        Some(FocusWindows::Cells { cells, filter }) if cells.iter().all(inside) => (*cells, *filter),
+        _ => own(),
     };
-    let focus = focus.filter(inside).copied().unwrap_or_else(own);
     vec![
         Block::new(0x800b).words(rect(windows.crop)).finish(16),
-        Block::new(0x800a).words(focus.cells.into_iter().flatten()).longs(focus.filter).finish(256),
+        Block::new(0x800a).words(cells.into_iter().flatten()).longs(filter).finish(256),
     ]
 }
 
@@ -385,6 +387,18 @@ fn renumber(block: &mut [u8]) {
     if block[1] == 0 {
         block[1] = 0x81;
     }
+}
+
+/// The block of a service for the focus, if the driver will take it. It refuses a window outside of
+/// this part of the readout, and with it all other settings.
+fn chosen(focus: &FocusWindows, readout: (u32, u32)) -> Option<Vec<u8>> {
+    let FocusWindows::Block(block) = focus else { return None };
+    let word = |at: usize| u32::from(u16::from_le_bytes([block[at], block[at + 1]]));
+    let header = block[..8] == Block::new(0x800a).finish(FOCUS_BLOCK)[..8];
+    let [left, top, width, height] = [16, 18, 20, 22].map(word);
+    let inside = left >= 152 && top >= 36 && left + width <= readout.0 - 24 && top + height <= readout.1 - 4;
+    let small = (11..readout.0 / 2).contains(&width) && (7..readout.1 / 2).contains(&height);
+    (header && inside && small).then(|| block.to_vec())
 }
 
 /// One focus window with a filter for each direction, as the SM7150's driver takes it.
@@ -416,7 +430,7 @@ fn focus(filters: &Tree, window: Rect, readout: (u32, u32)) -> Result<Vec<u8>> {
         block = block.longs([limits[0] as u32]).bytes(limits[2..].iter().map(|v| *v as u8));
         block = block.bytes([0]).words([limits[1] as u16]).bytes([0; 8]);
     }
-    Ok(block.finish(280))
+    Ok(block.finish(FOCUS_BLOCK))
 }
 
 /// The blocks that make the picture without the manufacturer's tuning. The hardware counts
@@ -766,6 +780,20 @@ mod tests {
             assert!((gain(0) - (1.0 + 2.0 * view[0])).abs() < 0.01);
             assert!((gain(16) - (1.0 + 2.0 * (view[0] + view[2]))).abs() < 0.01);
         }
+    }
+
+    #[test]
+    fn a_service_places_the_focus_window_inside_the_readout() {
+        let block = |words: [u16; 4]| {
+            let block = Block::new(0x800a).longs([0xbaf, 0]).words(words).finish(FOCUS_BLOCK);
+            FocusWindows::Block(block.try_into().unwrap())
+        };
+        let taken = |words| chosen(&block(words), (2016, 1136)).is_some();
+        assert!(taken([152, 36, 1007, 567]) && taken([984, 564, 1007, 567]));
+        for bad in [[150, 36, 99, 99], [152, 34, 99, 99], [152, 36, 1008, 99], [152, 36, 99, 568], [1900, 36, 99, 99]] {
+            assert!(!taken(bad), "{bad:?}");
+        }
+        assert_eq!(chosen(&FocusWindows::Block([0; FOCUS_BLOCK]), (2016, 1136)), None);
     }
 
     /// Statistics as the driver packs them: a grid of 2x2 cells of 4x4 pixels, one window.

@@ -130,6 +130,31 @@ The driver's code is not limited by the service. parfocal keeps it inside `lens_
 profile and reports the position where the lens really is. `start` in the profile is the pair of
 position and code that a new session begins with.
 
+### Focus from everything the driver measured
+
+A service that greets with `A3H4` gets the driver's statistics as they are, so it is made for one
+driver. The Pixel 4a's needs that. Behind the name are `u32` status 0 and `i32` the code for the lens
+driver to begin with; the rest of the 96 bytes is zero. The file for phase images comes with the
+greeting as before, with any size up to 16 MiB. There are no requests before the first frame.
+
+`A3F2` hands over a frame:
+
+| Type | Content |
+|-|-|
+| u32 | sequence number of the request, rising by one |
+| u32 | flags: 1 the shared file has the phase image of this frame, 0x10 search now, 0x20 search on request only |
+| u32 | number of the frame, the same as in `A3Q1` to `A3Q3` |
+| f32 | milliseconds from this frame to the next |
+| 2 × u32 | exposure in lines and gain code of the frame |
+| i32, f32 | where the lens was sent last, as a code for its driver, and how many frames before the start of this one. Below 0 when it was later. |
+| 2 × u32 | bytes in a line of the phase image, and in all of it. The image is as the driver wrote it. |
+| u32 | bytes of statistics, which follow |
+
+The answer is `A3S2`, 304 bytes: `u32` status, `u32` sequence number of the request, `i32` code for
+the lens driver, `u32` 2 sharp, 3 nothing sharp was found, others: not finished, `u32` 0, and the
+280 bytes of the driver's block 0x800a, with the focus window and its filters for the next frames.
+`A3C2` and `A3D3` are the same as above.
+
 ### Faces for both
 
 `A3D3` goes to the sockets for exposure and for focus, has no answer and holds for all later

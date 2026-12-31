@@ -2,7 +2,7 @@
 
 use crate::{
     face_service::{FaceService, Faces},
-    focus_service::{FocusService, Shot},
+    focus_service::{FocusService, Shot, Taken},
     service::{ExposureService, PhotoExposure, Wishes},
     shading_service::{Cells, PhotoShading, ShadingService},
     Part, SAME_APP,
@@ -89,14 +89,14 @@ impl Session {
             let connected = FocusService::connect(path, (min, max), service.start).inspect_err(|e| own(path, e));
             if let Ok(mut connected) = connected {
                 eprintln!("{name}: {} moves the lens", path.display());
-                control.follow_focus(Some(service.start.1), FocusState::Scanning);
+                control.follow_focus(Some(connected.start()), FocusState::Scanning);
                 if control.manual().focus_once {
                     // The app has not seen any result yet.
                     connected.set_once(true);
                     connected.trigger();
                 }
                 let frame_ns = f64::from(decision.frame_lines) * line_ns;
-                connected.begin(&Shot { decision, frame_ns, height: readout.1 });
+                connected.begin(&Shot { decision, frame_ns, height: readout.1, taken: Taken::default() });
                 focus = Some(connected);
             }
         }
@@ -293,8 +293,15 @@ impl Session {
             self.unsharp = Some(statistics);
             return Ok(());
         }
-        let lines = control.applied(statistics.sequence).vblank as f64 + f64::from(self.readout.1);
-        let shot = Shot { decision: self.decision, frame_ns: lines * self.line_ns, height: self.readout.1 };
+        let used = control.applied(statistics.sequence);
+        let lines = used.vblank as f64 + f64::from(self.readout.1);
+        let taken = Taken {
+            number: statistics.sequence,
+            exposure_lines: used.exposure_lines as u32,
+            gain_code: used.gain_code as u32,
+            lens: control.lens().unwrap_or((-1.0, 0)),
+        };
+        let shot = Shot { decision: self.decision, frame_ns: lines * self.line_ns, height: self.readout.1, taken };
         focus.submit(&shot, &statistics.data, phase)
     }
 

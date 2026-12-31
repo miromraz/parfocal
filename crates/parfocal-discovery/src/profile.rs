@@ -111,7 +111,9 @@ pub struct FocusSocket {
     pub socket: PathBuf,
     /// Used for recordings instead.
     pub video: Option<PathBuf>,
-    /// The program's lens position at the start, and the code for the lens driver there.
+    /// The program's lens position at the start, and the code for the lens driver there. Programs
+    /// that greet with `A3H4` tell it themselves.
+    #[serde(default)]
     pub start: (i32, i32),
 }
 
