@@ -77,7 +77,8 @@ highlights allow, and answers with a flat curve: factors of 4096 and slopes of 0
 know this ignores it.
 
 `A3B1` asks how to take up to four photos now: four pairs of `i8`, first 1 if the photo has a
-brightness correction, then that in tenths of a stop. The answer is `A3E1`, `u32 status` and for
+brightness correction, then that in tenths of a stop. This takes the place of the one in
+`A3C1`, so parfocal adds that to it. The answer is `A3E1`, `u32 status` and for
 each photo 4 × `u32` (frame lines, exposure lines, analogue and digital gain code) and 4 × `f32`
 (gain of the sensor, gain of the image processor, gain for noise filters, exposure of the
 shadows relative to the highlights). A photo that the sensor cannot take is all zero.
