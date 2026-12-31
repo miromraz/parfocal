@@ -5,25 +5,21 @@ use std::{
     path::Path,
 };
 
-/// A device that turns pictures in memory into other data in memory, one job at a time.
-/// Dropping it stops the device and closes the node.
+/// A memory-to-memory device, one job at a time.
 #[derive(Debug)]
 pub struct Converter {
     file: File,
-    /// Memory planes of an input and an output buffer.
     planes: [usize; 2],
     /// Buffer types of both. Some drivers only know pictures in one plane.
     sides: [u32; 2],
     busy: bool,
 }
 
-/// Size and format of a picture, and the bytes that each of its memory planes needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Planes {
     pub width: u32,
     pub height: u32,
     pub fourcc: FourCc,
-    /// Of the first one.
     pub stride: u32,
     pub sizes: Vec<u32>,
 }
@@ -32,9 +28,7 @@ const SIDES: [u32; 2] = [abi::V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, abi::V4L2_BUF_T
 const ONE_PLANE: [u32; 2] = [abi::V4L2_BUF_TYPE_VIDEO_OUTPUT, abi::V4L2_BUF_TYPE_VIDEO_CAPTURE];
 
 impl Converter {
-    /// `input` asks for a format, except for its size in bytes. `None` keeps what the driver
-    /// starts with, and `FourCc(0)` and a stride of 0 leave those to it. `output` is the same for
-    /// the other side, for a device whose job depends on it. Returns the formats of both, too.
+    /// `None` keeps the driver's format. So do `FourCc(0)` and a stride of 0. Returns both formats.
     pub fn open(path: &Path, input: Option<PixelFormat>, output: Option<PixelFormat>) -> Result<(Self, [Planes; 2])> {
         let file = open_rw(path)?;
         let mut caps = abi::v4l2_capability::default();
@@ -87,13 +81,11 @@ impl Converter {
                 sizes: used.iter().map(|plane| plane.sizeimage).collect(),
             })
         };
-        // The size of the input decides that of the output.
         let formats = [format(sides[0], input)?, format(sides[1], output)?];
         let planes = [formats[0].sizes.len(), formats[1].sizes.len()];
         Ok((Self { file, planes, sides, busy: false }, formats))
     }
 
-    /// Get ready for jobs with up to `inputs` and `outputs` different buffers.
     pub fn start(&mut self, inputs: u32, outputs: u32) -> Result<()> {
         for (side, count) in self.sides.into_iter().zip([inputs, outputs]) {
             let mut r =
@@ -121,8 +113,7 @@ impl Converter {
         Ok(())
     }
 
-    /// Set controls for the next job. Those with more than one number take their bytes, and
-    /// the others the first four.
+    /// Applies to the next job. Arrays take all their bytes, other controls the first four.
     pub fn set_controls(&self, values: &[(u32, &[u8])]) -> Result<()> {
         let mut list: Vec<abi::v4l2_ext_control> = values
             .iter()
@@ -146,9 +137,7 @@ impl Converter {
             .map_err(|e| control_error(e, values.get(arg.error_idx as usize).map(|(id, _)| *id)))
     }
 
-    /// Start a job. The numbers tell the driver which buffers it has seen before. Each plane
-    /// can be a part of its buffer, from the start.
-    ///
+    /// The numbers tell the driver which buffers it has seen before.
     /// Leave the buffers alone until [`Converter::finish`].
     pub fn run(
         &mut self,
@@ -176,7 +165,6 @@ impl Converter {
             // SAFETY: `planes` outlives the call, and has `length` entries if the driver reads it.
             unsafe { ioctl!(&self.file, IO_VIDIOC_QBUF, &mut b) }
         };
-        // The driver starts with the second one.
         if let Err(e) = queue(1, output, targets).and_then(|()| queue(0, input, sources)) {
             // A lone output buffer would take the next job's result.
             self.stream(false)?;
@@ -187,7 +175,7 @@ impl Converter {
         Ok(())
     }
 
-    /// `None` while a job runs or when there is none, then whether it went well.
+    /// `None` without a finished job, then whether it went well.
     pub fn finish(&mut self) -> Result<Option<bool>> {
         if !self.busy {
             return Ok(None);
@@ -208,7 +196,7 @@ impl Converter {
         Ok(Some(good))
     }
 
-    /// Without a job, the driver reports an error to `poll`. So wait only while this is true.
+    /// Without a job, `poll` reports an error. So wait only while this is true.
     pub fn busy(&self) -> bool {
         self.busy
     }
@@ -241,8 +229,7 @@ impl AsFd for Converter {
 
 impl Drop for Converter {
     fn drop(&mut self) {
-        // Waits for a job that still runs. Closing the node stops it as well, so an error
-        // here loses nothing.
+        // Closing the node stops a job that still runs, so an error here loses nothing.
         let _ = self.stream(false);
     }
 }

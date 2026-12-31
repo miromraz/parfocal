@@ -14,13 +14,11 @@ pub struct PixelFormat {
     pub width: u32,
     pub height: u32,
     pub fourcc: FourCc,
-    /// Bytes from one line to the next. The driver chooses it.
     pub stride: u32,
     /// Bytes per frame, including padding.
     pub size: u32,
 }
 
-/// An open capture node (`/dev/videoN`) that stores each frame in one memory plane.
 #[derive(Debug)]
 pub struct VideoNode {
     file: File,
@@ -31,8 +29,7 @@ pub struct VideoNode {
 }
 
 impl VideoNode {
-    /// Fails with `ENODEV` for nodes that do not capture frames, such as codecs,
-    /// outputs and ISP parameter queues.
+    /// Fails with `ENODEV` for nodes that do not capture frames, such as codecs.
     pub fn open(path: &Path) -> Result<Self> {
         let file = open_rw(path)?;
         let mut c = abi::v4l2_capability::default();
@@ -71,8 +68,7 @@ impl VideoNode {
         self.set_layout(PixelFormat { width, height, fourcc, stride: 0, size: 0 })
     }
 
-    /// Also ask for a line length and for the bytes of a frame, which some drivers use for
-    /// more than the picture. Drivers may ignore either.
+    /// Also asks for a line length and frame size. Drivers may ignore either.
     pub fn set_layout(&self, wanted: PixelFormat) -> Result<PixelFormat> {
         let PixelFormat { width, height, fourcc, stride, size } = wanted;
         let mut f = abi::v4l2_format { type_: self.buf_type, ..Default::default() };
@@ -133,7 +129,6 @@ impl VideoNode {
         set_controls(&self.file, values, request)
     }
 
-    /// Allocate buffers in the driver and export each one as a DMA-BUF.
     /// The driver can return more or fewer than `count`.
     pub fn into_pool(self, count: u32) -> Result<BufferPool> {
         let mut r = abi::v4l2_requestbuffers {
@@ -162,7 +157,6 @@ impl VideoNode {
         Ok(BufferPool { node: self, buffers, streaming: false, requests })
     }
 
-    /// Run a buffer ioctl and return the filled buffer and its only plane.
     fn buffer_ioctl(
         &self,
         op: &str,
@@ -187,22 +181,17 @@ impl VideoNode {
     }
 }
 
-/// One captured frame. Its buffer stays with the caller until it is queued again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Frame {
     pub index: u32,
-    /// The driver's frame counter. A gap means dropped frames.
+    /// A gap means dropped frames.
     pub sequence: u32,
-    /// In the clock the driver uses, `CLOCK_MONOTONIC` for camera drivers. Drivers differ in
-    /// whether that is the start or the end of the frame.
+    /// Usually `CLOCK_MONOTONIC`. Drivers differ in whether it is the start or the end of the frame.
     pub timestamp_ns: i64,
     pub bytes_used: u32,
-    /// The driver marked the content as damaged.
     pub corrupt: bool,
 }
 
-/// Capture buffers that are allocated by the driver and shared as DMA-BUFs.
-/// Dropping the pool stops the stream and closes the node.
 #[derive(Debug)]
 pub struct BufferPool {
     node: VideoNode,
@@ -220,18 +209,16 @@ impl BufferPool {
         &self.node
     }
 
-    /// Whether buffers can be tied to a [`Request`].
     pub fn supports_requests(&self) -> bool {
         self.requests
     }
 
-    /// Hand a buffer to the driver. With a request, nothing happens until it is queued too.
+    /// With a request, nothing happens until it is queued too.
     pub fn queue(&self, index: u32, request: Option<&Request>) -> Result<()> {
         self.node.buffer_ioctl("VIDIOC_QBUF", abi::IO_VIDIOC_QBUF, index, request).map(drop)
     }
 
-    /// Take a finished frame, or `None` when none is ready. Poll the descriptor for
-    /// `POLLIN` to wait.
+    /// `None` when no frame is ready. Poll the descriptor for `POLLIN` to wait.
     pub fn dequeue(&self) -> Result<Option<Frame>> {
         let (b, plane) = match self.node.buffer_ioctl("VIDIOC_DQBUF", abi::IO_VIDIOC_DQBUF, 0, None) {
             Err(e) if e.errno() == Some(libc::EAGAIN) => return Ok(None),
@@ -261,7 +248,7 @@ impl BufferPool {
         Ok(())
     }
 
-    /// Stop the stream. The driver gives back every buffer, so queue them again to restart.
+    /// The driver gives back every buffer, so queue them again to restart.
     pub fn stop(&mut self) -> Result<()> {
         // SAFETY: as in `start`.
         unsafe { ioctl!(&self.node.file, IO_VIDIOC_STREAMOFF, &mut self.node.buf_type)? };
@@ -279,7 +266,6 @@ impl AsFd for BufferPool {
 impl Drop for BufferPool {
     fn drop(&mut self) {
         if self.streaming {
-            // Closing the node stops the stream as well, so an error here loses nothing.
             let _ = self.stop();
         }
     }

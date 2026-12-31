@@ -1,7 +1,4 @@
-//! Safe wrappers for the Media Controller, V4L2 subdevice and V4L2 capture ioctls.
-//!
-//! `abi` is generated from the kernel headers by `regen-abi.sh`. Every other
-//! module pairs one generated request number with its generated argument type.
+//! Safe wrappers for the Media Controller and V4L2 ioctls. `regen-abi.sh` generates `abi`.
 
 #[cfg(not(all(target_os = "linux", target_pointer_width = "64", target_endian = "little")))]
 compile_error!("parfocal-v4l2 needs little-endian 64-bit Linux; regenerate abi.rs to add a target");
@@ -42,13 +39,12 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// A failed system call or an answer from the kernel that breaks its own ABI.
 #[derive(Debug)]
 pub struct Error {
-    /// The ioctl or operation that failed, for example `VIDIOC_S_FMT`.
     pub op: String,
     pub source: io::Error,
 }
 
 impl Error {
-    /// The kernel's error number, or `None` when the check failed in user space.
+    /// `None` when the check failed in user space.
     pub fn errno(&self) -> Option<i32> {
         self.source.raw_os_error()
     }
@@ -76,7 +72,7 @@ impl From<Error> for io::Error {
     }
 }
 
-/// Issue an ioctl, retrying when a signal interrupts it.
+/// Retries when a signal interrupts the call.
 ///
 /// # Safety
 /// `arg` must point to the type `request` was defined with, and any pointer
@@ -94,7 +90,7 @@ unsafe fn ioctl_raw<T>(fd: &impl AsRawFd, op: &str, request: std::ffi::c_ulong, 
     }
 }
 
-/// `ioctl!(fd, IO_VIDIOC_QUERYCAP, &mut caps)`. Unsafe for the reasons given at `ioctl_raw`.
+/// Unsafe for the reasons given at `ioctl_raw`.
 macro_rules! ioctl {
     ($fd:expr, $request:ident, $arg:expr) => {
         $crate::ioctl_raw($fd, stringify!($request).trim_start_matches("IO_"), $crate::abi::$request, $arg)
@@ -102,8 +98,6 @@ macro_rules! ioctl {
 }
 pub(crate) use ioctl;
 
-/// Take ownership of a descriptor the kernel just created for us.
-///
 /// # Safety
 /// `fd` must be a new descriptor that nothing else owns.
 unsafe fn own_fd(op: &str, fd: i32) -> Result<OwnedFd> {
@@ -123,7 +117,7 @@ fn open_rw(path: &Path) -> Result<File> {
         .map_err(|source| Error { op: format!("open {}", path.display()), source })
 }
 
-/// Decode a NUL-padded name. The headers use both `char` and `__u8` for these.
+/// The headers use both `char` and `__u8` for these.
 fn text<T: Copy + Into<i32>>(raw: &[T]) -> String {
     let bytes: Vec<u8> = raw.iter().map(|&c| c.into() as u8).take_while(|&b| b != 0).collect();
     String::from_utf8_lossy(&bytes).into_owned()

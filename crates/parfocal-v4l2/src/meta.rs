@@ -1,14 +1,12 @@
 use crate::{abi, ioctl, open_rw, Error, FourCc, Result};
 use std::{fs::File, os::fd::AsRawFd, path::Path, ptr::NonNull, slice};
 
-/// The settings or statistics queue of an image processor. Its small buffers are mapped
-/// for the CPU, and everything in them is copied.
+/// The settings or statistics queue of an image processor. Data is copied in and out.
 #[derive(Debug)]
 pub struct MetaQueue {
     file: File,
     buf_type: u32,
     buffers: Vec<Buffer>,
-    /// Buffers that the driver does not have.
     free: Vec<u32>,
     streaming: bool,
 }
@@ -23,12 +21,10 @@ struct Buffer {
 unsafe impl Send for Buffer {}
 
 impl MetaQueue {
-    /// A queue of settings that the program writes.
     pub fn settings(path: &Path, format: FourCc, count: u32) -> Result<Self> {
         Self::open(path, abi::V4L2_BUF_TYPE_META_OUTPUT, format, count)
     }
 
-    /// A queue of measurements that the driver writes.
     pub fn statistics(path: &Path, format: FourCc, count: u32) -> Result<Self> {
         Self::open(path, abi::V4L2_BUF_TYPE_META_CAPTURE, format, count)
     }
@@ -75,7 +71,7 @@ impl MetaQueue {
         abi::v4l2_buffer { index, type_: self.buf_type, memory: abi::V4L2_MEMORY_MMAP, ..Default::default() }
     }
 
-    /// Hand settings to the driver. `false` means that it still has every buffer.
+    /// `false` means that the driver still has every buffer.
     pub fn send(&mut self, data: &[u8]) -> Result<bool> {
         let Some(&index) = self.free.last() else { return Ok(false) };
         let buffer = &self.buffers[index as usize];
@@ -91,7 +87,6 @@ impl MetaQueue {
         Ok(true)
     }
 
-    /// Hand every free buffer to the driver, to be filled.
     pub fn offer(&mut self) -> Result<()> {
         while let Some(&index) = self.free.last() {
             // SAFETY: the request takes a v4l2_buffer without planes.
@@ -101,9 +96,8 @@ impl MetaQueue {
         Ok(())
     }
 
-    /// Take back a buffer. `read` gets its frame number and content, which is empty when
-    /// the driver marks it as damaged. For settings, it is the first frame that used them.
-    /// `None` means that no buffer is ready, or that the queue was not started.
+    /// `read` gets the frame number and content, which is empty for a damaged buffer. For settings,
+    /// it is the first frame that used them. `None`: nothing is ready, or the queue was not started.
     pub fn receive<T>(&mut self, read: impl FnOnce(u32, &[u8]) -> T) -> Result<Option<T>> {
         if !self.streaming {
             return Ok(None);
@@ -132,7 +126,6 @@ impl MetaQueue {
         Ok(())
     }
 
-    /// The driver gives back every buffer.
     pub fn stop(&mut self) -> Result<()> {
         // SAFETY: as in `start`.
         unsafe { ioctl!(&self.file, IO_VIDIOC_STREAMOFF, &mut self.buf_type)? };

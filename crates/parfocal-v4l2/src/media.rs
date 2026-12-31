@@ -7,7 +7,6 @@ use std::{
     str::FromStr,
 };
 
-/// Entity functions used for camera discovery.
 pub mod function {
     pub use crate::abi::{
         MEDIA_ENT_F_CAM_SENSOR as SENSOR, MEDIA_ENT_F_FLASH as FLASH, MEDIA_ENT_F_IO_V4L as VIDEO_IO,
@@ -20,11 +19,9 @@ pub struct DeviceInfo {
     pub driver: String,
     pub model: String,
     pub bus_info: String,
-    /// Media API version as `major << 16 | minor << 8 | patch`.
     pub media_version: u32,
 }
 
-/// One pad, addressed the way every link and subdevice ioctl wants it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct PadId {
     pub entity: u32,
@@ -41,9 +38,7 @@ pub struct Pad {
 pub struct Entity {
     pub id: u32,
     pub name: String,
-    /// `MEDIA_ENT_F_*`, see [`function`].
     pub function: u32,
-    /// Major and minor number of the entity's V4L2 device node.
     pub devnode: Option<(u32, u32)>,
 }
 
@@ -59,7 +54,6 @@ impl Link {
         self.flags & abi::MEDIA_LNK_FL_ENABLED != 0
     }
 
-    /// The driver fixed this link's state. It cannot be changed.
     pub fn immutable(&self) -> bool {
         self.flags & abi::MEDIA_LNK_FL_IMMUTABLE != 0
     }
@@ -77,9 +71,7 @@ pub struct MediaTopology {
 }
 
 /// The arrays exactly as `MEDIA_IOC_G_TOPOLOGY` returned them.
-///
-/// `Display` and `FromStr` convert to a text form, so a graph recorded on one
-/// device with `parfocal-ctl dump-graph --raw` can be parsed in a test elsewhere.
+/// `Display` and `FromStr` use the text form of `parfocal-ctl dump-graph --raw`.
 #[derive(Clone, Default)]
 pub struct RawTopology {
     version: u64,
@@ -122,7 +114,7 @@ impl RawTopology {
                     links.push(Link { source: pad(l.source_id)?, sink: pad(l.sink_id)?, flags: l.flags });
                 }
                 abi::MEDIA_LNK_FL_INTERFACE_LINK => {
-                    // DVB and ALSA interfaces also appear here. They are not ours.
+                    // DVB and ALSA interfaces also appear here.
                     let interface = self.interfaces.iter().find(|i| {
                         i.id == l.source_id
                             && matches!(i.intf_type, abi::MEDIA_INTF_T_V4L_VIDEO | abi::MEDIA_INTF_T_V4L_SUBDEV)
@@ -141,7 +133,7 @@ impl RawTopology {
                     }
                     ancillary.push((l.source_id, l.sink_id));
                 }
-                _ => {} // A link type newer than this code.
+                _ => {}
             }
         }
         Ok(MediaTopology { version: self.version, entities, pads, links, ancillary })
@@ -225,7 +217,6 @@ impl FromStr for RawTopology {
     }
 }
 
-/// An open `/dev/mediaN`.
 #[derive(Debug)]
 pub struct MediaDevice(File);
 
@@ -234,9 +225,7 @@ impl MediaDevice {
         Ok(Self(open_rw(path)?))
     }
 
-    /// Reserve the device until this value is dropped. Fails with `EAGAIN` or `EACCES`
-    /// while another program holds it. libcamera takes the same lock, so the two
-    /// never reconfigure one device at the same time.
+    /// Fails with `EAGAIN` or `EACCES` while another program holds it. libcamera takes the same lock.
     pub fn lock(&self) -> Result<()> {
         // An open file description lock, unlike lockf(), survives when this process
         // opens and closes the device a second time.
@@ -273,8 +262,7 @@ impl MediaDevice {
         if self.info()?.media_version < (4 << 16) | (19 << 8) {
             return Err(Error::invalid(OP, "pad indices need Linux 4.19 or newer"));
         }
-        // The first call returns the counts, the second fills the arrays. Sensors
-        // that probe in between change both, so try again.
+        // Sensors that probe between the two calls change the counts, so try again.
         for _ in 0..8 {
             let mut t = abi::media_v2_topology::default();
             // SAFETY: with null array pointers the kernel only writes the counts.
@@ -302,7 +290,7 @@ impl MediaDevice {
         Err(Error::invalid(OP, "the graph kept changing while it was read"))
     }
 
-    /// Enable or disable one link. The driver refuses this while the link streams.
+    /// The driver refuses this while the link streams.
     pub fn setup_link(&self, link: &Link, enable: bool) -> Result<()> {
         let mut d = abi::media_link_desc::default();
         (d.source.entity, d.source.index) = (link.source.entity, link.source.index);
@@ -318,7 +306,7 @@ impl MediaDevice {
         unsafe { ioctl!(&self.0, IO_MEDIA_IOC_SETUP_LINK, &mut d) }
     }
 
-    /// Allocate a request. Drivers without the Request API answer `ENOTTY`.
+    /// Drivers without the Request API answer `ENOTTY`.
     pub fn alloc_request(&self) -> Result<Request> {
         let mut fd = -1i32;
         // SAFETY: the request writes one int, a descriptor that we then own.
@@ -329,11 +317,10 @@ impl MediaDevice {
     }
 }
 
-/// A set of controls and buffers the driver applies together to one frame.
+/// Controls and buffers that the driver applies together to one frame.
 ///
-/// Add controls with `Subdev::set_controls` or `VideoNode::set_controls`, add the
-/// buffer with `BufferPool::queue`, then call [`Request::queue`]. The descriptor
-/// polls `POLLPRI` on completion. After that, [`Request::reinit`] makes it reusable.
+/// Add controls with `set_controls` and the buffer with `BufferPool::queue`, then call
+/// [`Request::queue`]. `POLLPRI` signals completion, and [`Request::reinit`] makes it reusable.
 #[derive(Debug)]
 pub struct Request(OwnedFd);
 

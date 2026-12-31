@@ -6,10 +6,8 @@ use std::{
     ptr::NonNull,
 };
 
-/// Where programs get memory that devices can share.
 const HEAP: &str = "/dev/dma_heap/system";
 
-/// An owned DMA-BUF. Dropping it releases this reference to the memory.
 #[derive(Debug)]
 pub struct DmaBuf {
     fd: OwnedFd,
@@ -17,7 +15,6 @@ pub struct DmaBuf {
 }
 
 impl DmaBuf {
-    /// New memory, filled with zeros.
     pub fn allocate(len: usize) -> Result<Self> {
         let heap = File::open(HEAP).map_err(|source| Error { op: format!("open {HEAP}"), source })?;
         let mut arg = abi::dma_heap_allocation_data {
@@ -33,7 +30,6 @@ impl DmaBuf {
         Self::from_fd(fd)
     }
 
-    /// Adopt a descriptor, for example one a PipeWire consumer allocated.
     /// The size comes from the exporter. Descriptors that cannot report one are refused.
     pub fn from_fd(fd: OwnedFd) -> Result<Self> {
         // SAFETY: lseek takes no pointers and `fd` is open.
@@ -45,12 +41,11 @@ impl DmaBuf {
         }
     }
 
-    /// Allocation size in bytes. It can exceed the image size.
+    /// It can exceed the image size.
     pub fn size(&self) -> usize {
         self.len
     }
 
-    /// Another reference to the same memory, to hand to a second consumer.
     pub fn try_clone(&self) -> Result<Self> {
         let fd = self.fd.try_clone().map_err(|source| Error { op: "dup DMA-BUF".into(), source })?;
         Ok(Self { fd, len: self.len })
@@ -87,7 +82,7 @@ impl DmaBuf {
         Ok(())
     }
 
-    /// Map all of it and get the CPU's caches ready. `Mapping` undoes both.
+    /// Also gets the CPU's caches ready. `Mapping` undoes both.
     fn mapped(&self, protection: i32, access: u32) -> Result<NonNull<u8>> {
         // SAFETY: a new shared mapping of an open descriptor, within its size.
         let address =
@@ -105,13 +100,12 @@ impl DmaBuf {
         Ok(address)
     }
 
-    /// Make CPU caches agree with the device before and after an access.
     fn sync(&self, flags: u32) -> Result<()> {
         let mut arg = abi::dma_buf_sync { flags: flags.into() };
         loop {
             // SAFETY: the request takes a dma_buf_sync, which holds no pointers.
             match unsafe { ioctl!(&self.fd, IO_DMA_BUF_IOCTL_SYNC, &mut arg) } {
-                // The kernel asks for this. `ioctl!` already repeats interrupted calls.
+                // The kernel asks for this.
                 Err(e) if e.errno() == Some(libc::EAGAIN) => {}
                 r => return r,
             }
@@ -119,12 +113,10 @@ impl DmaBuf {
     }
 }
 
-/// Read access to a buffer's memory, as a byte slice.
 #[derive(Debug)]
 pub struct Mapping<'a> {
     buffer: &'a DmaBuf,
     address: NonNull<u8>,
-    /// `DMA_BUF_SYNC_READ` or `_WRITE`.
     access: u32,
 }
 

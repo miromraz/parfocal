@@ -1,7 +1,4 @@
 //! Runs the ioctl wrappers against the kernel's virtual drivers, `vivid` and `vimc`.
-//! They are real V4L2 drivers without hardware behind them. `vivid` also has the
-//! Request API, which no CAMSS driver offers.
-//!
 //! Needs root, so the tests are ignored by default. `tests/vm/run.sh` runs them in a VM.
 
 use parfocal_v4l2::*;

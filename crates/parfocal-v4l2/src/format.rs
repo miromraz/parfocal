@@ -9,7 +9,6 @@ pub struct Rect {
     pub height: u32,
 }
 
-/// Image size and media bus code on a subdevice pad.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MbusFormat {
     pub width: u32,
@@ -27,7 +26,6 @@ impl fmt::Display for MbusFormat {
     }
 }
 
-/// A V4L2 pixel format code.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct FourCc(pub u32);
 
@@ -46,7 +44,6 @@ impl fmt::Debug for FourCc {
     }
 }
 
-/// Colour filter order of a 10-bit raw sensor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BayerOrder {
     RGGB,
@@ -58,7 +55,6 @@ pub enum BayerOrder {
 impl BayerOrder {
     pub const ALL: [Self; 4] = [Self::RGGB, Self::GRBG, Self::GBRG, Self::BGGR];
 
-    /// The bus code between the sensor, CSI-2 receiver and capture engine.
     pub const fn mbus(self) -> u32 {
         match self {
             Self::RGGB => abi::MEDIA_BUS_FMT_SRGGB10_1X10,
@@ -68,7 +64,7 @@ impl BayerOrder {
         }
     }
 
-    /// The matching memory format: four pixels in five bytes, as CSI-2 sends them.
+    /// Four pixels in five bytes, as CSI-2 sends them.
     pub const fn packed(self) -> FourCc {
         FourCc(match self {
             Self::RGGB => abi::FOURCC_SRGGB10P,
