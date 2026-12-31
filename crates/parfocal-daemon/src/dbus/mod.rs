@@ -41,6 +41,7 @@ enum Command {
     FocusOn(String, u64, Option<Part>),
     Prepare(String, u64, Wish, u32),
     Raws(String, u64, u32, RawReply),
+    Expose(String, u64, Vec<(f64, f64)>),
     Photo(String, u64, Order, Reply),
     Prefer(String, Option<u64>, u64),
     Reconnect(SyncSender<Update>),
@@ -239,6 +240,11 @@ impl Bus {
                 }
                 Command::Raws(id, n, count, reply) if daemon.incarnation(&id) == Some(n) => {
                     daemon.camera(&id).unwrap().lend_raws(count, reply);
+                }
+                Command::Expose(id, n, frames) if daemon.incarnation(&id) == Some(n) => {
+                    if let Err(e) = daemon.camera(&id).unwrap().expose_raws(&frames) {
+                        eprintln!("{id}: {e}");
+                    }
                 }
                 Command::Photo(id, n, order, reply) if daemon.incarnation(&id) == Some(n) => {
                     daemon.camera(&id).unwrap().take_photo(order, reply);

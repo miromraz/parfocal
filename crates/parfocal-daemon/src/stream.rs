@@ -419,6 +419,22 @@ impl SoftIspCamera {
         }
     }
 
+    /// Take the next frames with these exposures in microseconds and gains. [`Self::lend_raws`] gives them.
+    pub fn expose_raws(&mut self, frames: &[(f64, f64)]) -> io::Result<()> {
+        let r = self.running.as_mut().filter(|r| r.raws > 0);
+        let r = r.ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "no raw frames beside this stream"))?;
+        if r.photos.busy() && !r.photos.exposes() {
+            return Err(io::Error::new(io::ErrorKind::ResourceBusy, "a photo is not finished"));
+        }
+        let parts = r.parts.as_mut().ok_or(io::ErrorKind::NotConnected)?;
+        let session = parts.session.as_ref().ok_or_else(|| io::Error::other("no control service"))?;
+        let control = &mut parts.started.control;
+        control.series([]);
+        let exposed = |(us, gain): &(f64, f64)| control.exposed(*session.decision(), *us, *gain as f32);
+        r.photos.expose(&frames.iter().map(exposed).collect::<Vec<_>>());
+        Ok(())
+    }
+
     /// Take a photo of this moment. The stream goes on, or for all pixels pauses for two seconds.
     pub fn take_photo(&mut self, order: Order, reply: Reply) {
         let no = |why: &str| Err(io::Error::new(io::ErrorKind::Unsupported, why));
@@ -1885,6 +1901,32 @@ mod tests {
         drop(raws.lease);
         r.advance(None, &mut vec![]).unwrap();
         assert_eq!(parts(&mut r).capture.raws_given, [0, 1, 2, 3, 4, 5, 6, 7, 8]);
+    }
+
+    #[test]
+    fn a_program_gets_the_exposures_it_asked_for_one_after_the_other() {
+        let mut r = running();
+        let buffer = |_| DmaBuf::from_fd(fs::File::open("/proc/self/exe").unwrap().into()).unwrap();
+        parts(&mut r).capture.raws = (0..RAWS).map(buffer).collect();
+        let base = crate::service::tests::decision_for_tests();
+        let control = &parts(&mut r).started.control;
+        let kinds = [1000.0, 4000.0].map(|us| control.exposed(base, us, 2.0));
+        r.photos.expose(&[kinds[0], kinds[1], kinds[1]]);
+        let mut got = vec![];
+        let (tx, rx) = mpsc::channel();
+        for frame in 0..RAWS {
+            if !r.photos.exposes() {
+                break;
+            }
+            let tx = tx.clone();
+            r.photos.lend(1, Box::new(move |raws: io::Result<_>| tx.send(raws.unwrap()).unwrap()));
+            parts(&mut r).capture.raws_ready.push_back(frame);
+            parts(&mut r).capture.ready.push_back(frame);
+            r.advance(None, &mut vec![]).unwrap();
+            got.extend(rx.try_iter().flat_map(|raws| raws.frames).map(|f| f.used.exposure.lines));
+        }
+        assert_eq!(got, [0, 1, 1].map(|n: usize| kinds[n].exposure_lines));
+        assert!(!r.photos.busy(), "photos can go on");
     }
 
     #[test]

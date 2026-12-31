@@ -372,6 +372,30 @@ impl ControlLoop {
         self.series = exposures.into_iter().collect();
     }
 
+    /// A decision for frames with this exposure and otherwise like `base`, as near as the sensor can.
+    pub fn exposed(&self, base: Decision, exposure_us: f64, gain: f32) -> Decision {
+        let r = &self.range;
+        let most = (i64::from(r.height) + i64::from(r.vblank.1)) as i32 - r.exposure_margin;
+        let wanted = (exposure_us * 1000.0 / r.line_ns).round() as i32;
+        let lines = self.stepped(wanted.clamp(r.min_exposure_lines, most));
+        let blank = (self.exposure.limits().fast_lines as i32).max(lines) + r.exposure_margin - r.height as i32;
+        let vblank = (blank + (r.vblank.0 - blank).rem_euclid(r.vblank_step)).min(r.vblank.1);
+        let (min, max) = r.gain_code;
+        let steps = ((self.model.raw_code(gain) - f64::from(min)) / f64::from(r.gain_step)).round() as i32;
+        let gain_code = (min + steps * r.gain_step).clamp(min, max);
+        Decision {
+            frame_lines: (r.height as i32 + vblank) as u32,
+            exposure_lines: lines as u32,
+            gain_code: gain_code as u32,
+            digital_gain_code: r.digital_gain.unwrap_or_default() as u32,
+            exposure_ns: (f64::from(lines) * r.line_ns) as u64,
+            gain: self.model.gain(gain_code),
+            isp_gain: 1.0,
+            predictive: 1.0,
+            ..base
+        }
+    }
+
     /// Nothing was written yet, so change what every frame will have.
     fn start_over(&mut self) {
         (self.written[0].settings, self.written[0].decision) = (self.settings(), self.outside());
@@ -1266,6 +1290,21 @@ mod tests {
             };
             assert_eq!((used.series, used.exposure.lines), expected, "frame {n}");
         }
+    }
+
+    #[test]
+    fn exposures_for_a_program_stay_in_the_range_of_the_sensor() {
+        let control = ControlLoop::new(RANGE, Some(&tuning(2, 2)), FRAME_NS, None).unwrap();
+        let base = decision(0, 1000);
+        let us = |lines: u32| f64::from(lines) * RANGE.line_ns / 1000.0;
+        let d = control.exposed(base, us(3000), 4.0);
+        assert_eq!((d.exposure_lines, d.white_balance, d.isp_gain), (3000, base.white_balance, 1.0));
+        assert!((d.gain - 4.0).abs() < 0.1 && d.frame_lines >= 3000 + RANGE.exposure_margin as u32, "{d:?}");
+        // A short one does not make the frames faster.
+        assert!(f64::from(control.exposed(base, 100.0, 1.0).frame_lines) * RANGE.line_ns > 0.99 * FRAME_NS.0);
+        let longest = control.exposed(base, 1e9, 1e6);
+        assert_eq!(longest.frame_lines, RANGE.height + RANGE.vblank.1 as u32);
+        assert_eq!(longest.gain_code, RANGE.gain_code.1 as u32);
     }
 
     #[test]

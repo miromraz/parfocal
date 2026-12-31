@@ -54,6 +54,20 @@ impl Photos {
         Ok((lease.into(), frames.into_iter().map(lent).collect()))
     }
 
+    /// Take the next frames with these exposures in microseconds and gains of the sensor, one each and
+    /// up to 255. Until all of them are lent, `Borrow` gives only those, oldest first, and waits
+    /// for them. A frame can have another exposure than asked for, so compare its facts. The
+    /// stream shows none of these frames, and its brightness, colour and focus stay as they are
+    /// meanwhile. An empty list ends one that is not finished, and so do ten seconds without
+    /// `Borrow`.
+    fn expose(&self, frames: Vec<(f64, f64)>) -> fdo::Result<()> {
+        let good = |v: f64| v.is_finite() && v > 0.0;
+        if frames.len() > u8::MAX.into() || !frames.iter().all(|(us, gain)| good(*us) && good(*gain)) {
+            return Err(fdo::Error::InvalidArgs("no exposures for frames".into()));
+        }
+        self.requests.send(Command::Expose(self.id.clone(), self.incarnation, frames))
+    }
+
     /// Take a photo of this moment while the stream goes on. Returns NV12 data without
     /// padding and facts about it. With the option `Full` (a boolean), it has all pixels of a
     /// sensor that has four of them for each colour filter, and the stream pauses. In little

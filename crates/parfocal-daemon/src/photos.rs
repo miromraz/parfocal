@@ -112,7 +112,8 @@ struct Wanted {
 
 /// Raw frames for a photo, while they come.
 struct Series {
-    wanted: Wanted,
+    /// Without a photo, another program borrows the frames one after the other.
+    wanted: Option<Wanted>,
     plan: Plan,
     /// Exposures other than the stream's. The number of a frame says which one it has.
     exposures: Vec<Decision>,
@@ -198,6 +199,29 @@ impl Photos {
         self.borrower = Some((count, reply));
     }
 
+    /// Take the next frames with these exposures, one each. Until all are lent, `lend` gives
+    /// only those, oldest first, and waits for them. The caller checks `busy`.
+    pub fn expose(&mut self, frames: &[Decision]) {
+        let mut exposures: Vec<Decision> = vec![];
+        let mut missing = VecDeque::new();
+        for frame in frames {
+            let known = exposures.iter().position(|e| e == frame).unwrap_or(exposures.len());
+            if known == exposures.len() {
+                exposures.push(*frame);
+            }
+            missing.push_back(Some(known as u8));
+        }
+        let plan = Plan::equal(Kind::Night, frames.len());
+        let series =
+            Series { wanted: None, plan, exposures, missing, frames: vec![], since: Instant::now(), asked: None };
+        self.series = Some(series).filter(|_| !frames.is_empty());
+    }
+
+    /// Whether the frames go to another program one after the other.
+    pub fn exposes(&self) -> bool {
+        self.series.as_ref().is_some_and(|series| series.wanted.is_none())
+    }
+
     /// This is busy until the result is gone.
     pub fn reserve(&self) -> Arc<()> {
         self.alone.clone()
@@ -210,7 +234,7 @@ impl Photos {
         self.burst_frame = None;
         self.away.clear();
         if let Some(series) = self.series.take() {
-            self.wanted = Some(series.wanted);
+            self.wanted = series.wanted;
         }
     }
 
@@ -263,6 +287,10 @@ impl Photos {
         while let Some(frame) = capture.take_raw().map_err(io::Error::other)? {
             let used = control.processing(frame.sequence);
             let unused = match &mut self.series {
+                // A slow borrower leaves the driver without buffers. Those frames come once more.
+                Some(s) if s.wanted.is_none() && s.frames.len() + CAPTURING + lent + away >= buffers.len() => {
+                    Some((frame, used))
+                }
                 Some(series) => series.take(frame, used, control),
                 None => Some((frame, used)),
             };
@@ -278,8 +306,16 @@ impl Photos {
                 oldest.map_or(Ok(()), |index| capture.give_raw(index)).map_err(io::Error::other)?;
             }
         }
-        if let Some((count, reply)) = self.borrower.take() {
-            let newest = self.held.split_off(self.held.len().saturating_sub(count));
+        let mut exposed = self.series.as_mut().filter(|series| series.wanted.is_none());
+        let there = exposed.as_ref().is_none_or(|series| !series.frames.is_empty());
+        if let Some((count, reply)) = self.borrower.take_if(|_| there) {
+            let newest: VecDeque<_> = match &mut exposed {
+                Some(series) => {
+                    series.since = Instant::now();
+                    series.frames.drain(..count.min(series.frames.len())).collect()
+                }
+                None => self.held.split_off(self.held.len().saturating_sub(count)),
+            };
             let indices = newest.iter().map(|(frame, _)| frame.index).collect();
             let frame = |(frame, used): (Frame, Processing)| {
                 Ok(RawFrame {
@@ -302,6 +338,12 @@ impl Photos {
                 false => Ok(RawFrames { frames, lease: theirs.into() }),
             });
         }
+        let done = |s: &mut Series| s.wanted.is_none() && (s.late() || s.missing.is_empty() && s.frames.is_empty());
+        for (frame, _) in self.series.take_if(done).into_iter().flat_map(|series| series.frames) {
+            // The borrower is gone.
+            control.series([]);
+            capture.give_raw(frame.index).map_err(io::Error::other)?;
+        }
         let newest = self.held.back().map(|(frame, _)| frame.sequence).filter(|_| self.workers.len() < WORKERS);
         // Without a new frame since the last photo, the newest one is older than that.
         let later = |n: u32| self.burst_frame.is_none_or(|last| n.wrapping_sub(last) as i32 >= EVERY);
@@ -319,13 +361,15 @@ impl Photos {
                 );
             }
         }
-        let Some(mut series) = self.series.take_if(|s| s.missing.is_empty() || s.late()) else { return Ok(()) };
+        let Some(mut series) = self.series.take_if(|s| s.wanted.is_some() && (s.missing.is_empty() || s.late())) else {
+            return Ok(());
+        };
         if !series.missing.is_empty() {
             control.series([]);
             series.shorten();
         }
         let Series { wanted, plan, frames, .. } = series;
-        self.develop(wanted, plan, frames, &buffers, raw, &taken)
+        wanted.map_or(Ok(()), |wanted| self.develop(wanted, plan, frames, &buffers, raw, &taken))
     }
 
     /// Make a photo of these frames in a thread.
@@ -403,8 +447,15 @@ impl Photos {
             all if exposures.is_empty() => all.iter().map(|_| None).collect(),
             all => all.into_iter().map(number).collect(),
         };
-        let mut series =
-            Series { wanted, plan: chosen, exposures, missing, frames: vec![], since: Instant::now(), asked: None };
+        let mut series = Series {
+            wanted: Some(wanted),
+            plan: chosen,
+            exposures,
+            missing,
+            frames: vec![],
+            since: Instant::now(),
+            asked: None,
+        };
         // The newest one shows the moment when somebody asked.
         if series.plan.before || series.plan.kind == Kind::Single {
             let old = self.held.len().saturating_sub(series.missing.len());
