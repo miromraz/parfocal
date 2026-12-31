@@ -25,7 +25,7 @@ was tested in daylight yet. No package exists. AI assistants wrote most of the c
 | Android's own exposure, white balance, focus, lens shading and face detection | Work on the Galaxy A52 if the owner has installed the phone's libraries, see [control services](docs/control-service.md). Without them parfocal uses its own control and does not look for faces |
 | Colour matrices and lens shading | Supported in the tuning files, no sensor measured |
 | Image processor of the Snapdragon 720G (Titan 170) | Works on all five cameras of the Galaxy A52, with a kernel driver that is not in mainline yet. Uses crop, scaling, black level, lens shading, white balance, colour matrix, gamma and the brightness and focus statistics |
-| Its noise and sharpening processor (IPE), with the motion estimator (LRME) | Works for preview and video up to 1920x1088 on all five cameras of the Galaxy A52, and for 3840x2176 on the three large ones, at 30 frames per second. Needs drivers that are not in mainline yet and the phone's own tuning, see [stock tuning](#stock-tuning) |
+| Its noise and sharpening processor (IPE), with the motion estimator (LRME) | Works for preview and video up to 1920x1088 on all five cameras of the Galaxy A52, and for 3840x2176 on the three large ones, at 30 frames per second. The same for six sizes from 1536x864 to 3264x1840 that Samsung's library for steady video takes. Needs drivers that are not in mainline yet and the phone's own tuning, see [stock tuning](#stock-tuning) |
 | Video with 60 frames per second and slow motion | On the Galaxy A52, the main and front cameras deliver 1920x1088 at 60 frames per second. For slow motion they deliver 1280x736, the main camera at 240 and the front camera at 120. Slow motion has no noise reduction by the IPE and uses parfocal's own exposure and focus |
 | The two photo processors (BPS and IPE) | Work for full-size photos of a single frame on all five cameras of the Galaxy A52, about 7 per second at 16 megapixels. Same drivers and tuning needed |
 | Photos beside a running stream | Work on the Galaxy A52 with these processors, over D-Bus. 0.15 to 0.3 seconds from the request to the picture, and the stream goes on |
@@ -143,6 +143,7 @@ from their own phone into a `.tree` file. parfocal looks for it next to the sens
 `samsung,s5kgw1p-video4k.tree` for those in 4K if they have other settings,
 `samsung,s5kgw1p-video60.tree` for 60 frames per second, `samsung,s5kgw1p-slow.tree` for slow motion,
 `sony,imx616-videohdr.tree` for recordings with merged exposures,
+`samsung,s5k3l6xx-supersteady.tree` for 3264x1840, from which a library cuts very steady video,
 `samsung,s5kgw1p-photo.tree` for photos, and `samsung,s5kgw1p-photo-full.tree` for those with
 all pixels. The tool for the export is not published yet. Without the file, parfocal sets up the first processor (IFE) itself and
 leaves out the second (IPE).

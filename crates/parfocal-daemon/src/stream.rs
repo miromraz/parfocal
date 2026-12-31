@@ -65,6 +65,8 @@ const HD: (u32, u32) = (1280, 736);
 const SQUARE: (u32, u32) = (1536, 1440);
 /// The same for 2400x1080, the shape of a phone's screen.
 const FULL: (u32, u32) = (2432, 1088);
+/// The one of `WHOLE_WIDTH` with the most around the clip, for steady video while running.
+const STEADIEST: (u32, u32) = (3264, 1840);
 /// So many exposures of the newest pictures are kept.
 const EXPOSURES: usize = 16;
 /// Larger pictures are photos, unless they have the shape of a video.
@@ -130,6 +132,7 @@ pub struct StockTuning {
     fast: Option<Arc<[u8]>>,
     slow: Option<Arc<[u8]>>,
     hdr: Option<Arc<[u8]>>,
+    steady: Option<Arc<[u8]>>,
     photos: Option<Arc<[u8]>>,
     merged: Option<Arc<[u8]>>,
     all_pixels: Option<Arc<[u8]>>,
@@ -139,7 +142,7 @@ impl StockTuning {
     /// They lie beside our tuning file: `NAME.tree`, `NAME-video.tree` for recordings,
     /// `NAME-video4k.tree` if those are others in 4K, `NAME-video60.tree` for 60 frames per
     /// second, `NAME-slow.tree` for slow motion, `NAME-videohdr.tree` for recordings with merged exposures,
-    /// `NAME-photo.tree`, `NAME-photo-merged.tree` for photos of several frames, and
+    /// `NAME-supersteady.tree` for those that a library steadies most, `NAME-photo.tree`, `NAME-photo-merged.tree` for photos of several frames, and
     /// `NAME-photo-full.tree` for those with all pixels of a sensor that has four of them for
     /// each colour filter.
     pub fn beside(tuning: &Path) -> Self {
@@ -152,6 +155,7 @@ impl StockTuning {
             fast: read("-video60"),
             slow: read("-slow"),
             hdr: read("-videohdr"),
+            steady: read("-supersteady"),
             photos: read("-photo"),
             merged: read("-photo-merged"),
             all_pixels: read("-photo-full"),
@@ -175,6 +179,7 @@ impl StockTuning {
             return (Some(StreamUse::Photo { size }), Some(photos.clone()));
         }
         let video = match mode.fps.0 / mode.fps.1 {
+            0..=30 if size == STEADIEST && self.steady.is_some() => &self.steady,
             0..=30 => &self.video,
             31..=60 => &self.fast,
             _ => &self.slow,
@@ -1730,6 +1735,7 @@ mod tests {
             fast: tree("fast"),
             slow: tree("slow"),
             hdr: None,
+            steady: tree("steady"),
             photos: tree("photos"),
             merged: None,
             all_pixels: None,
@@ -1753,7 +1759,8 @@ mod tests {
         assert_eq!(plan(&all, SQUARE.0, SQUARE.1), (Some(StreamUse::Processed { size: SQUARE }), all.video.clone()));
         assert_eq!(plan(&all, FULL.0, FULL.1), (Some(StreamUse::Processed { size: FULL }), all.uhd.clone()));
         for size in WHOLE_WIDTH {
-            assert_eq!(plan(&all, size.0, size.1), (Some(StreamUse::Processed { size }), all.video.clone()));
+            let tree = if size == STEADIEST { &all.steady } else { &all.video };
+            assert_eq!(plan(&all, size.0, size.1), (Some(StreamUse::Processed { size }), tree.clone()));
         }
         let modes = all.output_modes(&[(4624, 2604)], &[], true);
         let unsteady = modes.iter().find(|m| m.format.width == 2400).unwrap().format;
