@@ -37,7 +37,7 @@ const PATIENCE: Duration = Duration::from_secs(10);
 /// The original takes every third frame for a burst.
 const EVERY: i32 = 3;
 /// Photos of a burst in the works at once. While the hardware finishes one, it develops the next.
-const WORKERS: usize = 4;
+const WORKERS: usize = 6;
 /// How many photos of a burst can wait for their frames.
 const WAITING: usize = 16;
 /// How many frames later than asked an exposure can show.
