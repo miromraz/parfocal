@@ -152,6 +152,10 @@ what photos are made of, if the tuning is there and the phone can do it:
 `Kind` says what the photo became: `single`, `merged`, `hdr` or `night`, and
 `Frames` from how many frames. An app that sets the exposure gets one frame.
 
+`Contrast` (d) is how many times longer Android would expose the shadows than the
+highlights in this light, and `WideRange` (b) whether the scene has more range than one
+exposure by its rule, also when nobody asked for `hdr`. Both are for programs that change the tones later.
+
 With the option `Full` = `true`, the photo has all pixels of a sensor that has
 four of them for each colour filter, 64 or 32 megapixels on the Galaxy A52. The
 stream pauses for about two seconds. In little light such a photo is worse than

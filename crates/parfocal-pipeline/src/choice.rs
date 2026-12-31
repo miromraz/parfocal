@@ -45,6 +45,8 @@ pub struct Plan {
     pub kind: Kind,
     /// Take the newest frames from before the shutter. Without it, take new ones.
     pub before: bool,
+    /// The scene has more range than one exposure, also when nobody wants more of them.
+    pub wide: bool,
     /// The pictures to merge, in the order that the libraries expect.
     pub(crate) pictures: Pictures,
 }
@@ -56,7 +58,7 @@ impl Plan {
 
     /// Several raw frames with the same exposure.
     pub fn equal(kind: Kind, count: usize) -> Self {
-        Self { kind, before: false, pictures: vec![(None, count)] }
+        Self { kind, before: false, wide: false, pictures: vec![(None, count)] }
     }
 
     /// How to expose each raw frame, in the order to take them. A number is a correction in
@@ -93,6 +95,8 @@ pub struct Choice {
     whole: f32,
     /// The scene has more range than one exposure.
     wide: bool,
+    /// The same without what the user asked for.
+    seen_wide: bool,
     night_mode: bool,
 }
 
@@ -133,6 +137,7 @@ impl Choice {
             limits,
             pictures: tree.get("pictures")?.items().iter().map(pictures).collect::<Result<_>>()?,
             wide: false,
+            seen_wide: false,
             night_mode: false,
         })
     }
@@ -142,7 +147,7 @@ impl Choice {
     pub fn frame(&mut self, scene: &Scene, wish: Wish) -> Plan {
         let scene = Scene { zoom: scene.zoom * self.whole, ..*scene };
         let kind = self.kind(&scene, wish).unwrap_or(0);
-        self.plan(kind, &scene)
+        Plan { wide: self.seen_wide, ..self.plan(kind, &scene) }
     }
 }
 
@@ -160,6 +165,7 @@ impl Choice {
         }
         if let Some((count, mean)) = scene.bright {
             self.wide = self.is_wide(scene, count, mean);
+            self.seen_wide = self.wide;
         }
         match wish {
             Wish::Plain => self.wide = false,
@@ -199,7 +205,7 @@ impl Choice {
         // ponytail: the front camera in the dark has no list, so it merges equal frames. The
         // original has one, but nobody has seen how it takes the pictures.
         match self.pictures.iter().find(|(k, _)| *k == kind) {
-            Some((_, pictures)) => Plan { kind: hdr, before: false, pictures: pictures.clone() },
+            Some((_, pictures)) => Plan { kind: hdr, before: false, wide: false, pictures: pictures.clone() },
             None => equal(find(&self.frames, scene).unwrap_or(0)),
         }
     }
@@ -247,6 +253,7 @@ mod tests {
             pictures: vec![(0x63, vec![(Some(0.0), 1), (Some(-2.0), 1), (Some(0.0), 3)])],
             whole: 1.0,
             wide: false,
+            seen_wide: false,
             night_mode: false,
         }
     }
@@ -293,6 +300,10 @@ mod tests {
         assert!(!hdr(1.0, Some((60, 120)), Wish::Automatic));
         assert!(hdr(1.0, Some((26, 150)), Wish::Automatic));
         assert!(!hdr(1.0, Some((26, 150)), Wish::Plain));
+        let mut wide = |bright, wish| choice.frame(&Scene { bright: Some(bright), ..scene }, wish).wide;
+        assert!(wide((26, 150), Wish::Plain) && !wide((0, 0), Wish::HighDynamicRange), "whatever the user wants");
+        let mut hdr =
+            |contrast, bright, wish| choice.frame(&Scene { contrast, bright, ..scene }, wish).kind == Kind::Hdr;
         assert!(!hdr(1.5, Some((0, 0)), Wish::Automatic) && hdr(1.6, Some((0, 0)), Wish::Automatic));
     }
 

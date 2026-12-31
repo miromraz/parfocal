@@ -126,8 +126,8 @@ impl Photos {
         let reply = Box::new(move |photo| drop(tx.try_send(photo)));
         self.requests.send(Command::Photo(self.id.clone(), self.incarnation, order, flash, reply))?;
         let photo = rx.recv().await.unwrap_or_else(|_| Err(gone()));
-        let Photo { picture, format, shown, exposure_us, gain, frames, kind, enlarged, faces, flash, timestamp_ns } =
-            photo.map_err(failure)?;
+        let photo = photo.map_err(failure)?;
+        let Photo { picture, format, shown, exposure_us, gain, frames, kind, .. } = photo;
         let facts = HashMap::from([
             ("Width", format.width.into()),
             ("Height", format.height.into()),
@@ -145,10 +145,12 @@ impl Photos {
                 }
                 .into(),
             ),
-            ("Enlarged", enlarged.into()),
-            ("Faces", places(faces)),
-            ("Flash", flash.into()),
-            ("Timestamp", timestamp_ns.into()),
+            ("Contrast", f64::from(photo.contrast).into()),
+            ("WideRange", photo.wide.into()),
+            ("Enlarged", photo.enlarged.into()),
+            ("Faces", places(photo.faces)),
+            ("Flash", photo.flash.into()),
+            ("Timestamp", photo.timestamp_ns.into()),
         ]);
         Ok((picture.into(), facts))
     }

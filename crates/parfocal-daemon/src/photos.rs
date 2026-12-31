@@ -56,6 +56,11 @@ pub struct Photo {
     pub gain: f32,
     pub frames: u32,
     pub kind: Kind,
+    /// How many times longer the original exposes the shadows than the highlights in this light, 1 without a
+    /// control service that says it.
+    pub contrast: f32,
+    /// The scene has more range than one exposure, by the original's rule.
+    pub wide: bool,
     /// Made twice as wide and high after the noise was gone.
     pub enlarged: bool,
     /// Faces that the stream showed when somebody asked for the photo, as parts of it.
@@ -544,7 +549,9 @@ impl Series {
         };
         eprintln!("a photo of {count} frames, because {} others did not come", self.missing.len());
         self.frames.truncate(count);
+        let wide = self.plan.wide;
         self.plan = if count > 1 { Plan::equal(Kind::Merged, count) } else { Plan::single() };
+        self.plan.wide = wide;
     }
 
     /// Whether a frame has all the light that the photo needs. The sensor reads one line after the
@@ -632,6 +639,8 @@ impl Raw {
             gain: used.exposure.gain * used.digital_gain,
             frames: made.frames as u32,
             kind: made.kind,
+            contrast: used.light.map_or(1.0, |light| light.contrast),
+            wide: plan.wide,
             enlarged: enlarge,
             faces,
             flash,
