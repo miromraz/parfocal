@@ -269,10 +269,6 @@ impl VulkanIsp {
 
     /// A standalone linear allocation, e.g. for replaying a raw file.
     pub fn allocate_dmabuf(&self, bytes: u32) -> io::Result<DmaBuf> {
-        if !self.gpu.can_export {
-            return DmaBuf::allocate(bytes as usize)
-                .map_err(|e| Error::other(format!("no Vulkan DMA-BUF export and no system allocation: {e}")));
-        }
         let mut b = Buffer::new(&self.gpu, bytes as usize, Memory::Export)?;
         Ok(b.dma.take().unwrap())
     }
@@ -282,11 +278,6 @@ impl VulkanIsp {
         check_output(format)?;
         if count == 0 {
             return Err(Error::other("empty output pool"));
-        }
-        if !self.gpu.can_export {
-            let buffers = (0..count).map(|_| self.allocate_dmabuf(format.size)).collect::<io::Result<Vec<_>>>()?;
-            self.import_output(&buffers, format)?;
-            return Ok(buffers);
         }
         let mut pool = Pool { buffers: Vec::new(), format, code: output_code(format.fourcc)? };
         let mut result = Vec::new();

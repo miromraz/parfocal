@@ -161,8 +161,8 @@ fn find_cameras(profiles: &Profiles, mains_hz: Option<u32>, devices: &mut Device
                         t.gain.range((min, max))
                     })
                     .map_or(1, |r| r.1 as u32),
-                // The ISP exports coherent memory.
-                mappable: true,
+                // Only the phone exporters have been checked for coherent mmap reads.
+                mappable: !generic,
                 flash: flash.clone(),
                 hdr_video,
             };
@@ -376,7 +376,7 @@ mod tests {
         for (published, camera) in cameras {
             let d = &published.description;
             assert!(d.modes.iter().any(|m| (m.format.width, m.format.height) == (640, 480)));
-            assert!(!d.autofocus && !camera.processor);
+            assert!(!d.autofocus && !camera.processor && !d.mappable);
             assert!(scan.messages.iter().any(|m| m.contains(&d.id) && m.contains("uncalibrated")));
         }
         Ok(())

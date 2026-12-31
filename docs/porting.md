@@ -87,7 +87,8 @@ demosaic and colour correction.
 
 The live ISP needs Vulkan 1.1 compute, `VK_KHR_external_memory_fd`,
 `VK_EXT_external_memory_dma_buf` and importable DMA-BUF storage buffers.
-It can use the system DMA heap for output when Vulkan cannot export buffers.
+The daemon also needs Vulkan DMA-BUF export. Generic cameras offer only
+the DMA-BUF variant to PipeWire until coherent CPU reads are verified.
 GPU timestamps, foreign queue family support and sync-file semaphores are
 optional. Without sync files it waits on fences. Check the actual driver
 capabilities on Mali, Vivante and other GPUs. A missing loader or required
