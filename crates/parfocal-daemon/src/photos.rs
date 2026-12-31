@@ -495,7 +495,7 @@ impl Raw {
         let gains = shading.zip(used_first).and_then(|(shading, settings)| {
             let lux = settings.light?.lux;
             let mesh = developer.shading_mesh(settings).map_err(io::Error::other);
-            let gains = mesh.and_then(|mesh| shading.correct(lux, &mesh));
+            let gains = mesh.and_then(|mesh| shading.whole(developer.lines()).correct(lux, &mesh));
             gains.inspect_err(|e| eprintln!("a photo with the lens shading of the tuning: {e}")).ok()
         });
         raws.iter_mut().for_each(|(_, settings)| settings.shading_gains = gains.as_deref());

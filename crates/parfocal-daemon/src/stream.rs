@@ -34,6 +34,8 @@ use std::{
 };
 
 const CAPTURE_BUFFERS: u32 = 4;
+/// For recordings. A photo beside one keeps the image processors busy for longer than a frame.
+const RECORDER_BUFFERS: u32 = 6;
 /// For slow motion. At 240 frames per second they last 67 ms.
 const SLOW_BUFFERS: u32 = 16;
 /// Two in the ISP, one on screen, and the rest for apps that hold on to frames.
@@ -222,7 +224,7 @@ struct Running<C = CamssBackend, I = VulkanIsp> {
     outputs: Vec<DmaBuf>,
     /// Output buffers that neither the ISP nor a client uses.
     free: VecDeque<u32>,
-    /// Frames that no ISP had time for yet. Only slow motion waits, a viewfinder skips them.
+    /// Frames that no ISP had time for yet. A recording waits for it, a viewfinder skips them.
     waiting: VecDeque<Frame>,
     /// Frames in the ISP, oldest first.
     processing: VecDeque<Submitted>,
@@ -899,7 +901,11 @@ fn capture(
     ready.write(backend)?;
     let Ready { config, raw, range, control, .. } = ready;
     let aim = aim(job.controls, job.area, raw, mode);
-    let count = if slow(mode) { SLOW_BUFFERS } else { CAPTURE_BUFFERS };
+    let count = match mode {
+        _ if slow(mode) => SLOW_BUFFERS,
+        _ if records(mode) => RECORDER_BUFFERS,
+        _ => CAPTURE_BUFFERS,
+    };
     let buffers = backend.allocate_dmabufs(count).map_err(io::Error::other)?;
     let count = buffers.len() as u32;
     let frame = config.format.stride * config.format.height;
@@ -1218,7 +1224,11 @@ impl<C: HardwareIspBackend, I: SoftIsp<Error = io::Error> + Send + 'static> Runn
         // Skip the oldest frames while the GPU is behind or clients hold every buffer.
         self.waiting.extend(good);
         let room = (PROCESSING - self.processing.len()).min(self.free.len());
-        let patience = if slow(self.mode) { SLOW_BUFFERS as usize / 2 } else { 0 };
+        let patience = match self.mode {
+            mode if slow(mode) => SLOW_BUFFERS as usize / 2,
+            mode if records(mode) => 2,
+            _ => 0,
+        };
         let skip = self.waiting.len().saturating_sub(room + patience);
         for frame in bad.into_iter().chain(hidden).chain(self.waiting.drain(..skip)) {
             requeue(capture, &frame)?;
@@ -1974,5 +1984,19 @@ mod tests {
         }
         assert_eq!(finished.iter().map(|f| f.sequence).collect::<Vec<_>>(), [0, 1, 2, 3, 4]);
         assert_eq!(parts(&mut r).capture.queued.len(), 5, "every raw buffer went back");
+    }
+
+    #[test]
+    fn a_recording_catches_up() {
+        for (size, want) in [(UHD, vec![0, 1, 2, 3]), ((1440, 1080), vec![2, 3])] {
+            let mut r = running();
+            let mut finished = vec![];
+            (r.mode.format.width, r.mode.format.height) = size;
+            parts(&mut r).capture.ready.extend(0..4);
+            for _ in 0..2 {
+                r.advance(None, &mut finished).unwrap();
+            }
+            assert_eq!(finished.iter().map(|f| f.sequence).collect::<Vec<_>>(), want, "{size:?}");
+        }
     }
 }
