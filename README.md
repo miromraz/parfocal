@@ -30,7 +30,7 @@ was tested in daylight yet. No package exists. AI assistants wrote most of the c
 | The two photo processors (BPS and IPE) | Work for full-size photos of a single frame on all five cameras of the Galaxy A52, about 7 per second at 16 megapixels. Same drivers and tuning needed |
 | Photos beside a running stream | Work on the Galaxy A52 with these processors, over D-Bus. 0.15 to 0.3 seconds from the request to the picture, and the stream goes on |
 | Photos with 64 and 32 megapixels | Work on the main and front cameras of the Galaxy A52, over D-Bus, with 1 to 1.7 seconds from the request to the picture. In little light they are normal photos that the image processor enlarges, as in Android, after 0.3 to 0.45 seconds. Not compared with Android's yet |
-| Photos with flash | Written for the main camera of the Galaxy A52, over D-Bus, with Android's own exposure control. Tested on the phone with files in the place of the LED, not with light yet. The colours and the lens shading of the flash are those of Android |
+| Photos with flash | Works on the main camera of the Galaxy A52, over D-Bus, with Android's own exposure control. Tested with real light on 1 January 2027: photos, 64 MP, and exposure time or gain or both by hand. `auto` stays off in a lit room. If parfocal is killed while the LED is on, the restarted service switches it off after 2.5 s. Not compared with an Android photo in a dark room yet |
 
 ## Try it
 
