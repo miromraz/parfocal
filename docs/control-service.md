@@ -73,8 +73,9 @@ yet.
 `u32` 1 to lock the exposure, 2 to leave the tones to another program, 3 for both, 4 × `f32` left, top, width and height of the part that counts, as
 fractions of the readout. All zero means the whole picture. For the tones of another program, the
 service exposes as for a photo of several frames, makes the picture only as bright as the
-highlights allow, and answers with a flat curve: factors of 4096 and slopes of 0. One that does not
-know this ignores it.
+highlights allow, and answers with a flat curve: factors of 4096 and slopes of 0. parfocal sends
+the flag for tones only to services that advertise `A3Q3`. Older A52 services interpret any
+nonzero value as an exposure lock.
 
 `A3B1` asks how to take up to four photos now: four pairs of `i8`, first 1 if the photo has a
 brightness correction, then that in tenths of a stop. This takes the place of the one in

@@ -269,7 +269,9 @@ impl ExposureService {
         self.wire.send([*b"A3P1", flags.to_le_bytes()].concat(), 0);
     }
 
-    pub fn wish(&mut self, wishes: Wishes) {
+    pub fn wish(&mut self, mut wishes: Wishes) {
+        // Older A52 services treat any nonzero A3C1 flags as an exposure lock.
+        wishes.flat &= self.look;
         if self.wishes == wishes {
             return;
         }
@@ -510,7 +512,7 @@ pub(crate) mod tests {
             client.write_all(&greeting()).unwrap();
             let mut wishes = [0; 28];
             client.read_exact(&mut wishes).unwrap();
-            assert_eq!((&wishes[..4], Fields(&wishes).float(4), Fields(&wishes).long(8)), (&b"A3C1"[..], 2.0, 3));
+            assert_eq!((&wishes[..4], Fields(&wishes).float(4), Fields(&wishes).long(8)), (&b"A3C1"[..], 2.0, 1));
             assert_eq!(Fields(&wishes).float(24), 0.25);
             for sequence in [5, 6] {
                 let mut request = vec![0; 28 + STATISTICS];
@@ -563,6 +565,32 @@ pub(crate) mod tests {
         service.submit(7, 0, 0, &statistics()).unwrap();
         assert!(wait(&mut service).is_err());
         assert!(service.submit(7, 0, 0, &[0; 100]).is_err(), "these are not statistics");
+    }
+
+    #[test]
+    fn leaving_the_tones_to_an_app_does_not_lock_touch_exposure() {
+        let part = [0.125, 0.25, 0.25, 0.5];
+        for (knows, tones) in [(0, 0), (11, 0), (5, 2)] {
+            let (path, server) = serve(&format!("touch{knows}"), move |mut client| {
+                client.set_read_timeout(Some(TIMEOUT)).unwrap();
+                let mut greeting = greeting();
+                greeting[20] = knows;
+                client.write_all(&greeting).unwrap();
+                for flags in [tones, tones | 1] {
+                    let mut request = [0; 28];
+                    client.read_exact(&mut request).unwrap();
+                    let fields = Fields(&request);
+                    assert_eq!(&request[..4], b"A3C1");
+                    assert_eq!((fields.float(4), fields.long(8)), (-1.0, flags));
+                    assert_eq!([12, 16, 20, 24].map(|i| fields.float(i)), part);
+                }
+            });
+            let mut service = ExposureService::connect(&path, false).unwrap();
+            for lock in [false, true] {
+                service.wish(Wishes { compensation: -1.0, lock, flat: true, touch: Some(part), ..Default::default() });
+            }
+            server.join().unwrap();
+        }
     }
 
     #[test]
