@@ -1,0 +1,653 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: parfocal
+Comment: vendor/ is made by `debian/rules vendor` from the crates in Cargo.lock. Crates for other
+ systems than Linux are there because cargo wants the whole lock file, they are not in the package.
+
+Files: *
+Copyright: 2026 miromraz
+License: GPL-3+
+
+Files: crates/parfocal-pipeline/src/stock/*
+Copyright: 2026 miromraz
+License: GPL-3+
+Comment: Ported from a fork of libcamera under the LGPL 2.1 or later.
+
+Files: crates/parfocal-v4l2/src/abi.rs
+Copyright: Linux kernel contributors
+License: GPL-2 with Linux-syscall-note
+Comment: Constants and structures of the kernel's user space headers, made by bindgen.
+
+Files:
+ vendor/aho-corasick/*
+ vendor/memchr/*
+Copyright: 2015 Andrew Gallant
+License: Unlicense or Expat
+
+Files:
+ vendor/annotate-snippets/*
+ vendor/anstyle/*
+ vendor/serde_spanned/*
+ vendor/serde_spanned-0.6.9/*
+ vendor/toml/*
+ vendor/toml-0.8.23/*
+ vendor/toml_datetime/*
+ vendor/toml_datetime-0.6.11/*
+ vendor/toml_edit/*
+ vendor/toml_edit-0.22.27/*
+ vendor/toml_parser/*
+ vendor/toml_writer/*
+Copyright: Individual contributors
+License: Expat or Apache-2.0
+
+Files:
+ vendor/anyhow/*
+ vendor/async-trait/*
+ vendor/quote/*
+ vendor/rustversion/*
+ vendor/serde_repr/*
+ vendor/syn/*
+ vendor/syn-2.0.119/*
+ vendor/thiserror/*
+ vendor/thiserror-impl/*
+Copyright: David Tolnay <dtolnay@gmail.com>
+License: Expat or Apache-2.0
+
+Files:
+ vendor/ash/*
+Copyright: 2016 Maik Klein
+ 2016 ASH
+License: Expat or Apache-2.0
+
+Files:
+ vendor/async-broadcast/*
+Copyright: 2020 Yoshua Wuyts
+License: Expat or Apache-2.0
+
+Files:
+ vendor/async-channel/*
+ vendor/async-io/*
+ vendor/async-lock/*
+ vendor/async-process/*
+ vendor/async-task/*
+ vendor/fastrand/*
+Copyright: Stjepan Glavina <stjepang@gmail.com>
+License: Apache-2.0 or Expat
+
+Files:
+ vendor/async-executor/*
+ vendor/event-listener/*
+ vendor/polling/*
+Copyright: Stjepan Glavina <stjepang@gmail.com>
+ John Nunley <dev@notgull.net>
+License: Apache-2.0 or Expat
+
+Files:
+ vendor/async-recursion/*
+Copyright: Robert Usher <266585+dcchut@users.noreply.github.com>
+License: Expat or Apache-2.0
+
+Files:
+ vendor/async-signal/*
+ vendor/event-listener-strategy/*
+Copyright: John Nunley <dev@notgull.net>
+License: Apache-2.0 or Expat
+
+Files:
+ vendor/atomic-waker/*
+ vendor/futures-lite/*
+Copyright: 2016 Alex Crichton
+ 2017 The Tokio Authors
+License: Apache-2.0 or Expat
+
+Files:
+ vendor/autocfg/*
+Copyright: 2018 Josh Stone
+License: Apache-2.0 or Expat
+
+Files:
+ vendor/bindgen/*
+Copyright: 2013, Jyun-Yan You
+License: BSD-3-Clause
+
+Files:
+ vendor/bitflags/*
+ vendor/glob/*
+ vendor/regex/*
+ vendor/regex-automata/*
+ vendor/regex-syntax/*
+Copyright: 2014 The Rust Project Developers
+License: Expat or Apache-2.0
+
+Files:
+ vendor/blocking/*
+Copyright: blocking contributors
+License: Apache-2.0 or Expat
+
+Files:
+ vendor/bumpalo/*
+Copyright: 2019 Nick Fitzgerald
+License: Expat or Apache-2.0
+
+Files:
+ vendor/cc/*
+ vendor/cfg-if/*
+ vendor/find-msvc-tools/*
+ vendor/js-sys/*
+ vendor/pkg-config/*
+ vendor/wasm-bindgen/*
+ vendor/wasm-bindgen-macro/*
+ vendor/wasm-bindgen-macro-support/*
+ vendor/wasm-bindgen-shared/*
+Copyright: 2014 Alex Crichton
+License: Expat or Apache-2.0
+
+Files:
+ vendor/cexpr/*
+Copyright: 2016 Jethro G. Beekman
+License: Apache-2.0 or Expat
+
+Files:
+ vendor/cfg-expr/*
+Copyright: 2019 Embark Studios
+License: Expat or Apache-2.0
+
+Files:
+ vendor/cfg_aliases/*
+Copyright: 2020 Katharos Technology
+License: Expat
+
+Files:
+ vendor/clang-sys/*
+Copyright: Kyle Mayes <kyle@mayeses.com>
+License: Apache-2.0
+
+Files:
+ vendor/concurrent-queue/*
+Copyright: Stjepan Glavina <stjepang@gmail.com>
+ Taiki Endo <te316e89@gmail.com>
+ John Nunley <dev@notgull.net>
+License: Apache-2.0 or Expat
+
+Files:
+ vendor/convert_case/*
+Copyright: 2025 rutrum
+License: Expat
+
+Files:
+ vendor/cookie-factory/*
+Copyright: Geoffroy Couprie <geo.couprie@gmail.com>
+ Pierre Chifflier <chifflier@wzdftpd.net>
+License: Expat
+
+Files:
+ vendor/crossbeam-utils/*
+Copyright: 2019 The Crossbeam Project Developers
+License: Expat or Apache-2.0
+
+Files:
+ vendor/either/*
+Copyright: 2015 either contributors
+License: Expat or Apache-2.0
+
+Files:
+ vendor/endi/*
+Copyright: Zeeshan Ali Khan <zeenix@gmail.com>
+License: Expat
+
+Files:
+ vendor/enumflags2/*
+Copyright: 2017-2023 Maik Klein, Maja Kądziołka
+License: Expat or Apache-2.0
+
+Files:
+ vendor/enumflags2_derive/*
+Copyright: 2017 Maik Klein
+ 2017 Maik Klein
+License: Expat or Apache-2.0
+
+Files:
+ vendor/equivalent/*
+Copyright: 2016--2023 equivalent contributors
+License: Apache-2.0 or Expat
+
+Files:
+ vendor/errno/*
+Copyright: 2014 Chris Wong
+License: Expat or Apache-2.0
+
+Files:
+ vendor/futures-core/*
+ vendor/futures-io/*
+ vendor/futures-task/*
+ vendor/futures-util/*
+Copyright: 2016 Alex Crichton
+ 2017 The Tokio Authors
+License: Expat or Apache-2.0
+
+Files:
+ vendor/getrandom/*
+Copyright: 2018-2026 The rust-random Project Developers
+ 2014 The Rust Project Developers
+License: Expat or Apache-2.0
+
+Files:
+ vendor/hashbrown/*
+Copyright: 2016 Amanieu d'Antras
+License: Expat or Apache-2.0
+
+Files:
+ vendor/heck/*
+ vendor/unicode-segmentation/*
+ vendor/unicode-width/*
+Copyright: 2015 The Rust Project Developers
+License: Expat or Apache-2.0
+
+Files:
+ vendor/hermit-abi/*
+Copyright: hermit-abi contributors
+License: Expat or Apache-2.0
+
+Files:
+ vendor/hex/*
+Copyright: 2013-2014 The Rust Project Developers
+ 2015-2020 The rust-hex Developers
+License: Expat or Apache-2.0
+
+Files:
+ vendor/indexmap/*
+Copyright: 2016--2017 indexmap contributors
+License: Apache-2.0 or Expat
+
+Files:
+ vendor/itertools/*
+Copyright: 2015 bluss
+License: Expat or Apache-2.0
+
+Files:
+ vendor/libc/*
+Copyright: The Rust Project Developers
+License: Expat or Apache-2.0
+
+Files:
+ vendor/libloading/*
+Copyright: 2015, Simonas Kazlauskas
+License: ISC
+
+Files:
+ vendor/libspa/*
+ vendor/libspa-sys/*
+ vendor/pipewire/*
+ vendor/pipewire-sys/*
+Copyright: The pipewire-rs Contributors
+License: Expat
+
+Files:
+ vendor/linux-raw-sys/*
+Copyright: Dan Gohman <dev@sunfishcode.online>
+License: Apache-2.0-with-LLVM-exception or Apache-2.0 or Expat
+
+Files:
+ vendor/memoffset/*
+Copyright: 2017 Gilad Naaman
+License: Expat
+
+Files:
+ vendor/minimal-lexical/*
+Copyright: 2009 The Go Authors. All rights reserved
+License: Expat or Apache-2.0
+
+Files:
+ vendor/nix/*
+Copyright: 2015 Carl Lerche + nix-rust Authors
+License: Expat
+
+Files:
+ vendor/nom/*
+ vendor/nom-7.1.3/*
+Copyright: 2014-2019 Geoffroy Couprie
+License: Expat
+
+Files:
+ vendor/once_cell/*
+Copyright: Aleksey Kladov <aleksey.kladov@gmail.com>
+License: Expat or Apache-2.0
+
+Files:
+ vendor/ordered-stream/*
+Copyright: Daniel De Graaf <code@danieldg.net>
+ Zeeshan Ali Khan <zeenix@z-gala.xyz>
+License: Expat or Apache-2.0
+
+Files:
+ vendor/parking/*
+Copyright: 2014-2020 The Rust Project Developers
+License: Apache-2.0 or Expat
+
+Files:
+ vendor/pin-project-lite/*
+Copyright: pin-project-lite contributors
+License: Apache-2.0 or Expat
+
+Files:
+ vendor/piper/*
+Copyright: Stjepan Glavina <stjepang@gmail.com>
+ John Nunley <dev@notgull.net>
+License: Expat or Apache-2.0
+
+Files:
+ vendor/proc-macro-crate/*
+Copyright: Bastian Köcher <git@kchr.de>
+License: Expat or Apache-2.0
+
+Files:
+ vendor/proc-macro2/*
+Copyright: David Tolnay <dtolnay@gmail.com>
+ Alex Crichton <alex@alexcrichton.com>
+License: Expat or Apache-2.0
+
+Files:
+ vendor/r-efi/*
+Copyright: r-efi developers
+License: Expat or Apache-2.0 or LGPL-2.1+
+
+Files:
+ vendor/rustc-hash/*
+Copyright: The Rust Project Developers
+License: Apache-2.0 or Expat
+
+Files:
+ vendor/rustix/*
+Copyright: Dan Gohman <dev@sunfishcode.online>
+ Jakub Konka <kubkon@jakubkonka.com>
+License: Apache-2.0-with-LLVM-exception or Apache-2.0 or Expat
+
+Files:
+ vendor/serde/*
+ vendor/serde_core/*
+ vendor/serde_derive/*
+Copyright: Erick Tryzelaar <erick.tryzelaar@gmail.com>
+ David Tolnay <dtolnay@gmail.com>
+License: Expat or Apache-2.0
+
+Files:
+ vendor/shlex/*
+ vendor/shlex-1.3.0/*
+Copyright: 2015 Nicholas Allegra (comex)
+License: Expat or Apache-2.0
+
+Files:
+ vendor/signal-hook-registry/*
+Copyright: 2017 tokio-jsonrpc developers
+License: Expat or Apache-2.0
+
+Files:
+ vendor/slab/*
+Copyright: 2019 Carl Lerche
+License: Expat
+
+Files:
+ vendor/smallvec/*
+Copyright: 2018 The Servo Project Developers
+License: Expat or Apache-2.0
+
+Files:
+ vendor/system-deps/*
+Copyright: Guillaume Desmottes <guillaume.desmottes@collabora.com>
+ Josh Triplett <josh@joshtriplett.org>
+License: Expat or Apache-2.0
+
+Files:
+ vendor/target-lexicon/*
+Copyright: Dan Gohman <sunfish@mozilla.com>
+License: Apache-2.0-with-LLVM-exception
+
+Files:
+ vendor/tempfile/*
+Copyright: 2015 Steven Allen
+License: Expat or Apache-2.0
+
+Files:
+ vendor/tokio/*
+Copyright: Tokio Contributors
+License: Expat
+
+Files:
+ vendor/tracing/*
+ vendor/tracing-attributes/*
+ vendor/tracing-core/*
+Copyright: 2019 Tokio Contributors
+License: Expat
+
+Files:
+ vendor/uds_windows/*
+Copyright: Microsoft Corporation
+ Azure IoT Edge Devs
+ Harald Hoyer <harald@redhat.com>
+ 2016 The Rust Project Developers
+ 2014 Carl Lerche and other MIO contributors
+License: Expat
+
+Files:
+ vendor/unicode-ident/*
+Copyright: David Tolnay <dtolnay@gmail.com>
+ 1991-2023 Unicode, Inc
+License: Expat or Apache-2.0, and Unicode-3.0
+
+Files:
+ vendor/uuid/*
+Copyright: 2014 The Rust Project Developers
+ 2018 Ashley Mannix, Christopher Armstrong, Dylan DPC, Hunar Roop Kahlon
+License: Apache-2.0 or Expat
+
+Files:
+ vendor/version-compare/*
+Copyright: 2017 Tim Visée
+License: Expat
+
+Files:
+ vendor/windows-link/*
+ vendor/windows-link-0.2.1/*
+ vendor/windows-sys/*
+ vendor/windows-sys-0.61.2/*
+Copyright: Microsoft Corporation
+License: Expat or Apache-2.0
+
+Files:
+ vendor/winnow/*
+ vendor/winnow-0.7.15/*
+Copyright: winnow contributors
+License: Expat
+
+Files:
+ vendor/zbus/*
+ vendor/zbus_macros/*
+ vendor/zbus_names/*
+ vendor/zvariant/*
+ vendor/zvariant_derive/*
+Copyright: 2024 Zeeshan Ali Khan & zbus contributors
+License: Expat
+
+Files:
+ vendor/zvariant_utils/*
+Copyright: Zeeshan Ali Khan <zeeshanak@gnome.org>
+ turbocooler <turbocooler@cocaine.ninja>
+License: Expat
+
+License: GPL-3+
+ This program is free software: you can redistribute it and/or modify it under
+ the terms of the GNU General Public License as published by the Free Software
+ Foundation, either version 3 of the License, or (at your option) any later
+ version.
+ .
+ On Debian systems, the full text of the GNU General Public License version 3
+ is in /usr/share/common-licenses/GPL-3.
+
+License: GPL-2 with Linux-syscall-note
+ The GNU General Public License version 2, with the kernel's note that programs
+ that use its services by normal system calls are not derived works of it.
+ .
+ On Debian systems, the full text of the GNU General Public License version 2
+ is in /usr/share/common-licenses/GPL-2.
+
+License: LGPL-2.1+
+ The GNU Lesser General Public License version 2.1 or, at your option, any later
+ version.
+ .
+ On Debian systems, the full text of the GNU Lesser General Public License version 2.1
+ is in /usr/share/common-licenses/LGPL-2.1.
+
+License: Apache-2.0
+ Licensed under the Apache License, Version 2.0.
+ .
+ On Debian systems, the full text of the Apache License version 2.0
+ is in /usr/share/common-licenses/Apache-2.0.
+
+License: Apache-2.0-with-LLVM-exception
+ On Debian systems, the full text of the Apache License version 2.0
+ is in /usr/share/common-licenses/Apache-2.0.
+ .
+ --- LLVM Exceptions to the Apache 2.0 License ----
+ .
+ As an exception, if, as a result of your compiling your source code, portions
+ of this Software are embedded into an Object form of such source code, you
+ may redistribute such embedded portions in such Object form without complying
+ with the conditions of Sections 4(a), 4(b) and 4(d) of the License.
+ .
+ In addition, if you combine or link compiled forms of this Software with
+ software that is licensed under the GPLv2 ("Combined Software") and if a
+ court of competent jurisdiction determines that the patent provision (Section
+ 3), the indemnity provision (Section 9) or other Section of the License
+ conflicts with the conditions of the GPLv2, you may retroactively and
+ prospectively choose to deem waived or otherwise exclude such Section(s) of
+ the License, but only in their entirety and only with respect to the Combined
+ Software.
+
+License: Expat
+ Permission is hereby granted, free of charge, to any
+ person obtaining a copy of this software and associated
+ documentation files (the "Software"), to deal in the
+ Software without restriction, including without
+ limitation the rights to use, copy, modify, merge,
+ publish, distribute, sublicense, and/or sell copies of
+ the Software, and to permit persons to whom the Software
+ is furnished to do so, subject to the following
+ conditions:
+ .
+ The above copyright notice and this permission notice
+ shall be included in all copies or substantial portions
+ of the Software.
+ .
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+ TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+ PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+ SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+ DEALINGS IN THE SOFTWARE.
+
+License: ISC
+ Permission to use, copy, modify, and/or distribute this software for any purpose with or without
+ fee is hereby granted, provided that the above copyright notice and this permission notice appear
+ in all copies.
+ .
+ THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH REGARD TO THIS
+ SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE
+ AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+ WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT,
+ NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF
+ THIS SOFTWARE.
+
+License: BSD-3-Clause
+ Redistribution and use in source and binary forms, with or without
+ modification, are permitted provided that the following conditions are met:
+ .
+ * Redistributions of source code must retain the above copyright notice, this
+ list of conditions and the following disclaimer.
+ .
+ * Redistributions in binary form must reproduce the above copyright notice,
+ this list of conditions and the following disclaimer in the documentation
+ and/or other materials provided with the distribution.
+ .
+ * Neither the name of the copyright holder nor the names of its
+ contributors may be used to endorse or promote products derived from
+ this software without specific prior written permission.
+ .
+ THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+ AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+ DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+ FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+ DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+ SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+ CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+ OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+License: Unicode-3.0
+ UNICODE LICENSE V3
+ .
+ COPYRIGHT AND PERMISSION NOTICE
+ .
+ Copyright © 1991-2023 Unicode, Inc.
+ .
+ NOTICE TO USER: Carefully read the following legal agreement. BY
+ DOWNLOADING, INSTALLING, COPYING OR OTHERWISE USING DATA FILES, AND/OR
+ SOFTWARE, YOU UNEQUIVOCALLY ACCEPT, AND AGREE TO BE BOUND BY, ALL OF THE
+ TERMS AND CONDITIONS OF THIS AGREEMENT. IF YOU DO NOT AGREE, DO NOT
+ DOWNLOAD, INSTALL, COPY, DISTRIBUTE OR USE THE DATA FILES OR SOFTWARE.
+ .
+ Permission is hereby granted, free of charge, to any person obtaining a
+ copy of data files and any associated documentation (the "Data Files") or
+ software and any associated documentation (the "Software") to deal in the
+ Data Files or Software without restriction, including without limitation
+ the rights to use, copy, modify, merge, publish, distribute, and/or sell
+ copies of the Data Files or Software, and to permit persons to whom the
+ Data Files or Software are furnished to do so, provided that either (a)
+ this copyright and permission notice appear with all copies of the Data
+ Files or Software, or (b) this copyright and permission notice appear in
+ associated Documentation.
+ .
+ THE DATA FILES AND SOFTWARE ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY
+ KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+ MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT OF
+ THIRD PARTY RIGHTS.
+ .
+ IN NO EVENT SHALL THE COPYRIGHT HOLDER OR HOLDERS INCLUDED IN THIS NOTICE
+ BE LIABLE FOR ANY CLAIM, OR ANY SPECIAL INDIRECT OR CONSEQUENTIAL DAMAGES,
+ OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS,
+ WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION,
+ ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THE DATA
+ FILES OR SOFTWARE.
+ .
+ Except as contained in this notice, the name of a copyright holder shall
+ not be used in advertising or otherwise to promote the sale, use or other
+ dealings in these Data Files or Software without prior written
+ authorization of the copyright holder.
+
+License: Unlicense
+ This is free and unencumbered software released into the public domain.
+ .
+ Anyone is free to copy, modify, publish, use, compile, sell, or
+ distribute this software, either in source code form or as a compiled
+ binary, for any purpose, commercial or non-commercial, and by any
+ means.
+ .
+ In jurisdictions that recognize copyright laws, the author or authors
+ of this software dedicate any and all copyright interest in the
+ software to the public domain. We make this dedication for the benefit
+ of the public at large and to the detriment of our heirs and
+ successors. We intend this dedication to be an overt act of
+ relinquishment in perpetuity of all present and future rights to this
+ software under copyright law.
+ .
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+ EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+ MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+ IN NO EVENT SHALL THE AUTHORS BE LIABLE FOR ANY CLAIM, DAMAGES OR
+ OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,
+ ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
+ OTHER DEALINGS IN THE SOFTWARE.
+ .
+ For more information, please refer to <http://unlicense.org/>

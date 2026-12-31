@@ -4,11 +4,33 @@ Use the user service on a desktop or phone. It publishes the cameras in the
 same PipeWire session as the apps and camera portal. Choose only one service
 per machine.
 
-## Install
+## Debian package
 
-Build and stage the package from the workspace root with Rust 1.85 or newer.
-Cargo installs executables alone, so the make target also installs the profiles,
-units, activation file and device rules.
+`debian/` makes a package for Debian 13. Debian's own crates are too old for parfocal, so the build
+uses the versions of `Cargo.lock` from the directory `vendor`, without a network:
+
+    debian/rules vendor                # once, with a network. `orig` also makes the source tarballs
+    dpkg-buildpackage -us -uc -b       # add -aarm64 -Pcross,nocheck to build for phones on a PC
+
+After the installation apps get their cameras from parfocald. A camera that it does not publish
+stays with libcamera or V4L2. To choose, as the user of the session:
+
+    parfocal-ctl use libcamera
+    parfocal-ctl use parfocal
+
+This takes effect at once and lasts. The cameras of libcamera come back within five seconds, also when
+you remove the package. Your choice is a link in `~/.config/systemd/user`, which no package may delete.
+Permissions for devices that logind has already given last until the next restart.
+
+Put your own tuning, such as `.tree` files, into `/etc/parfocal/tuning`. Upgrades never touch files
+that the package did not bring, and ask before they replace one that you changed. Both stay when you
+remove the package, and your own files even when you purge it.
+
+## Install without a package
+
+Build and stage from the workspace root with Rust 1.85 or newer. Cargo installs executables
+alone, so the make target also installs the profiles, units, activation file, device rules and
+WirePlumber script.
 
     cargo build --locked --release -p parfocal-daemon
     make -C packaging install SESSION_DBUS=1 DESTDIR="$PWD/stage"
@@ -38,25 +60,13 @@ This group permission continues while the seat is inactive.
 
 ## WirePlumber 0.5
 
-The libcamera monitor and parfocald can publish the same sensors twice.
-Both stacks also lock the media device, so opening one can prevent the
-other from starting. Close other camera users first. Save the following in
-`~/.config/wireplumber/wireplumber.conf.d/90-parfocal.conf` for the default
-profile, or under `/etc/wireplumber/wireplumber.conf.d/` for the whole system.
+WirePlumber publishes cameras of its own through libcamera and V4L2. `wireplumber/parfocal.lua` takes
+those away that parfocald publishes too, as soon as they appear, and gives them back five seconds after
+parfocald's have gone. It compares the sensor's device tree node with libcamera's name, and the device
+numbers of the video nodes with those of V4L2. Everything else stays, such as USB cameras.
+WirePlumber loads it in the profiles `main` and `video-capture` and those that inherit them, at its next start.
 
-```ini
-wireplumber.profiles = {
-  main = {
-    monitor.libcamera = disabled
-  }
-}
-```
-
-This disables libcamera discovery for all cameras. V4L2 discovery remains
-enabled. With separate WirePlumber instances use `video-capture` in place
-of `main`. The feature names and profile inheritance are in WirePlumber
-0.5.21, `src/config/wireplumber.conf`. See also the
-[profile fragment guide](https://pipewire.pages.freedesktop.org/wireplumber/daemon/configuration/modifying_configuration.html).
+libcamera and parfocald lock the media device while a camera runs, so close other camera users first.
 
     systemctl --user daemon-reload
     systemctl --user restart wireplumber.service
@@ -66,8 +76,8 @@ For a system-wide PipeWire appliance, use the system unit instead. The
 dynamic service user needs the `video` and `render` groups and access to
 `/run/pipewire/pipewire-0`. Set `PIPEWIRE_RUNTIME_DIR` and adjust supplementary
 groups in a unit override if the server uses another directory or socket
-group. Run `systemctl enable --now parfocald.service` after installing the
-system-wide WirePlumber fragment and restarting that instance. The appliance
+group. Run `systemctl enable --now parfocald.service` after restarting that
+WirePlumber instance. The appliance
 publishes video without a desktop bus. It exposes no system-bus controls.
 
 ## Session D-Bus API

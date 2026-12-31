@@ -8,7 +8,7 @@ Galaxy A52 4G to apps through PipeWire. On the A52 it has replaced libcamera for
 GNOME Snapshot takes photos and records 1080p video with sound from four cameras at about
 30 frames per second. The Galaxy A52's own photo app uses it too. On the Pixel, Snapshot 51 streamed from it in a test.
 The colours in this repository are not calibrated, so they are only roughly right, and nothing
-was tested in daylight yet. No package exists. AI assistants wrote most of the code.
+was tested in daylight yet. AI assistants wrote most of the code.
 
 | Part | State |
 |-|-|
@@ -48,7 +48,7 @@ only read. The user at the screen usually does not need `sudo`, see
 This publishes the cameras in your PipeWire session until you stop it. Then open Snapshot,
 or run `gst-launch-1.0 pipewiresrc ! videoconvert ! autovideosink`.
 [packaging](packaging/README.md) has the systemd service, the device rules, the D-Bus
-interface and how to stop WirePlumber from publishing the same cameras through libcamera.
+interface, a Debian package and how to switch between parfocal and libcamera.
 
     sudo target/release/parfocal-ctl --data data capture-raw --device "Main Camera" --frames 5 --out raw
 
@@ -138,7 +138,8 @@ bit. About 32,000 more cases come from a port in a private fork of libcamera, wh
 where the original's code does something else.
 
 The tables belong to the manufacturer and are not in this repository. Owners can export them
-from their own phone into a `.tree` file. parfocal looks for it next to the sensor's tuning file:
+from their own phone into a `.tree` file. parfocal looks for it next to the sensor's tuning file,
+which is in `/etc/parfocal/tuning` if parfocal came as a Debian package:
 `samsung,s5kgw1p.tree`, `samsung,s5kgw1p-video.tree` for recordings,
 `samsung,s5kgw1p-video4k.tree` for those in 4K if they have other settings,
 `samsung,s5kgw1p-video60.tree` for 60 frames per second, `samsung,s5kgw1p-slow.tree` for slow motion,
