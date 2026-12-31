@@ -295,6 +295,16 @@ impl SoftIspCamera {
         self.processor = false;
     }
 
+    pub fn set_stock(&mut self, stock: StockTuning) {
+        if stock.pictures.is_some() || stock.video.is_some() || stock.photos.is_some() {
+            if let Some(t) = &mut self.tuning {
+                t.noise = None;
+                t.calibration = None;
+            }
+        }
+        self.stock = stock;
+    }
+
     pub fn new(
         device: Rc<SharedDevice>,
         graph: Arc<MediaGraph>,
@@ -604,7 +614,7 @@ impl SoftIspCamera {
             return Ok(());
         };
         let Some(reply) = r.all_pixels.take() else { return Ok(()) };
-        let settings = isp_settings(self.tuning.as_ref(), used, started.line_ns, started.aim);
+        let settings = isp_settings(self.tuning.as_ref(), used, started.raw, started.line_ns, started.aim);
         let reply = match reply {
             Whole::Raw(_) => reply,
             Whole::Photo(reply) => match enough_light(stock, &settings) {
@@ -1050,7 +1060,12 @@ fn capture(
     let frame = config.format.stride * config.format.height;
     let bytes = if !processed {
         isp.import_sensor(buffers, config.format, config.bayer)?;
-        isp.set_lens_shading(job.tuning.as_ref().and_then(|t| t.lens_shading.as_ref()))?;
+        let tuning = job.tuning.as_ref();
+        isp.set_shading_pair(
+            tuning.and_then(Tuning::shading),
+            tuning.and_then(|t| Some(&t.calibration.as_ref()?[1].shading)),
+            config.view,
+        )?;
         isp.set_crop(Some(aim.0))?;
         frame
     } else {
@@ -1062,7 +1077,7 @@ fn capture(
     };
     if processed {
         backend
-            .set_isp(&isp_settings(job.tuning.as_ref(), &control.processing(0), line_ns, aim))
+            .set_isp(&isp_settings(job.tuning.as_ref(), &control.processing(0), raw, line_ns, aim))
             .map_err(io::Error::other)?;
     }
     for index in 0..count {
@@ -1081,27 +1096,30 @@ pub fn now_ns() -> i64 {
     now.tv_sec * 1_000_000_000 + now.tv_nsec
 }
 
-fn black_level(tuning: Option<&Tuning>) -> [f32; 4] {
+fn black_level(tuning: Option<&Tuning>, raw: (u32, u32), gain: f32) -> [f32; 4] {
     tuning.map_or([0.0; 4], |t| {
-        t.black_level.unwrap_or_default().map(|b| f32::from(b) / ((1u32 << t.bit_depth) - 1) as f32)
+        let black = t.black_at(raw, gain).unwrap_or_default();
+        black.map(|b| b / ((1u32 << t.bit_depth) - 1) as f32)
     })
 }
 
 pub(crate) fn isp_settings<'a>(
     tuning: Option<&'a Tuning>,
     used: &Processing,
+    raw: (u32, u32),
     line_ns: f64,
     (crop, meter): Aim,
 ) -> IspSettings<'a> {
     IspSettings {
-        black_level: black_level(tuning),
+        black_level: black_level(tuning, raw, used.exposure.gain),
         exposure_ns: f64::from(used.exposure.lines) * line_ns,
         gain: used.exposure.gain,
         digital_gain: used.digital_gain,
         white_balance: used.white_balance,
         light: used.light,
         colour_matrix: used.colour_matrix,
-        lens_shading: tuning.and_then(|t| t.lens_shading.as_ref()),
+        lens_shading: tuning.and_then(Tuning::shading),
+        daylight: tuning.and_then(|t| Some((&t.calibration.as_ref()?[1].shading, used.shading_mix))),
         shading_gains: None,
         crop,
         meter,
@@ -1330,8 +1348,11 @@ impl<C: HardwareIspBackend, I: SoftIsp<Error = io::Error> + Send + 'static> Runn
             let used = started.control.processing(newest + 2);
             let focus = session.as_ref().and_then(Session::windows);
             let shading_gains = session.as_ref().zip(used.decided_from).and_then(|(s, frame)| s.shading_gains(frame));
-            let settings =
-                IspSettings { focus, shading_gains, ..isp_settings(tuning, &used, started.line_ns, started.aim) };
+            let settings = IspSettings {
+                focus,
+                shading_gains,
+                ..isp_settings(tuning, &used, started.raw, started.line_ns, started.aim)
+            };
             capture.set_isp(&settings).map_err(io::Error::other)?;
         }
         if let Some(flash) = &mut self.flash {
@@ -1413,10 +1434,12 @@ impl<C: HardwareIspBackend, I: SoftIsp<Error = io::Error> + Send + 'static> Runn
                 zoom = f64::from(whole.width) / columns;
             }
             let params = IspParams {
-                black_level: black_level(tuning),
+                black_level: black_level(tuning, started.raw, used.exposure.gain),
                 digital_gain: used.digital_gain,
                 white_balance: used.white_balance,
                 colour_matrix: used.colour_matrix,
+                shading_mix: used.shading_mix,
+                noise: tuning.map_or([0.; 2], |t| t.variance(started.raw, used.exposure.gain)),
                 demosaic: Demosaic::Bilinear,
                 meter: started.aim.1,
             };

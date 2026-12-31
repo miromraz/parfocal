@@ -14,6 +14,7 @@ pub struct Dispatch<'a> {
     pub grid: &'a Buffer,
     pub params: [[u32; 4]; 8],
     pub demosaic: Demosaic,
+    pub noise: [f32; 2],
     pub meter: Option<Rect>,
     pub processed: bool,
 }
@@ -77,7 +78,7 @@ impl Slot {
         Ok(slot)
     }
 
-    pub fn submit(&mut self, gpu: &mut Gpu, frame: Dispatch<'_>) -> Result<Sync> {
+    pub fn submit(&mut self, gpu: &mut Gpu, mut frame: Dispatch<'_>) -> Result<Sync> {
         let mut sync = Sync::acquire(gpu, frame.images)?;
         let d = &self.dev;
         let cmd = self.command;
@@ -93,7 +94,12 @@ impl Slot {
         });
         let [src, dst, crop, black, ..] = frame.params;
         let format = if frame.processed { 0 } else { src[3] >> 2 };
-        let [stats, bilinear, malvar] = gpu.raw_pipelines(format).map_err(vk_err)?;
+        let filter = !frame.processed && frame.noise != [0.; 2];
+        if filter {
+            // Fit the two noise coefficients into the 128-byte ISP push constants.
+            let [r, gr, gb, b] = black;
+            frame.params[3] = [r | (gr << 16), gb | (b << 16), frame.noise[0].to_bits(), frame.noise[1].to_bits()];
+        }
         let [width, height, stride, code] = dst;
         let [_, _, crop_w, crop_h] = crop;
         let window = frame.meter.and_then(|r| meter_window(crop, r));
@@ -110,14 +116,15 @@ impl Slot {
         let aligned = src[3] < 4 && src[0] % 4 == 0 && stride % 4 == 0 && (code != 0 || width % 4 == 0);
         let unshaded = frame.params[5][3] == 0;
         let native = (width, height) == (crop_w, crop_h);
-        let pipeline = match frame.demosaic {
+        let mode = match frame.demosaic {
             Demosaic::Bilinear if aligned && unshaded && crop_w <= width * 2 && crop_h <= height * 2 => {
-                gpu.fast[usize::from(!native)]
+                2 + usize::from(!native)
             }
-            Demosaic::Malvar if aligned && unshaded && native => gpu.fast[2],
-            Demosaic::Bilinear => bilinear,
-            Demosaic::Malvar => malvar,
+            Demosaic::Malvar if aligned && unshaded && native => 4,
+            Demosaic::Bilinear => 0,
+            Demosaic::Malvar => 1,
         };
+        let (stats, pipeline) = gpu.raw_pipelines(format, mode, filter).map_err(vk_err)?;
         // SAFETY: only idle slots are reused. All referenced handles belong to gpu
         // and remain live through the slot fence. Each descriptor covers a checked
         // buffer. Both push constant slices are fully initialised and padding-free.

@@ -58,6 +58,9 @@ pub struct IspParams {
     pub white_balance: [f32; 3],
     /// White-balanced sensor RGB to linear sRGB.
     pub colour_matrix: [[f32; 3]; 3],
+    pub shading_mix: f32,
+    /// Variance in linear sensor units = read + shot * signal. Zero disables filtering.
+    pub noise: [f32; 2],
     pub demosaic: Demosaic,
     /// Window for the statistics, in raw coordinates. If absent or smaller than 32x32,
     /// the crop is metered, and sharpness in its central half.
@@ -93,6 +96,8 @@ impl Default for IspParams {
             digital_gain: 1.,
             white_balance: [1.; 3],
             colour_matrix: [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]],
+            shading_mix: 0.,
+            noise: [0.; 2],
             demosaic: Demosaic::Bilinear,
             meter: None,
         }
@@ -291,6 +296,15 @@ impl VulkanIsp {
     }
 
     pub fn set_lens_shading(&mut self, grid: Option<&LensShading>) -> io::Result<()> {
+        self.set_shading_pair(grid, None, [0., 0., 1., 1.])
+    }
+
+    pub fn set_shading_pair(
+        &mut self,
+        grid: Option<&LensShading>,
+        other: Option<&LensShading>,
+        view: [f32; 4],
+    ) -> io::Result<()> {
         self.idle()?;
         let Some(g) = grid else {
             self.grid_size = [0; 2];
@@ -302,22 +316,29 @@ impl VulkanIsp {
             .filter(|&n| {
                 g.columns >= 2
                     && g.rows >= 2
-                    && n <= self.gpu.max_range as usize / 16
+                    && n <= self.gpu.max_range as usize / 32
                     && g.columns <= 16384
                     && g.rows <= 16384
             })
             .ok_or_else(|| Error::other("invalid lens shading dimensions"))?;
-        let channels = [&g.r, &g.gr, &g.gb, &g.b];
-        if channels.iter().any(|v| v.len() != cells || v.iter().any(|x| !x.is_finite() || *x <= 0.)) {
-            return Err(Error::other("lens shading needs four complete grids of positive gains"));
-        }
-        let mut buffer = Buffer::new(&self.gpu, 16 * cells, Memory::Host)?;
-        let mut bytes = Vec::with_capacity(16 * cells);
-        for i in 0..cells {
-            for plane in channels {
-                bytes.extend_from_slice(&plane[i].to_ne_bytes());
+        let mut bytes = Vec::with_capacity(32 * cells);
+        for grid in [g, other.unwrap_or(g)] {
+            let channels = [&grid.r, &grid.gr, &grid.gb, &grid.b];
+            if (grid.columns, grid.rows) != (g.columns, g.rows)
+                || channels.iter().any(|v| v.len() != cells || v.iter().any(|x| !x.is_finite() || *x <= 0.))
+            {
+                return Err(Error::other("lens shading needs matching grids of positive gains"));
+            }
+            for i in 0..cells {
+                let x = view[0] + view[2] * (i % g.columns) as f32 / (g.columns - 1) as f32;
+                let y = view[1] + view[3] * (i / g.columns) as f32 / (g.rows - 1) as f32;
+                for (c, plane) in channels.iter().enumerate() {
+                    let v = if view == [0., 0., 1., 1.] { plane[i] } else { grid.at(c, x, y) };
+                    bytes.extend_from_slice(&v.to_ne_bytes());
+                }
             }
         }
+        let mut buffer = Buffer::new(&self.gpu, bytes.len(), Memory::Host)?;
         buffer.write(&bytes)?;
         self.grid = buffer;
         self.grid_size = [g.columns, g.rows];
@@ -351,6 +372,8 @@ impl VulkanIsp {
         let gains = if mono { [p.digital_gain; 3] } else { p.white_balance.map(|v| v * p.digital_gain) };
         let matrix = if mono { IspParams::default().colour_matrix } else { p.colour_matrix };
         if p.black_level.iter().any(|&v| !(0.0..1.0).contains(&v))
+            || !(0.0..=1.0).contains(&p.shading_mix)
+            || p.noise.iter().any(|x| !x.is_finite() || *x < 0.)
             || black.contains(&white)
             || gains.iter().any(|&v| !v.is_finite() || v <= 0.)
             || p.digital_gain <= 0.
@@ -358,10 +381,10 @@ impl VulkanIsp {
         {
             return Err(Error::other("invalid ISP black level, gains or matrix"));
         }
-        let row = |[r, g, b]: [f32; 3], w: usize| [r, g, b, w as f32].map(f32::to_bits);
+        let row = |[r, g, b]: [f32; 3], w: f32| [r, g, b, w].map(f32::to_bits);
         // Keeps the shared source tile at 64x32 plus halo even for small thumbnails.
         let ratio = c.width.div_ceil(o.width).max(c.height.div_ceil(o.height));
-        let mut gain = row(gains, 0);
+        let mut gain = row(gains, 0.);
         gain[3] = match ratio {
             1..=4 => 0,
             5..=8 => 1,
@@ -373,9 +396,9 @@ impl VulkanIsp {
             window,
             black,
             gain,
-            row(matrix[0], self.grid_size[0]),
-            row(matrix[1], self.grid_size[1]),
-            row(matrix[2], 0),
+            row(matrix[0], self.grid_size[0] as f32),
+            row(matrix[1], self.grid_size[1] as f32),
+            row(matrix[2], p.shading_mix),
         ])
     }
 }
@@ -439,6 +462,7 @@ impl SoftIsp for VulkanIsp {
             grid: &self.grid,
             params: self.params(src, dst, params)?,
             demosaic: params.demosaic,
+            noise: params.noise,
             meter: params.meter,
             processed: src.code == PROCESSED,
         };

@@ -137,7 +137,7 @@ impl Titan170 {
         let shaded = blocks.iter_mut().find(|block| block.starts_with(&LENS_SHADING.to_le_bytes()));
         match (shaded, settings.shading_gains, settings.lens_shading) {
             (Some(block), Some(gains), _) => change_shading(block, gains),
-            (None, _, Some(shading)) => blocks.push(mesh(shading, self.readout, self.view)),
+            (None, _, Some(shading)) => blocks.push(mesh(shading, settings.daylight, self.readout, self.view)),
             _ => {}
         }
         if self.whole {
@@ -438,7 +438,7 @@ fn srgb(linear: f32) -> f32 {
     }
 }
 
-fn mesh(shading: &LensShading, readout: (u32, u32), view: [f32; 4]) -> Vec<u8> {
+fn mesh(shading: &LensShading, daylight: Option<(&LensShading, f32)>, readout: (u32, u32), view: [f32; 4]) -> Vec<u8> {
     // Each cell has 8x8 parts, and all of this counts in 2x2 pixels.
     const FACTOR: u32 = 3;
     let side = |length: u32, nodes: u32| {
@@ -453,29 +453,18 @@ fn mesh(shading: &LensShading, readout: (u32, u32), view: [f32; 4]) -> Vec<u8> {
         let at = (i * cell) as f32 - offset as f32;
         start + (2.0 * at / length as f32).clamp(0.0, 1.0) * share
     };
-    let gains = [&shading.r, &shading.gr, &shading.gb, &shading.b].into_iter().flat_map(|plane| {
+    let (other, t) = daylight.unwrap_or((shading, 0.));
+    let gains = (0..4).flat_map(|c| {
         (0..MESH.0 * MESH.1).map(move |i| {
             let x = node(i % MESH.0, cell_x, offset_x, readout.0, view[0], view[2]);
             let y = node(i / MESH.0, cell_y, offset_y, readout.1, view[1], view[3]);
-            (interpolated(plane, (shading.columns, shading.rows), x, y) * 1024.0).round().clamp(1024.0, 8191.0) as u16
+            let a = shading.at(c, x, y);
+            let b = other.at(c, x, y);
+            ((a + t * (b - a)) * 1024.0).round().clamp(1024.0, 8191.0) as u16
         })
     });
     let geometry = [part_x, part_y, offset_x, offset_y].map(|v| v as u16);
     Block::new(LENS_SHADING).words(geometry).words([FACTOR as u16, 0, 0, 0]).words(gains).finish(1792)
-}
-
-fn interpolated(plane: &[f32], (columns, rows): (usize, usize), x: f32, y: f32) -> f32 {
-    let split = |at: f32, points: usize| {
-        let at = at.clamp(0.0, 1.0) * (points - 1) as f32;
-        let first = (at as usize).min(points - 2);
-        (first, at - first as f32)
-    };
-    let ((column, fx), (row, fy)) = (split(x, columns), split(y, rows));
-    let line = |row: usize| {
-        let i = row * columns + column;
-        plane[i] + (plane[i + 1] - plane[i]) * fx
-    };
-    line(row) + (line(row + 1) - line(row)) * fy
 }
 
 /// `None` when the data is not what the driver's header describes.
@@ -595,6 +584,7 @@ mod tests {
             focus: None,
             colour_matrix: [[1.5, -0.25, -0.25], [-0.5, 2.0, -0.5], [0.0, -1.0, 2.0]],
             lens_shading: None,
+            daylight: None,
             shading_gains: None,
             crop,
             meter: None,
@@ -722,7 +712,7 @@ mod tests {
         let shading =
             LensShading { columns: 3, rows: 4, r: plane.clone(), gr: plane.clone(), gb: plane.clone(), b: plane };
         for (readout, view) in [(WIDE, [0.0, 0.125, 1.0, 0.75]), ((2576, 1932), [0.25, 0.0, 0.5, 1.0])] {
-            let data = mesh(&shading, readout, view);
+            let data = mesh(&shading, None, readout, view);
             assert_eq!((data.len(), data[16]), (1792, 3));
             let [part_x, part_y, x, y] = words(&data, 8, 4).try_into().unwrap();
             let (cell_x, cell_y) = (u32::from(part_x) * 8, u32::from(part_y) * 8);

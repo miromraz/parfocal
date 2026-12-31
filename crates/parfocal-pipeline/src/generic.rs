@@ -1,7 +1,7 @@
 //! Single-stream receivers with transparent subdevices and raw capture to one memory plane.
 
 use crate::{
-    camss::{check_layout, modes_on, open, open_sensor, propagate, rank_modes, stages},
+    camss::{around, check_layout, modes_on, open, open_sensor, propagate, rank_modes, share, stages},
     Error, Result, SensorMode, StreamConfig, StreamUse,
 };
 use parfocal_discovery::{Camera, MediaGraph};
@@ -60,9 +60,7 @@ pub(crate) fn negotiate(
     };
     let modes = modes(&sensor, pad.index, &formats, preview)?;
     let mut error = Error::Unsupported(format!("no raw mode through {}", node.card));
-    if modes.is_empty() {
-        return Err(error);
-    }
+    let Some(whole) = modes.iter().map(|m| m.1).reduce(around) else { return Err(error) };
     enable()?;
     let stages = stages(graph, route)?;
     for (mode, crop) in rank_modes(modes, stream) {
@@ -107,7 +105,11 @@ pub(crate) fn negotiate(
                 };
                 SensorMode { size, crop, line_ns }
             });
-            return Ok((sensor, node, StreamConfig { format: pixels, bayer: raw.bayer, sensor: timing }));
+            return Ok((
+                sensor,
+                node,
+                StreamConfig { format: pixels, bayer: raw.bayer, view: share(crop, whole, size), sensor: timing },
+            ));
         }
     }
     Err(error)
