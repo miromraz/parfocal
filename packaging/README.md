@@ -99,6 +99,10 @@ Watch `PropertiesChanged` for `Active` and live readings. While streaming,
 changed readings are grouped at about four samples per second.
 `ExposureTime` is in microseconds, `Gain` combines sensor and ISP gain,
 `WhiteBalance` is an RGB triple and `FocusPosition` uses lens driver units.
+`LightIndex` is Android's measure of the light, 23.4 higher for half the light. From 470
+on it counts as night. `TooClose` says that the subject is nearer than the lens can
+focus, by the rule of Samsung's camera, and `FaceCount` how many faces each of the last
+11 pictures had at least. Both need a control service.
 Idle values are zero except focus, which is −1 when idle or fixed.
 
 | Writable camera property | D-Bus type | Request | Reset |
@@ -152,8 +156,7 @@ what photos are made of, if the tuning is there and the phone can do it:
 `Kind` says what the photo became: `single`, `merged`, `hdr` or `night`, and
 `Frames` from how many frames. An app that sets the exposure gets one frame.
 
-`LightIndex` (d) is Android's measure of the light, 23.4 higher for half the light. From 470
-on it counts as night. `Contrast` (d) is how many times longer Android would expose the shadows than the
+`LightIndex` (d) is that of the camera. `Contrast` (d) is how many times longer Android would expose the shadows than the
 highlights in this light, and `WideRange` (b) whether the scene has more range than one
 exposure by its rule, also when nobody asked for `hdr`. They are for programs that change the tones later.
 

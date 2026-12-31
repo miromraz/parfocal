@@ -138,6 +138,9 @@ async fn exercise(address: &str) -> zbus::Result<()> {
         focus: Some(91),
         focus_state: None,
         temperature_k: None,
+        light_index: 300.0,
+        too_close: false,
+        face_count: 0,
         gpu_ms: None,
         processed: false,
     };

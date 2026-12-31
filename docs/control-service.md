@@ -136,7 +136,7 @@ The answer is `A3S1`, 288 bytes:
 | u32 | sequence number of the request |
 | i32 | where the lens should go, in the service's steps |
 | i32 | the same as a code for the lens driver |
-| 3 × f32 or u32 | defocus, its confidence and the phase of the search, only for logs |
+| i32, u32, f32 | defocus, negative if the subject is nearer than the lens is set to, its confidence and the phase of the search. parfocal finds out with them whether the subject is too close. |
 | u32 | 1 when the search is over |
 | u32 | 2 sharp, 3 nothing sharp was found, others: not finished |
 | 25 × 4 × u16 | the contrast windows for the next frames, as the image processor takes them |

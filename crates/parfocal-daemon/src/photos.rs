@@ -590,6 +590,11 @@ pub(crate) fn scene(used: &Processing, line_ns: f64, zoom: f32) -> Scene {
     Scene { lux, gain, contrast: 1.0, bright: None, zoom }
 }
 
+/// Android's measure of the light. The control service knows it best.
+pub(crate) fn light_index_of(used: &Processing, line_ns: f64) -> f32 {
+    used.light.map_or_else(|| scene(used, line_ns, 1.0).lux, |light| light.lux)
+}
+
 /// Raw frames and all that a photo of them needs.
 pub(crate) struct Raw {
     /// In the order of the plan.
@@ -641,7 +646,7 @@ impl Raw {
             gain: used.exposure.gain * used.digital_gain,
             frames: made.frames as u32,
             kind: made.kind,
-            light_index: used.light.map_or_else(|| scene(used, line_ns, 1.0).lux, |light| light.lux),
+            light_index: light_index_of(used, line_ns),
             contrast: used.light.map_or(1.0, |light| light.contrast),
             wide: plan.wide,
             enlarged: enlarge,

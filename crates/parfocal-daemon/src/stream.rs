@@ -198,6 +198,12 @@ pub struct Status {
     pub focus_state: Option<FocusState>,
     /// From a control service.
     pub temperature_k: Option<f32>,
+    /// Android's measure of the light, higher in the dark.
+    pub light_index: f32,
+    /// The subject is nearer than the lens can focus, as far as a control service says that.
+    pub too_close: bool,
+    /// Faces that each of the last pictures had at least.
+    pub face_count: usize,
     pub gpu_ms: Option<f64>,
     /// The hardware image processor made the picture.
     pub processed: bool,
@@ -413,7 +419,8 @@ impl SoftIspCamera {
     /// `None` until the first frame after each start.
     pub fn status(&self) -> Option<Status> {
         let r = self.running.as_ref()?;
-        let (Parts { isp, started, .. }, used) = (r.parts.as_ref()?, r.used?);
+        let (Parts { isp, started, session, .. }, used) = (r.parts.as_ref()?, r.used?);
+        let automatic = started.control.manual().focus.is_none();
         Some(Status {
             exposure_us: f64::from(used.exposure.lines) * started.line_ns / 1000.0,
             gain: used.exposure.gain * used.digital_gain,
@@ -421,6 +428,9 @@ impl SoftIspCamera {
             focus: used.focus,
             focus_state: started.control.focus_state().filter(|_| used.focus.is_some()),
             temperature_k: used.light.map(|light| light.temperature_k),
+            light_index: photos::light_index_of(&used, started.line_ns),
+            too_close: automatic && session.as_ref().is_some_and(Session::too_close),
+            face_count: session.as_ref().map_or(0, Session::face_count),
             gpu_ms: isp.last_gpu_ms(),
             processed: started.processed,
         })

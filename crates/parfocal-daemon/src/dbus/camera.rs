@@ -51,6 +51,7 @@ impl Camera {
         let (active, exposure, gain, balance, focus) =
             (self.active(), self.exposure_time(), self.gain(), self.white_balance(), self.focus_position());
         let (state, temperature) = (self.focus_state(), self.temperature());
+        let (index, close, faces) = (self.light_index(), self.too_close(), self.face_count());
         self.status = status;
         let mut changed = HashMap::new();
         if self.active() != active {
@@ -73,6 +74,15 @@ impl Camera {
         }
         if self.temperature() != temperature {
             changed.insert("Temperature", Value::from(self.temperature()));
+        }
+        if self.light_index() != index {
+            changed.insert("LightIndex", Value::from(self.light_index()));
+        }
+        if self.too_close() != close {
+            changed.insert("TooClose", Value::from(self.too_close()));
+        }
+        if self.face_count() != faces {
+            changed.insert("FaceCount", Value::from(self.face_count()));
         }
         if !changed.is_empty() {
             fdo::Properties::properties_changed(emitter, Self::name(), changed, Cow::Borrowed(&[])).await?;
@@ -164,6 +174,24 @@ impl Camera {
     #[zbus(property)]
     fn temperature(&self) -> f64 {
         self.status.and_then(|s| s.temperature_k).map_or(0.0, f64::from)
+    }
+
+    /// Android's measure of the light, higher in the dark.
+    #[zbus(property)]
+    fn light_index(&self) -> f64 {
+        self.status.map_or(0.0, |s| s.light_index.into())
+    }
+
+    /// The subject is nearer than the lens can focus. Never true without a control service that measures that.
+    #[zbus(property)]
+    fn too_close(&self) -> bool {
+        self.status.is_some_and(|s| s.too_close)
+    }
+
+    /// Faces that each of the last pictures had at least.
+    #[zbus(property)]
+    fn face_count(&self) -> u32 {
+        self.status.map_or(0, |s| s.face_count as u32)
     }
 
     #[zbus(property)]

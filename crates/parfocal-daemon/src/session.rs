@@ -46,10 +46,15 @@ pub(crate) struct Session {
     detector: Option<FaceService>,
     /// The newest ones.
     faces: Faces,
+    /// How many there were in each of the newest pictures.
+    crowd: VecDeque<usize>,
 }
 
 /// More frames than a decision needs to show.
 const RECENT: usize = 8;
+
+/// Samsung's camera shows more of a group after so many pictures with faces.
+const CROWD: usize = 11;
 
 /// After this many frames, focus without phase images. Until then they may only be late.
 const BLIND: u32 = 10;
@@ -133,6 +138,7 @@ impl Session {
             gains: VecDeque::new(),
             detector: None,
             faces: Faces::none(),
+            crowd: VecDeque::new(),
         })
     }
 
@@ -164,6 +170,15 @@ impl Session {
         &self.faces.found
     }
 
+    /// How many faces each of the last few pictures had at least.
+    pub fn face_count(&self) -> usize {
+        self.crowd.iter().copied().min().filter(|_| self.crowd.len() == CROWD).unwrap_or(0)
+    }
+
+    pub fn too_close(&self) -> bool {
+        self.focus.as_ref().is_some_and(FocusService::too_close)
+    }
+
     fn take_faces(&mut self) {
         let Some(detector) = &mut self.detector else { return };
         match detector.receive() {
@@ -184,6 +199,10 @@ impl Session {
         self.exposure.faces(&faces.message);
         if let Some(focus) = &mut self.focus {
             focus.faces(&faces.message);
+        }
+        self.crowd.push_back(faces.found.len());
+        if self.crowd.len() > CROWD {
+            self.crowd.pop_front();
         }
         self.faces = faces;
     }
@@ -562,5 +581,11 @@ mod tests {
         wait(&mut session, false);
         one.join().unwrap();
         two.join().unwrap();
+        // A group is one that stays.
+        let mut see = |faces: usize, times: usize| {
+            (0..times).for_each(|_| session.spread(Faces { message: vec![], found: vec![[0.0; 4]; faces] }));
+            session.face_count()
+        };
+        assert_eq!((see(3, CROWD - 1), see(2, 1), see(3, CROWD), see(0, 1)), (0, 2, 3, 0));
     }
 }

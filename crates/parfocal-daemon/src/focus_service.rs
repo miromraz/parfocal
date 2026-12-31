@@ -35,6 +35,8 @@ const REST: u32 = mode(0, 7);
 /// Stock Android asks this often before the first statistics are there. Without that, the
 /// lens starts two frames later.
 const EARLY: usize = 3;
+/// The first request whose answer counts for `Nearness`, as on stock Android.
+const SETTLED: u32 = 30;
 /// Bytes of the contrast windows in a request.
 const CONTRAST_SIZE: usize = WINDOWS * (4 * 8 + 2 * 4);
 
@@ -93,6 +95,9 @@ pub struct FocusService {
     state: FocusState,
     view: [u32; 9],
     watch: Watch,
+    nearness: Nearness,
+    /// The light index of the newest decision.
+    lux: f32,
 }
 
 impl FocusService {
@@ -125,6 +130,8 @@ impl FocusService {
             state: FocusState::Scanning,
             view: [0; 9],
             watch: Watch::default(),
+            nearness: Nearness::default(),
+            lux: 0.0,
         })
     }
 
@@ -148,6 +155,11 @@ impl FocusService {
     /// Right after `trigger`, this is a search.
     pub fn state(&self) -> FocusState {
         self.state
+    }
+
+    /// The subject is nearer than the lens can focus. Only a service that measures the defocus knows that.
+    pub fn too_close(&self) -> bool {
+        self.nearness.close
     }
 
     /// What is shown, and what has to be sharp. Both are parts of the readout.
@@ -187,6 +199,7 @@ impl FocusService {
 
     /// Hand over the statistics of a frame, and its phase image if there is one.
     pub fn submit(&mut self, shot: &Shot, statistics: &[u8], phase: Option<PhaseFrame>) -> io::Result<()> {
+        self.lux = shot.decision.light.lux;
         let phase = self.phase.clone().zip(phase);
         if self.whole {
             return self.submit_whole(shot, statistics, phase);
@@ -264,6 +277,15 @@ impl FocusService {
             let share = f64::from(lens - at) / f64::from(code - at);
             from + (f64::from(position - from) * share).round() as i32
         };
+        if !self.whole && fields.long(8) >= SETTLED {
+            self.nearness.update(&Sharpness {
+                state: fields.long(state),
+                position,
+                defocus: fields.long(20) as i32,
+                confidence: fields.long(24),
+                lux: self.lux,
+            });
+        }
         let done = match fields.long(state) {
             2 => Some(FocusState::Focused),
             3 => Some(FocusState::Failed),
@@ -286,6 +308,63 @@ impl FocusService {
             }
         };
         Ok(Some(Move { lens: Some(lens).filter(|_| follows), state: self.state, windows }))
+    }
+}
+
+/// What the service says about a frame.
+#[derive(Clone, Copy)]
+struct Sharpness {
+    /// 1 searching, 2 sharp, 3 nothing sharp was found.
+    state: u32,
+    /// In the service's steps, 0 is the nearest.
+    position: i32,
+    /// Negative if the subject is nearer than the lens is set to.
+    defocus: i32,
+    confidence: u32,
+    lux: f32,
+}
+
+/// Whether the subject is too close for the lens. These are the rules by which Samsung's camera offers its
+/// macro lens, found in its library by reverse engineering.
+#[derive(Default)]
+struct Nearness {
+    close: bool,
+    /// Frames in a row for which each rule holds.
+    frames: [u32; 4],
+    position: i32,
+}
+
+impl Nearness {
+    /// From this light index on it is too dark to tell.
+    const DARK: f32 = 450.0;
+
+    fn update(&mut self, now: &Sharpness) {
+        let Sharpness { state, position, defocus, confidence, lux } = *now;
+        let dark = lux >= Self::DARK;
+        let (searching, sharp, failed) = (state == 1, state == 2, state == 3);
+        let off = defocus.unsigned_abs();
+        let rules = if self.close {
+            [
+                (off <= 100 && confidence >= 1023 && (sharp || searching), 7),
+                (off <= 10 && confidence >= 300 && sharp, 30),
+                (sharp && position >= 300 && position == self.position, 30),
+                (dark, 15),
+            ]
+        } else {
+            [
+                (!dark && failed, 7),
+                (!dark && searching && defocus < -149, 7),
+                (!dark && position == 0 && defocus < -299, 15),
+                (false, 1),
+            ]
+        };
+        self.position = position;
+        for (frames, (holds, _)) in self.frames.iter_mut().zip(rules) {
+            *frames = if holds { *frames + 1 } else { 0 };
+        }
+        if self.frames.iter().zip(rules).any(|(frames, (_, enough))| *frames >= enough) {
+            *self = Self { close: !self.close, ..Self::default() };
+        }
     }
 }
 
@@ -519,6 +598,48 @@ pub(crate) mod tests {
             block.extend(words.map(u64::to_le_bytes).concat());
         }
         [[1u32, 8 + 816].map(u32::to_le_bytes).concat(), [0x8001u32, 8].map(u32::to_le_bytes).concat(), block].concat()
+    }
+
+    #[test]
+    fn a_subject_that_is_too_close_shows_after_some_frames() {
+        let say = |state, position, defocus, confidence, lux| Sharpness { state, position, defocus, confidence, lux };
+        let turns = |nearness: &mut Nearness, now: Sharpness| {
+            let before = nearness.close;
+            (1..=40).find(|_| {
+                nearness.update(&now);
+                nearness.close != before
+            })
+        };
+        let (failed, sharp) = (say(3, 120, 0, 0, 300.0), say(2, 200, 5, 400, 300.0));
+        for (now, frame) in [
+            (failed, Some(7)),
+            (say(1, 50, -150, 900, 300.0), Some(7)),
+            (say(1, 50, -149, 900, 300.0), None),
+            (say(2, 0, -300, 900, 300.0), Some(15)),
+            (say(2, 1, -300, 900, 300.0), None),
+            (say(3, 120, 0, 0, 450.0), None),
+            (sharp, None),
+        ] {
+            assert_eq!(turns(&mut Nearness::default(), now), frame);
+        }
+        for (now, frame) in [
+            (say(1, 50, 100, 1023, 300.0), Some(7)),
+            (say(1, 50, 101, 1023, 300.0), None),
+            (sharp, Some(30)),
+            (say(2, 200, 11, 400, 300.0), None),
+            // The first one only shows where the lens is.
+            (say(2, 300, 50, 0, 300.0), Some(31)),
+            (say(3, 120, 0, 0, 450.0), Some(15)),
+            (failed, None),
+        ] {
+            let mut nearness = Nearness::default();
+            assert_eq!(turns(&mut nearness, failed), Some(7));
+            assert_eq!(turns(&mut nearness, now), frame);
+        }
+        // One frame in between starts the count again.
+        let mut nearness = Nearness::default();
+        (0..30).for_each(|i| nearness.update(if i % 7 == 6 { &sharp } else { &failed }));
+        assert!(!nearness.close);
     }
 
     pub fn answer(sequence: u32, position: u32, code: u32, state: u32) -> Vec<u8> {
