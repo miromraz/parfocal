@@ -5,6 +5,9 @@ kernel's Media Controller and V4L2 interfaces directly and does not use libcamer
 
 **Status on 31 December 2026**
 
+The phone results below predate the generic raw backend and shader changes.
+Hardware retesting of this revision is pending.
+
 The daemon `parfocald` gives the cameras of a Pixel 4a and a
 Galaxy A52 4G to apps through PipeWire. On the A52 it has replaced libcamera for desktop apps:
 GNOME Snapshot takes photos and records 1080p video with sound from four cameras at about
@@ -14,10 +17,10 @@ was tested in daylight yet. No package exists. AI assistants wrote most of the c
 
 | Part | State |
 |-|-|
-| Qualcomm CAMSS | Tested on hardware with the Pixel 4a and Galaxy A52 4G. See [phone results](#tested-on). |
+| Qualcomm CAMSS | Earlier builds tested on the Pixel 4a and Galaxy A52 4G. See [phone results](#tested-on). |
 | Other raw camera receivers | Single-stream paths on sun6i-csi, imx7-csi, Unicam, rkcif, J721E, R-Car VIN and other CAMSS generations should work under [these conditions](docs/porting.md). Untested on hardware. |
 | Virtual drivers | Tested raw capture and restart with vimc, and raw video formats with vivid in QEMU. |
-| Image processing with Vulkan (demosaic, white balance, gamma, NV12, YUYV, BGRA) | Works on Adreno 618 |
+| Image processing with Vulkan (demosaic, white balance, gamma, NV12, YUYV, BGRA) | Earlier builds tested on Adreno 618. The current shaders passed on Mesa lavapipe. |
 | Exposure, white balance and focus control | Work, not judged in daylight yet |
 | Zoom, tap to focus, exposure and focus lock, manual exposure from apps | Work in Snapshot on the Galaxy A52 |
 | Noise reduction | Only with the image processors of the Snapdragon 720G, see below. GPU processing has none: on the A52, its photos have 1 to 3 times the fine noise of libcamera's in room light and 4 to 7 times in a nearly dark room |
@@ -66,6 +69,8 @@ do that.
 The `.dng` has no colour matrix, because none has been measured. Colours will look wrong.
 
 ## Tested on
+
+These hardware results are from builds before the generic raw changes.
 
 | Phone | Kernel | Result |
 |-|-|-|
