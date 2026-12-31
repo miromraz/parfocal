@@ -22,7 +22,7 @@ fn device() -> VulkanIsp {
 }
 
 fn raw_format(w: u32, h: u32, padding: u32, bayer: BayerOrder) -> PixelFormat {
-    let stride = w / 4 * 5 + padding;
+    let stride = w.div_ceil(4) * 5 + padding;
     PixelFormat { width: w, height: h, stride, size: stride * h, fourcc: bayer.packed() }
 }
 
@@ -341,6 +341,27 @@ fn gpu_matches_scalar() {
         }
     }
     assert_eq!(seq, 168);
+}
+
+#[test]
+fn raw10_partial_group_reflects_the_right_edge() {
+    let mut isp = device();
+    let order = BayerOrder::RGGB;
+    let f = raw_format(22, 24, 2, order);
+    let scene = reference::Scene::new(f, order);
+    input(&mut isp, f, order, &scene.packed, 1);
+    let area = Rect { left: 0, top: 0, width: f.width, height: f.height };
+    let out = output_format(f.width, f.height, ARGB8888).unwrap();
+    output(&mut isp, out, 1, false);
+    for demosaic in [Demosaic::Bilinear, Demosaic::Malvar] {
+        let p = IspParams { demosaic, black_level: reference::BLACK.map(|v| v as f32 / 1023.), ..Default::default() };
+        isp.submit(1, 0, 0, &p).unwrap();
+        assert_eq!(finish(&mut isp), scene.stats(area, 1, 2, false));
+        let want = scene.render(area, out, &p, None);
+        for (i, (&a, b)) in pixels(&isp, 0).iter().zip(want).enumerate() {
+            assert!(a.abs_diff(b) <= 1, "{demosaic:?} byte {i}: {a} vs {b}");
+        }
+    }
 }
 
 #[test]
