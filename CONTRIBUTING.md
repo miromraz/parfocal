@@ -35,4 +35,6 @@ and a person answers for it.
 - No pictures of people or homes. Numbers about a picture are enough in most cases.
 - Move a focus motor only inside the range from its calibration. Beyond it, the lens can hit
   its stop.
+- Few comments: only what the code cannot say, such as hardware quirks, units, safety and where
+  a value comes from.
 - New dependencies need a reason. The kernel and Vulkan interfaces are used directly.
