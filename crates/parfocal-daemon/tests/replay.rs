@@ -26,7 +26,7 @@ const RANGE: SensorRange = SensorRange {
     vblank_step: 1,
     gain_code: (32, 1024),
     gain_step: 1,
-    digital_gain: Some(256),
+    digital_gain: Some((256, 4095)),
     focus: None,
 };
 /// Frames until the sensor shows new settings.

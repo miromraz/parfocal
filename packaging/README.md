@@ -107,15 +107,20 @@ Idle values are zero except focus, which is −1 when idle or fixed.
 
 | Writable camera property | D-Bus type | Request | Reset |
 |---|---|---|---|
-| ManualExposureTime | u | 1 to 66667 µs | 0 |
+| ManualExposureTime | u | 1 to 10000000 µs | 0 |
 | ManualGain | d | 1 to 256 | 0 |
 | ExposureCompensation | d | −3 to +3 stops | 0 |
 | ManualWhiteBalance | (ddd) | 0.1 to 8 per channel | (0, 0, 0) |
 | ManualFocusPosition | i | 0 to 65535 | −1 |
 
 Settings survive stream stops. The control loop clamps requests to the
-sensor mode and lens range. Setting time or gain freezes the other at its
+sensor mode and lens range. When only time or only gain is set, a control
+service that can do it sees to the other. Without one, the other freezes at its
 last value. Clear both to resume automatic exposure with compensation.
+
+The stream is never exposed for longer than 0.1 seconds, and gets more gain
+instead. Only a photo gets a longer time, as far as the sensor's driver allows it.
+The stream stands still for that long and then goes on by itself.
 Call `TriggerAutofocus()` on an active camera with a movable lens in automatic
 focus mode.
 

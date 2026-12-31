@@ -140,6 +140,17 @@ pub struct Wishes {
     pub flat: bool,
     /// Left, top, width and height of the part that counts, in fractions of the readout.
     pub touch: Option<[f32; 4]>,
+    pub held: Held,
+}
+
+/// The half of the exposure that the user or an app holds, while the service sees to the other.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub enum Held {
+    #[default]
+    Neither,
+    Gain(f32),
+    /// In nanoseconds.
+    Time(u64),
 }
 
 /// Behind a decision, once somebody has asked for a photo with flash.
@@ -186,6 +197,8 @@ pub struct ExposureService {
     look: bool,
     /// It can plan photos with flash, and somebody has asked for one.
     flash: bool,
+    /// It takes `Held`.
+    pub(crate) halves: bool,
     asked: bool,
     /// What belongs to the last decision that was received.
     pub(crate) lamp: Option<Lamp>,
@@ -210,6 +223,7 @@ impl ExposureService {
             photos: knows & 1 != 0,
             look: knows & 4 != 0,
             flash: knows & 2 != 0,
+            halves: knows & 8 != 0,
             asked: false,
             lamp: None,
             wishes: Wishes::default(),
@@ -280,6 +294,16 @@ impl ExposureService {
     pub fn wish(&mut self, wishes: Wishes) {
         if self.wishes == wishes {
             return;
+        }
+        if self.halves && self.wishes.held != wishes.held {
+            let (kind, ns, gain) = match wishes.held {
+                Held::Neither => (0u32, 0, 0.0),
+                // It ends the session for anything else.
+                Held::Gain(gain) => (1, 0, gain.clamp(1.0, 256.0)),
+                Held::Time(ns) => (3, ns.clamp(10_000, 1_000_000_000), 0.0),
+            };
+            let message = [&b"A3X1"[..], &kind.to_le_bytes(), &ns.to_le_bytes(), &gain.to_le_bytes()];
+            self.wire.send(message.concat(), 0);
         }
         self.wishes = wishes;
         let [left, top, width, height] = wishes.touch.unwrap_or_default();
@@ -527,7 +551,13 @@ pub(crate) mod tests {
         });
         let mut service = ExposureService::connect(&path).unwrap();
         assert_eq!((service.first.exposure_lines, service.first.settled), (1000, true));
-        let wishes = Wishes { compensation: 3.0, lock: true, flat: true, touch: Some([0.5, 0.5, 0.25, 0.25]) };
+        let wishes = Wishes {
+            compensation: 3.0,
+            lock: true,
+            flat: true,
+            touch: Some([0.5, 0.5, 0.25, 0.25]),
+            held: Held::Gain(2.0),
+        };
         service.wish(wishes);
         // Nothing new, so nothing goes out.
         service.wish(wishes);
@@ -603,6 +633,40 @@ pub(crate) mod tests {
         let error = ExposureService::connect(&path).unwrap().flash(true, false).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Unsupported);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn half_of_the_exposure_by_hand_goes_to_a_service_that_knows_it() {
+        for knows in [0, 8] {
+            let (path, server) = serve(&format!("half{knows}"), move |mut client| {
+                let mut greeting = greeting();
+                greeting[20] = knows;
+                client.write_all(&greeting).unwrap();
+                let mut got = vec![];
+                client.read_to_end(&mut got).unwrap();
+                let half = |kind: u32, ns: u64, gain: f32| {
+                    [b"A3X1".to_vec(), kind.to_le_bytes().into(), ns.to_le_bytes().into(), gain.to_le_bytes().into()]
+                        .concat()
+                };
+                let mut expected = vec![];
+                if knows == 8 {
+                    expected.extend([half(1, 0, 2.5), half(3, 20_000_000, 0.0), half(3, 10_000, 0.0), half(0, 0, 0.0)]);
+                }
+                // The other wishes say nothing new, but for the last ones.
+                let found: Vec<_> = got.windows(20).filter(|w| w.starts_with(b"A3X1")).map(<[u8]>::to_vec).collect();
+                assert_eq!(found, expected);
+            });
+            let mut service = ExposureService::connect(&path).unwrap();
+            assert_eq!(service.halves, knows == 8);
+            for held in [Held::Gain(2.5), Held::Gain(2.5), Held::Time(20_000_000), Held::Time(1), Held::Neither] {
+                service.wish(Wishes { held, ..Default::default() });
+            }
+            // An answer, or none, comes after all of them were written.
+            service.submit(1, 0, 0, &statistics()).unwrap();
+            thread::sleep(Duration::from_millis(50));
+            drop(service);
+            server.join().unwrap();
+        }
     }
 
     #[test]

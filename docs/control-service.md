@@ -83,6 +83,20 @@ each photo 4 × `u32` (frame lines, exposure lines, analogue and digital gain co
 (gain of the sensor, gain of the image processor, gain for noise filters, exposure of the
 shadows relative to the highlights). A photo that the sensor cannot take is all zero.
 
+Bit 3 of the first `sequence` says that the service knows `A3X1`: the user has chosen one half of the
+exposure, and the service sees to the other. It has no answer and holds from the next statistics on:
+
+| Type | Content |
+|-|-|
+| u32 | 0 neither half, 1 the gain, 3 the time. These are the numbers of the Android library. |
+| u64 | the time in nanoseconds, 10000 to 1000000000, or 0 |
+| f32 | the gain of the sensor and the image processor together, 1 to 256, or 0 |
+
+The service ends the session for other values. Its answers have both halves. On the Galaxy A52,
+the chosen gain is a wish: the time stays a multiple of the flicker of the lamps, and the gain gives way.
+With both halves by hand parfocal does not ask but locks the exposure with `A3C1`, and the answers go on
+with the white balance. It does that for one half, too, when the service does not know `A3X1`.
+
 `A3P1` plans a photo with flash. It has no answer and one `u32`, the sum of 1 to begin, 2 for a
 flash also in good light, 4 if the lens can search, and later, in a message of its own, 8 when that search is over.
 From the first of them on, the answers to `A3Q1`, `A3Q2` and `A3Q3` have three more fields at their end until the

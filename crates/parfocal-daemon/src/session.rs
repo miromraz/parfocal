@@ -3,7 +3,7 @@
 use crate::{
     face_service::{FaceService, Faces},
     focus_service::{FocusService, Shot, Taken},
-    service::{ExposureService, Lamp, PhotoExposure, Wishes, PHOTO},
+    service::{ExposureService, Held, Lamp, PhotoExposure, Wishes, PHOTO},
     shading_service::{Cells, PhotoShading, ShadingService},
     Part, SAME_APP,
 };
@@ -96,8 +96,8 @@ impl Session {
         let own = |path: &Path, e: &io::Error| eprintln!("{name}: {}: {e}, using our own control", path.display());
         let exposure = ExposureService::connect(path).inspect_err(|e| own(path, e)).ok()?;
         eprintln!("{name}: {} decides the exposure", path.display());
-        let decision = exposure.first;
-        control.follow(decision);
+        control.share(exposure.halves);
+        let decision = control.follow(exposure.first);
         let mut focus = None;
         if let (Some(service), Some((min, max, _))) = (&service.focus, control.lens_range()) {
             let path = service.video.as_ref().filter(|_| video).unwrap_or(&service.socket);
@@ -270,9 +270,8 @@ impl Session {
                     continue;
                 }
             }
-            self.decision = decision;
-            control.follow(decision);
-            self.shade(&decision, capture);
+            self.decision = control.follow(decision);
+            self.shade(&self.decision.clone(), capture);
         }
         while let Some(statistics) = capture.take_raw_statistics() {
             if control.processing(statistics.sequence).series.is_some() {
@@ -386,12 +385,19 @@ impl Session {
         let part =
             |r: Rect| [r.left as f32 / width, r.top as f32 / height, r.width as f32 / width, r.height as f32 / height];
         let manual = control.manual();
+        let held = match control.held() {
+            (Some(us), None) if control.shares() => Held::Time((us.min(control.longest_us()) * 1000.0) as u64),
+            (None, Some(gain)) if control.shares() => Held::Gain(gain),
+            _ => Held::Neither,
+        };
         self.exposure.wish(Wishes {
             compensation: manual.exposure_compensation,
             // It would run away from an exposure that it did not choose.
-            lock: manual.lock_time || manual.lock_gain || manual.exposure_us.is_some() || manual.gain.is_some(),
+            lock: held == Held::Neither
+                && (manual.lock_time || manual.lock_gain || manual.exposure_us.is_some() || manual.gain.is_some()),
             flat: manual.flat,
             touch: meter.map(part),
+            held,
         });
     }
 
@@ -402,11 +408,27 @@ impl Session {
         control.unfollow_focus();
     }
 
-    /// Expose a photo as the service wants it, with a sensor mode of this line time. The
-    /// light is that of the viewfinder's last frame.
-    pub fn photo(&mut self, line_ns: f64) -> io::Result<Decision> {
-        let photos = self.photos(&[None])?;
-        Ok(taken_with(self.decision, photos[0], self.line_ns / line_ns))
+    /// Expose a photo as the service wants it, with a sensor mode of this line time, and as `control` has it if
+    /// the exposure is by hand. The light is that of the viewfinder's last frame.
+    pub fn photo(&mut self, line_ns: f64, control: &mut ControlLoop) -> io::Result<()> {
+        control.share(self.exposure.halves);
+        let d = &self.decision;
+        let photo = match control.held() {
+            // The service has an exposure that it did not choose then.
+            (Some(_), Some(_)) => PhotoExposure {
+                frame_lines: d.frame_lines,
+                exposure_lines: d.exposure_lines,
+                gain_code: d.gain_code,
+                digital_gain_code: d.digital_gain_code,
+                gain: d.gain,
+                isp_gain: d.isp_gain,
+                safe_gain: d.light.gain,
+                contrast: d.light.contrast,
+            },
+            _ => self.photos(&[None])?[0],
+        };
+        control.follow(taken_with(self.decision, photo, self.line_ns / line_ns));
+        Ok(())
     }
 
     /// The same for frames of this stream, each with a brightness correction in stops.
@@ -551,7 +573,7 @@ mod tests {
             exposure_step: 1,
             vblank_step: 1,
             gain_step: 1,
-            digital_gain: Some(256),
+            digital_gain: Some((256, 4095)),
             focus: Some((187, 759, 251)),
         };
         let tuning = Tuning::parse(include_str!("../../../data/tuning/samsung,s5kgw1p.toml")).unwrap();

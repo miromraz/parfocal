@@ -515,10 +515,14 @@ impl Photos {
             chosen = Plan::equal(Kind::Night, room);
         }
         let number = |stop: Option<f32>| stop.and_then(|s| stops.iter().position(|v| *v == s)).map(|i| i as u8);
-        let missing: VecDeque<_> = match chosen.exposures() {
+        let mut missing: VecDeque<_> = match chosen.exposures() {
             all if exposures.is_empty() => all.iter().map(|_| None).collect(),
             all => all.into_iter().map(number).collect(),
         };
+        // The stream has no frame that was exposed for as long as the user wants.
+        if let Some(long) = control.long() {
+            (exposures, missing) = (vec![long], [Some(0)].into());
+        }
         let mut series = Series {
             wanted: Some(wanted),
             plan: chosen,
@@ -530,7 +534,7 @@ impl Photos {
             lit: None,
         };
         // The newest one shows the moment when somebody asked.
-        if series.plan.before || series.plan.kind == Kind::Single {
+        if series.plan.before || series.plan.kind == Kind::Single && series.exposures.is_empty() {
             let old = self.held.len().saturating_sub(series.missing.len());
             series.frames = self.held.split_off(old).into();
             series.missing.drain(..series.frames.len());

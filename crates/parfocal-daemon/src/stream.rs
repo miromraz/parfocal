@@ -48,6 +48,11 @@ const OUTPUT_BUFFERS: u32 = 8;
 const MORE_BUFFERS: u32 = 16;
 /// In the dark, frames may take this long.
 const SLOW_FRAME_NS: f64 = 1e9 / 15.0;
+/// By hand, a photo can be exposed for longer than the stream's frames, which then have more gain instead. This
+/// is the most for those, in microseconds, as in Samsung's camera.
+const BY_HAND_US: f64 = 100_000.0;
+/// And this for photos.
+pub(crate) const PHOTO_US: u32 = 10_000_000;
 /// 1080p in the steps of 16 lines that video encoders work in. Recorders ask for it, and
 /// they need a steady frame rate.
 const VIDEO: (u32, u32) = (1920, 1088);
@@ -236,6 +241,8 @@ pub struct SoftIspCamera {
     pub flash: Option<PathBuf>,
     /// The last exposure was a choice of an app or the user.
     manual_exposure: bool,
+    /// The last control service could decide one half of the exposure while the other was by hand.
+    halves: bool,
     /// A focus request that came while no control loop was there.
     focus_wanted: bool,
     /// Keep raw frames for photos.
@@ -346,6 +353,7 @@ impl SoftIspCamera {
             mains_hz: Some(50),
             flash: None,
             manual_exposure: false,
+            halves: false,
             focus_wanted: false,
             photos_wanted: false,
             photo_mode: Wish::default(),
@@ -370,7 +378,7 @@ impl SoftIspCamera {
     }
 
     fn wanted(&self) -> Manual {
-        Manual { flat: self.painter.is_some(), ..merge(self.manual, self.controls()) }
+        Manual { flat: self.painter.is_some(), ..merge(self.manual, self.controls(), self.halves) }
     }
 
     /// Give the picture no tones, for a program that applies its own. What it needs for that
@@ -577,6 +585,7 @@ impl SoftIspCamera {
         if let Some(worker) = r.worker.take_if(|w| w.is_finished()) {
             r.parts = Some(join(worker)?);
             r.last_frame = Instant::now();
+            self.halves = r.parts.as_ref().is_some_and(|p| p.started.control.shares());
             self.aim()?;
             let all = self.wanted();
             let Some(r) = &mut self.running else { return Ok(vec![]) };
@@ -591,7 +600,7 @@ impl SoftIspCamera {
         let Some(r) = &mut self.running else { return Ok(vec![]) };
         let mut finished = vec![];
         let failure = match r.advance(self.tuning.as_ref(), &mut finished) {
-            Ok(()) if r.worker.is_some() || r.last_frame.elapsed() < STALLED => {
+            Ok(()) if r.worker.is_some() || r.last_frame.elapsed() < r.patience() => {
                 self.tell_painter(&finished);
                 self.take_all_pixels()?;
                 return Ok(finished);
@@ -732,18 +741,20 @@ fn services_for(services: &[ControlService], mode: Mode) -> Vec<ControlService> 
     found
 }
 
-/// The user's settings, and those of the app where the user has none.
-fn merge(user: Manual, app: Controls) -> Manual {
-    // Over D-Bus, one manual value freezes the other, also for apps.
-    let frozen = user.exposure_us.is_some() || user.gain.is_some();
-    let (exposure_us, gain) = if frozen { (user.exposure_us, user.gain) } else { (app.exposure_us, app.gain) };
+/// The user's settings, and those of the app where the user has none. `halves`: a control service
+/// can see to the time while the gain is by hand, and the other way round.
+fn merge(user: Manual, app: Controls, halves: bool) -> Manual {
+    let by_user = user.exposure_us.is_some() || user.gain.is_some();
+    let (exposure_us, gain) = if by_user { (user.exposure_us, user.gain) } else { (app.exposure_us, app.gain) };
+    // Over D-Bus, one manual value freezes the other without such a service, also for apps.
+    let locks = if by_user { [!halves; 2] } else { [app.lock_time, app.lock_gain] };
     let compensation = Some(user.exposure_compensation).filter(|v| *v != 0.0);
     Manual {
         exposure_us,
         gain,
         exposure_compensation: compensation.unwrap_or(app.exposure_compensation),
-        lock_time: frozen || app.lock_time,
-        lock_gain: frozen || app.lock_gain,
+        lock_time: locks[0],
+        lock_gain: locks[1],
         spot: app.window.is_some(),
         focus_once: app.focus_once,
         ..user
@@ -874,6 +885,7 @@ fn all_pixels_size(area: (u32, u32)) -> (u32, u32) {
 fn all_pixels(job: &Job, backend: &mut CamssBackend, faces: Vec<Part>) -> io::Result<Raw> {
     let size = all_pixels_size(job.area);
     let mut ready = ready(backend, job, StreamUse::Preview { min_size: size }, true)?;
+    ready.control.allow(PHOTO_US.into());
     ready.expose_like_viewfinder(job);
     ready.write(backend)?;
     let Ready { config, range, control, .. } = ready;
@@ -888,7 +900,8 @@ fn all_pixels(job: &Job, backend: &mut CamssBackend, faces: Vec<Part>) -> io::Re
     }
     job.check()?;
     backend.start().map_err(io::Error::other)?;
-    let deadline = Instant::now() + STALLED;
+    // The sensor may drop one.
+    let deadline = Instant::now() + STALLED + 2 * Duration::from_nanos(control.longest_frame_ns() as u64);
     let frame = loop {
         job.check()?;
         match backend.handle_frame_done().map_err(io::Error::other)? {
@@ -956,9 +969,8 @@ impl Ready {
     fn expose_like_viewfinder(&mut self, job: &Job) {
         // The session ends here at the latest.
         let Some(mut last) = session::take(&job.kept) else { return };
-        match last.photo(self.range.line_ns) {
-            Ok(exposure) => self.control.follow(exposure),
-            Err(e) => eprintln!("{}: the control service has no exposure for a photo: {e}", job.camera.id),
+        if let Err(e) = last.photo(self.range.line_ns, &mut self.control) {
+            eprintln!("{}: the control service has no exposure for a photo: {e}", job.camera.id);
         }
     }
 
@@ -1001,6 +1013,10 @@ fn ready(backend: &mut CamssBackend, job: &Job, stream: StreamUse, filtered: boo
         control.avoid_bands(hz);
     }
     control.set_manual(job.manual);
+    // A recording keeps its frame rate.
+    if !records(mode) {
+        control.allow(BY_HAND_US);
+    }
     let digital_gain = state.digital_gain.map(|g| g.default);
     Ok(Ready { config, raw, range, control, digital_gain })
 }
@@ -1113,7 +1129,7 @@ fn sensor_range(config: &StreamConfig, state: &SensorState) -> Option<SensorRang
         exposure_step: state.exposure_lines.step,
         vblank_step: state.vblank.step,
         gain_step: state.analogue_gain.step,
-        digital_gain: state.digital_gain.map(|g| g.default),
+        digital_gain: state.digital_gain.filter(|g| g.default > 0).map(|g| (g.default, g.max)),
         focus: state.focus.map(|f| (f.min, f.max, f.default)),
     })
 }
@@ -1275,6 +1291,12 @@ impl<C, I> Running<C, I> {
     fn faces(&self) -> Vec<Part> {
         let session = self.parts.as_ref().and_then(|p| p.session.as_ref());
         session.map_or(vec![], |s| s.faces().to_vec())
+    }
+
+    /// How long the sensor may be silent. A photo by hand can take ten seconds.
+    fn patience(&self) -> Duration {
+        let longest = self.parts.as_ref().map_or(0.0, |p| p.started.control.longest_frame_ns());
+        STALLED + Duration::from_nanos(longest as u64)
     }
 
     /// Change the control loop, unless capture still starts and has none.
@@ -1711,12 +1733,15 @@ mod tests {
     #[test]
     fn the_user_wins_over_apps() {
         let app = Controls { gain: Some(8.0), lock_gain: true, exposure_compensation: 1.0, ..Default::default() };
-        let one_axis = merge(Manual::default(), app);
+        let one_axis = merge(Manual::default(), app, false);
         assert_eq!((one_axis.gain, one_axis.lock_gain, one_axis.lock_time), (Some(8.0), true, false));
         let user = Manual { exposure_us: Some(5000), ..Default::default() };
-        let frozen = merge(user, app);
+        let frozen = merge(user, app, false);
         assert_eq!((frozen.exposure_us, frozen.gain), (Some(5000), None));
         assert!(frozen.lock_time && frozen.lock_gain);
+        // A service can see to the gain.
+        let half = merge(user, app, true);
+        assert_eq!((half.exposure_us, half.gain, half.lock_time, half.lock_gain), (Some(5000), None, false, false));
     }
 
     #[test]
@@ -2298,11 +2323,17 @@ mod tests {
         heard: Arc<Mutex<Vec<(u32, u32)>>>,
     ) {
         let mut hello = greeting();
-        hello[20] = 2 | 4;
+        hello[20] = 2 | 4 | 8;
         client.write_all(&hello).unwrap();
         let (mut at, mut name) = (None, [0; 4]);
         while client.read_exact(&mut name).is_ok() {
-            let mut rest = vec![0; if &name == b"A3Q3" { 24 + 8 } else { [24, 4][usize::from(&name == b"A3P1")] }];
+            let length = match &name {
+                b"A3Q3" => 24 + 8,
+                b"A3P1" => 4,
+                b"A3X1" => 16,
+                _ => 24,
+            };
+            let mut rest = vec![0; length];
             client.read_exact(&mut rest).unwrap();
             let first = Fields(&rest).long(0);
             if &name == b"A3P1" {
@@ -2386,7 +2417,7 @@ mod tests {
                 exposure_step: 1,
                 vblank_step: 1,
                 gain_step: 1,
-                digital_gain: Some(256),
+                digital_gain: Some((256, 4095)),
                 focus: Some((187, 759, 251)),
             };
             let tuning = Tuning::parse(include_str!("../../../data/tuning/samsung,s5kgw1p.toml")).unwrap();
@@ -2515,6 +2546,40 @@ mod tests {
             assert!(!s.series(last) && !s.r.photos.busy());
             assert_eq!(parts(&mut s.r).started.control.applied(last).exposure_lines, 1000);
             assert_eq!(s.light(), (0, 0));
+        }
+    }
+
+    #[test]
+    fn a_long_photo_by_hand_is_one_frame_and_the_stream_waits_for_it() {
+        // A service with an exposure of 9.5 ms, first with the time alone by hand and then with both.
+        for (gain, wanted) in [(None, 1.0), (Some(3.0), 3.0)] {
+            let mut s = Stage::new(&format!("long{wanted}"), &[(0, 0)], None, 2);
+            let control = &mut parts(&mut s.r).started.control;
+            control.allow(BY_HAND_US);
+            control.set_manual(Manual { exposure_us: Some(500_000), gain, ..Default::default() });
+            (0..8).for_each(|_| s.frame(1));
+            let lines = |s: &mut Stage, n: u32| parts(&mut s.r).started.control.processing(n).exposure.lines;
+            assert_eq!(lines(&mut s, 7), 10_547, "0.1 s");
+            assert!(s.r.patience() < STALLED + Duration::from_millis(101));
+            let (tx, rx) = mpsc::channel();
+            s.r.photos.ask(Box::new(move |photo| drop(tx.send(photo))), false, vec![]);
+            s.photo = rx;
+            let (mut long, mut waits) = (vec![], Duration::ZERO);
+            while s.r.photos.busy() {
+                let n = s.frame;
+                assert!(n < 20, "no photo");
+                s.frame(1);
+                waits = waits.max(s.r.patience());
+                if s.series(n) {
+                    let used = parts(&mut s.r).started.control.processing(n);
+                    long.push((used.exposure.lines, (used.exposure.gain * 10.0).round() / 10.0));
+                }
+            }
+            assert_eq!(long, [(52_737, wanted)]);
+            assert!(s.photo.try_recv().is_ok() && waits > STALLED + Duration::from_millis(500), "{waits:?}");
+            let next = s.frame;
+            s.frame(1);
+            assert_eq!((s.series(next), lines(&mut s, next)), (false, 10_547));
         }
     }
 

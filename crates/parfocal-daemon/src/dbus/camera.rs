@@ -1,5 +1,5 @@
 use super::{Command, Requests};
-use crate::{flash::usable, photos::name_of, pw, CameraDescription, Part, Status};
+use crate::{flash::usable, photos::name_of, pw, stream::PHOTO_US, CameraDescription, Part, Status};
 use parfocal_3a::Manual;
 use parfocal_discovery::Facing;
 use std::{borrow::Cow, collections::HashMap};
@@ -201,8 +201,8 @@ impl Camera {
 
     #[zbus(property)]
     fn set_manual_exposure_time(&mut self, us: u32) -> fdo::Result<()> {
-        if us > 66_667 {
-            return Err(InvalidArgs("expected 0 (auto) or 1 to 66667 microseconds".into()));
+        if us > PHOTO_US {
+            return Err(InvalidArgs("expected 0 (auto) or 1 to 10000000 microseconds".into()));
         }
         self.apply(Manual { exposure_us: (us != 0).then_some(us), ..self.manual })
     }
@@ -340,13 +340,13 @@ mod tests {
         assert!(camera.set_manual_gain(0.5).is_err());
         assert!(camera.set_exposure_compensation(3.1).is_err());
         assert!(camera.set_manual_white_balance(&(0.0, 0.0, 1.0).into()).is_err());
-        assert!(camera.set_manual_exposure_time(66_668).is_err());
+        assert!(camera.set_manual_exposure_time(PHOTO_US + 1).is_err());
         assert!(camera.set_manual_focus_position(-2).is_err());
         assert!(camera.set_manual_focus_position(65536).is_err());
         assert_eq!(camera.manual, Manual::default());
         assert!(rx.try_recv().is_err());
 
-        camera.set_manual_exposure_time(66_667).unwrap();
+        camera.set_manual_exposure_time(PHOTO_US).unwrap();
         camera.set_manual_gain(256.0).unwrap();
         camera.set_exposure_compensation(-3.0).unwrap();
         camera.set_manual_white_balance(&(0.1, 1.0, 8.0).into()).unwrap();
@@ -354,7 +354,7 @@ mod tests {
         assert_eq!(
             camera.manual,
             Manual {
-                exposure_us: Some(66_667),
+                exposure_us: Some(PHOTO_US),
                 gain: Some(256.0),
                 exposure_compensation: -3.0,
                 white_balance: Some([0.1, 1.0, 8.0]),

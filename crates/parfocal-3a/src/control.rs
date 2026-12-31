@@ -1,6 +1,6 @@
 use crate::{
-    AutoFocus, AutoWhiteBalance, ContrastFocus, Decision, Exposure, ExposureLimits, FocusState, FrameStats, GainModel,
-    GreyWorld, Light, MeanLumaExposure, Tuning,
+    light_index, AutoFocus, AutoWhiteBalance, ContrastFocus, Decision, Exposure, ExposureLimits, FocusState,
+    FrameStats, GainModel, GreyWorld, Light, MeanLumaExposure, Tuning,
 };
 use std::collections::VecDeque;
 
@@ -17,8 +17,8 @@ pub struct SensorRange {
     pub vblank_step: i32,
     pub gain_code: (i32, i32),
     pub gain_step: i32,
-    /// The code for no digital gain, if the sensor has that.
-    pub digital_gain: Option<i32>,
+    /// The codes for no digital gain and for the most, if the sensor has that.
+    pub digital_gain: Option<(i32, i32)>,
     /// Lowest, highest and default lens position. `None` means fixed focus. It is only
     /// used together with the calibrated range in the tuning file.
     pub focus: Option<(i32, i32, i32)>,
@@ -126,6 +126,10 @@ pub struct ControlLoop {
     /// Exposures for the next frames, and the one that is written now.
     series: VecDeque<(u8, Decision)>,
     special: Option<(u8, Decision)>,
+    /// The service outside decides one half of the exposure while the other is held.
+    halves: bool,
+    /// So many lines are the longest exposure by hand.
+    most_lines: i32,
     /// A service outside moves the lens.
     guided: Option<FocusState>,
     /// Where the lens was sent last, and when, in frames from the start of frame 0.
@@ -158,6 +162,8 @@ impl ControlLoop {
     const LENS_DELAY: u32 = 2;
     /// What a write usually takes.
     const WRITE_NS: f64 = 1e6;
+    /// The most gain that makes up for time.
+    const HIGHEST_GAIN: f32 = 256.0;
 
     /// `frame_ns` is the usual and the longest frame time. In the dark the frame rate
     /// drops from one to the other. `start` comes from an earlier stream.
@@ -247,6 +253,8 @@ impl ControlLoop {
             series: VecDeque::new(),
             special: None,
             decision: None,
+            halves: false,
+            most_lines: limits.max_lines as i32,
             guided: None,
             lens: None,
         };
@@ -261,6 +269,24 @@ impl ControlLoop {
         self.exposure.avoid_bands(mains_hz, self.range.line_ns);
         self.want = self.exposure.split(self.want.total());
         self.start_over();
+    }
+
+    /// By hand, a frame can be exposed for this long if the sensor can do it. Automatic exposure keeps its limits.
+    /// A decision from outside has to be there, our own control does not make use of it.
+    pub fn allow(&mut self, exposure_us: f64) {
+        self.most_lines = self.lines(exposure_us).max(self.exposure.limits().max_lines as i32);
+        if self.requested.is_none() {
+            self.start_over();
+        }
+    }
+
+    /// Whether the service outside sees to the time while the gain is held, and the other way round.
+    pub fn share(&mut self, halves: bool) {
+        self.halves = halves;
+    }
+
+    pub fn shares(&self) -> bool {
+        self.halves
     }
 
     fn limits(range: &SensorRange, frame_ns: (f64, f64), gain: (f32, f32)) -> Option<ExposureLimits> {
@@ -305,30 +331,55 @@ impl ControlLoop {
     }
 
     /// Take exposure and white balance from a service outside instead of deciding them here.
-    /// A decision before `initial` is in force from the start. Manual values still win.
-    pub fn follow(&mut self, decision: Decision) {
+    /// A decision before `initial` is in force from the start. Manual values still win. Returns
+    /// what becomes of it with them.
+    pub fn follow(&mut self, decision: Decision) -> Decision {
         // Our own control can take over from here at any time.
         self.white_balance.gains = Some(decision.white_balance);
         self.whole = true;
         self.steady = if decision.settled { self.steady.saturating_add(1) } else { 0 };
-        if self.manual_exposure() {
+        let held = self.held();
+        if held.0.is_some() && held.1.is_some() {
+            // It cannot know what the frame was exposed with, so it takes the light for another one.
+            let used = self.processing(decision.sequence);
+            let light = |lines: u32, gain: f32| light_index(f64::from(lines) * self.range.line_ns, gain.into()) as f32;
+            let mut corrected = decision;
+            corrected.light.lux += light(used.exposure.lines, used.exposure.gain * used.digital_gain)
+                - light(decision.exposure_lines, decision.gain * decision.isp_gain);
+            // With our exposure, because that is where automatic exposure goes on.
+            let decision = self.by_hand(corrected).unwrap_or(corrected);
             self.decision = Some(decision);
-            return;
+            if self.requested.is_none() {
+                self.start_over();
+            }
+            return decision;
         }
+        if held != (None, None) && !self.halves {
+            self.decision = Some(decision);
+            return decision;
+        }
+        let decision = self.by_hand(decision).unwrap_or(decision);
         let gain = decision.gain * decision.isp_gain;
-        self.want = self.exposure.limits().nearest(Exposure { lines: decision.exposure_lines, gain });
+        let want = self.exposure.limits().nearest(Exposure { lines: decision.exposure_lines, gain });
+        // What is held stays as it was asked for, and does not follow the service's rounding.
+        self.want = Exposure {
+            lines: held.0.map_or(want.lines, |_| self.want.lines),
+            gain: held.1.map_or(want.gain, |_| self.want.gain),
+        };
         if self.requested.is_none() {
             self.decision = Some(decision);
             self.start_over();
         } else {
             self.coming.push_back(decision);
         }
+        decision
     }
 
     /// The service is gone. Our own control goes on from its last values.
     pub fn unfollow(&mut self) {
         self.coming.clear();
         self.decision = None;
+        self.halves = false;
     }
 
     /// Lowest, highest and default position of the lens. `None` means fixed focus.
@@ -355,16 +406,87 @@ impl ControlLoop {
         }
     }
 
-    /// The user or an app chose the exposure, or a part of it.
-    fn manual_exposure(&self) -> bool {
+    /// The time in microseconds and the gain that the user or an app chose. A lock of both is not
+    /// meant, because whoever decides the exposure sees to that.
+    pub fn held(&self) -> (Option<f64>, Option<f32>) {
         let m = &self.manual;
-        m.exposure_us.is_some() || m.gain.is_some() || m.lock_time != m.lock_gain
+        if m.exposure_us.is_none() && m.gain.is_none() && m.lock_time == m.lock_gain {
+            return (None, None);
+        }
+        let now = f64::from(self.want.lines) * self.range.line_ns / 1000.0;
+        let time = m.exposure_us.map(f64::from).or(m.lock_time.then_some(now));
+        (time, m.gain.or(m.lock_gain.then_some(self.want.gain)))
+    }
+
+    /// The longest time by hand for the frames of this stream, in microseconds.
+    pub fn longest_us(&self) -> f64 {
+        f64::from(self.most_lines) * self.range.line_ns / 1000.0
     }
 
     /// The decision to carry out.
     fn outside(&self) -> Option<Decision> {
-        let usual = self.decision.filter(|_| !self.manual_exposure());
-        self.special.map(|(_, decision)| decision).or(usual)
+        let usual = || self.decision.and_then(|d| self.by_hand(d));
+        self.special.map(|(_, decision)| decision).or_else(usual)
+    }
+
+    /// The decision with what is held. A longer time than the stream can have becomes gain. `None` if our own
+    /// control has to do it.
+    fn by_hand(&self, d: Decision) -> Option<Decision> {
+        let (longest, over) = (self.longest_us(), d.exposure_lines as i32 > self.most_lines);
+        match self.held() {
+            (None, None) => Some(d),
+            (Some(us), Some(gain)) if us > longest => {
+                let gain = (f64::from(gain) * us / longest) as f32;
+                Some(self.filled(d, longest, gain.min(Self::HIGHEST_GAIN)))
+            }
+            (Some(us), Some(gain)) => Some(self.filled(d, us, gain)),
+            _ if !self.halves => None,
+            // One from before the service knew the time. Its own clock and steps make a small difference.
+            (Some(us), None)
+                if over
+                    || self.lines(us.min(longest)).abs_diff(d.exposure_lines as i32) > 2 + d.exposure_lines / 100 =>
+            {
+                Some(self.stretched(d, us.min(longest)))
+            }
+            _ if over => Some(self.filled(d, longest, d.gain * d.isp_gain)),
+            _ => Some(d),
+        }
+    }
+
+    /// The exposure of a photo, if it has to be longer than that of any frame of the stream.
+    pub fn long(&self) -> Option<Decision> {
+        let (us, gain) = self.held();
+        let (us, d) = (us.filter(|us| self.lines(*us) > self.most_lines)?, self.decision?);
+        match gain {
+            Some(gain) => Some(self.filled(d, us, gain)),
+            None => self.halves.then(|| self.stretched(d, us)),
+        }
+    }
+
+    /// In microseconds.
+    fn time(&self, d: &Decision) -> f64 {
+        f64::from(d.exposure_lines) * self.range.line_ns / 1000.0
+    }
+
+    /// As much light in another time.
+    fn stretched(&self, d: Decision, exposure_us: f64) -> Decision {
+        let gain = f64::from(d.gain * d.isp_gain) * self.time(&d) / exposure_us;
+        let mut new = self.filled(d, exposure_us, gain as f32);
+        // The service has its own idea of the noise at a gain.
+        new.light.gain = (d.light.gain * new.light.gain / (d.gain * d.isp_gain)).max(1.0);
+        new
+    }
+
+    /// Like `exposed`, and the image processor adds what is beyond the sensor.
+    fn filled(&self, base: Decision, exposure_us: f64, gain: f32) -> Decision {
+        let mut d = self.exposed(base, exposure_us, gain);
+        let rest = gain / d.gain;
+        // Less than that is only the sensor's steps.
+        if rest > 1.02 {
+            d.isp_gain = rest.min(Self::DIGITAL_GAIN);
+        }
+        d.light.gain = d.gain * d.isp_gain;
+        d
     }
 
     /// Take the next frames with these exposures, one each, and go on as before after them.
@@ -374,24 +496,38 @@ impl ControlLoop {
         self.series = exposures.into_iter().collect();
     }
 
-    /// A decision for frames with this exposure and otherwise like `base`, as near as the sensor can.
-    pub fn exposed(&self, base: Decision, exposure_us: f64, gain: f32) -> Decision {
+    /// This time in lines, as near as the sensor can.
+    fn lines(&self, exposure_us: f64) -> i32 {
         let r = &self.range;
         let most = (i64::from(r.height) + i64::from(r.vblank.1)) as i32 - r.exposure_margin;
         let wanted = (exposure_us * 1000.0 / r.line_ns).round() as i32;
-        let lines = self.stepped(wanted.clamp(r.min_exposure_lines, most));
-        let blank = (self.exposure.limits().fast_lines as i32).max(lines) + r.exposure_margin - r.height as i32;
+        self.stepped(wanted.clamp(r.min_exposure_lines, most))
+    }
+
+    /// A decision for frames with this exposure and otherwise like `base`, as near as the sensor can.
+    pub fn exposed(&self, base: Decision, exposure_us: f64, gain: f32) -> Decision {
+        let (r, lines) = (&self.range, self.lines(exposure_us));
+        // A sensor that counts to 65535 divides longer frames by a power of two, but not its margin.
+        let margin = r.exposure_margin * (1 + 2 * (lines >> 16));
+        let blank = (self.exposure.limits().fast_lines as i32).max(lines) + margin - r.height as i32;
         let vblank = (blank + (r.vblank.0 - blank).rem_euclid(r.vblank_step)).min(r.vblank.1);
         let (min, max) = r.gain_code;
         let steps = ((self.model.raw_code(gain) - f64::from(min)) / f64::from(r.gain_step)).round() as i32;
         let gain_code = (min + steps * r.gain_step).clamp(min, max);
+        let analogue = self.model.gain(gain_code);
+        // After the last analogue one, which the steps may not reach
+        let missing = if gain_code + r.gain_step > max { (gain / analogue).max(1.0) } else { 1.0 };
+        let (digital_code, digital) = r.digital_gain.map_or((0, 1.0), |(none, most)| {
+            let code = ((none as f32 * missing).round() as i32).clamp(none, most);
+            (code, code as f32 / none as f32)
+        });
         Decision {
             frame_lines: (r.height as i32 + vblank) as u32,
             exposure_lines: lines as u32,
             gain_code: gain_code as u32,
-            digital_gain_code: r.digital_gain.unwrap_or_default() as u32,
+            digital_gain_code: digital_code as u32,
             exposure_ns: (f64::from(lines) * r.line_ns) as u64,
-            gain: self.model.gain(gain_code),
+            gain: analogue * digital,
             isp_gain: 1.0,
             predictive: 1.0,
             ..base
@@ -500,7 +636,8 @@ impl ControlLoop {
             let last = f64::from(max.abs_diff(min) / r.gain_step as u32);
             (f64::from(min) + steps.clamp(0.0, last) * step) as i32
         };
-        Settings { vblank, exposure_lines: lines, gain_code, digital_gain: r.digital_gain, focus: self.want_focus }
+        let digital_gain = r.digital_gain.map(|(none, _)| none);
+        Settings { vblank, exposure_lines: lines, gain_code, digital_gain, focus: self.want_focus }
     }
 
     /// Call after writing `initial` or `frame_done`, with the values the driver accepted. The
@@ -531,6 +668,12 @@ impl ControlLoop {
     pub fn frame_ns(&self, sequence: u32) -> f64 {
         // The length of a frame changes one frame before the exposure.
         let blank = self.visible(sequence, self.delays.0 - 1).settings.vblank;
+        (f64::from(self.range.height) + f64::from(blank)) * self.range.line_ns
+    }
+
+    /// The longest frame that can be on its way, in nanoseconds.
+    pub fn longest_frame_ns(&self) -> f64 {
+        let blank = self.written.iter().map(|w| w.settings.vblank).max().unwrap_or(0);
         (f64::from(self.range.height) + f64::from(blank)) * self.range.line_ns
     }
 
@@ -1256,8 +1399,12 @@ mod tests {
                 // The first one is late, all others come before the next frame.
                 match n {
                     0 => {}
-                    6 => (1..6).for_each(|s| control.follow(decision(s, 1000 + s))),
-                    _ if n > 6 => control.follow(decision(n - 1, 1000 + n - 1)),
+                    6 => (1..6).for_each(|s| {
+                        control.follow(decision(s, 1000 + s));
+                    }),
+                    _ if n > 6 => {
+                        control.follow(decision(n - 1, 1000 + n - 1));
+                    }
                     _ => {}
                 }
                 if let Some(next) = control.frame_done(n, 0.0) {
@@ -1308,6 +1455,122 @@ mod tests {
         let longest = control.exposed(base, 1e9, 1e6);
         assert_eq!(longest.frame_lines, RANGE.height + RANGE.vblank.1 as u32);
         assert_eq!(longest.gain_code, RANGE.gain_code.1 as u32);
+    }
+
+    /// Samsung's main sensor with a driver for ten seconds, and a service that chose 1000 lines at a gain of 3.
+    fn by_hand(halves: bool, time: Option<u32>, gain: Option<f32>) -> ControlLoop {
+        let range = SensorRange {
+            height: 3468,
+            line_ns: 9481.0,
+            exposure_margin: 4,
+            vblank: (44, 2_093_652),
+            gain_code: (32, 1024),
+            digital_gain: Some((256, 4095)),
+            ..RANGE
+        };
+        let gain_model = GainModel { m0: 1, c0: 0, m1: 0, c1: 32 };
+        let mut control =
+            ControlLoop::new(range, Some(&Tuning { gain: gain_model, ..tuning(2, 2) }), FRAME_NS, None).unwrap();
+        control.allow(100_000.0);
+        control.share(halves);
+        control.set_manual(Manual { exposure_us: time, gain, ..Default::default() });
+        control.follow(decision(0, 1000));
+        control
+    }
+
+    /// Time in milliseconds, the sensor's gain and what the image processor adds.
+    fn shown(control: &ControlLoop) -> (f64, f32, f32) {
+        let used = control.processing(0);
+        ((f64::from(used.exposure.lines) * 0.09481).round() / 10.0, used.exposure.gain, used.digital_gain)
+    }
+
+    #[test]
+    fn both_by_hand_keep_the_light_that_a_service_measures() {
+        let control = by_hand(false, Some(20_000), Some(121.5));
+        let (time, gain, rest) = shown(&control);
+        assert_eq!((time, rest), (20.0, 1.0));
+        // The analogue gain ends at 32.
+        let codes = control.initial();
+        assert!((gain - 121.5).abs() < 0.1 && (codes.gain_code, codes.digital_gain) == (1024, Some(972)), "{codes:?}");
+        let light = control.processing(0).light.unwrap();
+        assert_eq!((light.gain, light.temperature_k), (gain, 4000.0));
+        // The service took 1000 lines at a gain of 3 for the exposure of this brightness.
+        let more = 23.45 * (20.0f32 * 121.5 / (9.481 * 3.0)).log2();
+        assert!((light.lux - 250.0 - more).abs() < 0.2, "{light:?}");
+        // A gain that the steps of the sensor reach needs nothing else.
+        assert_eq!(by_hand(false, Some(20_000), Some(7.59)).initial().digital_gain, Some(256));
+        // Automatic exposure goes on from there.
+        let mut control = control;
+        control.set_manual(Manual::default());
+        assert_eq!(shown(&control).0, 20.0);
+    }
+
+    #[test]
+    fn a_service_sees_to_the_other_half() {
+        // It knows of neither yet, so the brightness is right already.
+        let control = by_hand(true, Some(4741), None);
+        let (time, gain, _) = shown(&control);
+        assert!(time == 4.7 && (gain - 6.0).abs() < 0.05, "{time} {gain}");
+        assert_eq!(control.held(), (Some(4741.0), None));
+        let mut control = by_hand(true, None, Some(2.0));
+        assert_eq!(shown(&control), (9.5, 2.0, 1.5));
+        control.follow(Decision { gain_code: 64, gain: 2.0, isp_gain: 1.0, ..decision(1, 1500) });
+        assert_eq!((shown(&control), control.held()), ((14.2, 2.0, 1.0), (None, Some(2.0))));
+        // A time that comes back a little longer is not another one, and does not move the one that is held.
+        control.set_manual(Manual { lock_time: true, ..Default::default() });
+        let before = control.held();
+        control.follow(Decision { gain: 4.0, isp_gain: 1.0, ..decision(2, 1502) });
+        assert_eq!((control.held(), shown(&control).1), (before, 4.0));
+        // Nothing is longer than the stream allows: what is missing becomes gain, unless that is held.
+        for (time, gain, most) in [(Some(100_000), None, 4.0), (None, Some(2.0), 2.0)] {
+            let mut control = by_hand(true, time, gain);
+            control.follow(Decision { frame_lines: 13_000, gain: 2.0, isp_gain: 1.0, ..decision(1, 12_000) });
+            let (time, gain, rest) = shown(&control);
+            assert!(time == 100.0 && gain * rest <= most && gain * rest >= 2.0, "{time} {gain} {rest}");
+            assert!(control.initial().vblank < 10_548 + 5 - 3468, "{:?}", control.initial());
+        }
+        // Without such a service, this is up to our own control.
+        assert!(by_hand(false, Some(4741), None).processing(0).light.is_none());
+    }
+
+    #[test]
+    fn only_a_photo_is_exposed_for_longer_than_the_stream_can_be() {
+        for (halves, gain) in [(false, Some(1.9)), (true, None)] {
+            let control = by_hand(halves, Some(500_000), gain);
+            let long = control.long().unwrap();
+            let (time, view, rest) = shown(&control);
+            let photo = f64::from(long.exposure_lines) * 9481.0 / 1e6;
+            assert!(time == 100.0 && (photo - 500.0).abs() < 0.01, "{time} {photo}");
+            assert!(long.frame_lines >= long.exposure_lines + 4);
+            // Less than no gain is not possible.
+            let wanted = gain.unwrap_or(1.0);
+            assert!((long.gain - wanted).abs() < 0.02 && long.isp_gain == 1.0, "{long:?}");
+            assert!(long.light.gain >= 1.0, "tuning has nothing for less: {long:?}");
+            let light = gain.map_or(9.481 * 3.0, |gain| 500.0 * gain);
+            assert!((view * rest * 100.0 / light - 1.0).abs() < 0.02 || view == 1.0, "{view} {rest}");
+        }
+        // Ten seconds at the highest gain are too much for any stream.
+        let control = by_hand(false, Some(10_000_000), Some(121.5));
+        let (time, gain, rest) = shown(&control);
+        assert!(time == 100.0 && (gain * rest - ControlLoop::HIGHEST_GAIN).abs() < 0.1, "{gain} {rest}");
+        let long = control.long().unwrap();
+        assert_eq!(long.exposure_lines, (1e10 / 9481.0f64).round() as u32);
+        assert!(long.frame_lines / 32 - 4 >= long.exposure_lines / 32, "{long:?}");
+        assert!(by_hand(true, Some(100_000), None).long().is_none());
+        // Without a service nobody knows the light for one.
+        let mut control = by_hand(false, Some(500_000), Some(2.0));
+        control.unfollow();
+        let settings = control.initial();
+        assert!(control.long().is_none() && f64::from(settings.exposure_lines) * 9481.0 < FRAME_NS.1, "{settings:?}");
+        // Automatic exposure keeps its limits, whatever the driver can do.
+        control.set_manual(Manual::default());
+        for sequence in 0..60 {
+            control.frame_done(sequence, 0.0);
+            control.measured(&stats(sequence, 0), &control.processing(sequence));
+        }
+        let night = control.initial();
+        assert!(f64::from(night.exposure_lines) * 9481.0 < FRAME_NS.1, "{night:?}");
+        assert!(f64::from(night.vblank + 3468) * 9481.0 < FRAME_NS.1 + 2e4, "{night:?}");
     }
 
     #[test]
