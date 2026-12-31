@@ -245,14 +245,7 @@ impl Profiles {
             .modules
             .iter()
             .filter_map(|m| {
-                let sensor_rank = match node {
-                    Some(node) => position(&node.compatible, &m.sensor)?,
-                    None => {
-                        // ACPI sensor entities start with the driver name.
-                        let driver = sensor?.name.split_whitespace().next()?;
-                        (m.sensor.split_once(',')?.1 == driver).then_some(0)?
-                    }
-                };
+                let sensor_rank = position(&node?.compatible, &m.sensor)?;
                 let (tier, rank) = match (&m.board, &m.soc, &m.family) {
                     (Some(b), ..) => (Tier::Board, position(board, b)?),
                     (_, Some(s), _) => (Tier::Soc, position(&soc, s)?),

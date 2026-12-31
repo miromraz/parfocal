@@ -24,9 +24,6 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
-pub use CaptureBackend as CamssBackend;
-pub use CaptureDevice as CamssDevice;
-
 /// Shared by every camera on the device. Reserved against other programs, including libcamera.
 #[derive(Debug)]
 pub struct CaptureDevice {

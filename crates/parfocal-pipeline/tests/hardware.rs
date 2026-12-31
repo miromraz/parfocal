@@ -3,7 +3,7 @@
 
 use parfocal_discovery::{Camera, MediaGraph, Roots};
 use parfocal_pipeline::{
-    camss::{sizes, CamssBackend, CamssDevice},
+    camss::sizes, CaptureBackend, CaptureDevice,
     choice::{Choice, Plan, Scene, Wish},
     developer::{Developer, Kind},
     Error, FrameControls, HardwareIspBackend, IspSettings, PipelineBackend, StreamUse,
@@ -41,8 +41,8 @@ fn camss() -> (PathBuf, MediaDevice, MediaGraph) {
 fn cameras_stream_at_the_same_time() {
     let (path, media, graph) = camss();
     let before = enabled(&media);
-    let device = CamssDevice::open(&path).unwrap();
-    assert!(matches!(CamssDevice::open(&path), Err(Error::Busy(_))), "a second owner got the device");
+    let device = CaptureDevice::open(&path).unwrap();
+    assert!(matches!(CaptureDevice::open(&path), Err(Error::Busy(_))), "a second owner got the device");
 
     let mut waiting = graph.cameras();
     while !waiting.is_empty() {
@@ -50,7 +50,7 @@ fn cameras_stream_at_the_same_time() {
         let mut running = vec![];
         let mut refused = vec![];
         for camera in waiting {
-            let mut backend = CamssBackend::new(device.clone());
+            let mut backend = CaptureBackend::new(device.clone());
             assert!(backend.match_topology(&graph, &camera));
             match backend.configure_streams(&graph, &camera, StreamUse::Preview { min_size: (1280, 720) }) {
                 Ok(config) => {
@@ -99,8 +99,8 @@ fn cameras_stream_at_the_same_time() {
 #[ignore = "needs a phone with an extended Qualcomm CAMSS driver"]
 fn raw_frames_beside_the_pictures() {
     let (path, _, graph) = camss();
-    let device = CamssDevice::open(&path).unwrap();
-    let mut backend = CamssBackend::new(device);
+    let device = CaptureDevice::open(&path).unwrap();
+    let mut backend = CaptureBackend::new(device);
     backend.keep_raw(6);
     for camera in graph.cameras().iter().flat_map(|c| [c, c]) {
         let config = backend.configure_streams(&graph, camera, StreamUse::Processed { size: (1440, 1080) }).unwrap();
@@ -215,7 +215,7 @@ fn clipped(buffer: &DmaBuf, format: &PixelFormat) -> f64 {
 fn photos_from_raw_frames() {
     let tuning = std::env::var("PARFOCAL_TUNING").expect("PARFOCAL_TUNING is not set");
     let (path, _, graph) = camss();
-    let device = CamssDevice::open(&path).unwrap();
+    let device = CaptureDevice::open(&path).unwrap();
     let mut wrong = vec![];
     for (size, name) in TUNING {
         let has = |camera: &&Camera| sizes(&graph, camera).unwrap().contains(&size);
@@ -223,7 +223,7 @@ fn photos_from_raw_frames() {
             println!("{name}: no such camera");
             continue;
         };
-        let mut backend = CamssBackend::new(device.clone());
+        let mut backend = CaptureBackend::new(device.clone());
         let config =
             backend.configure_streams(&graph, &camera, StreamUse::Still { max_pixels: size.0 * size.1 }).unwrap();
         let format = config.format;
