@@ -2,7 +2,7 @@
 //! directory with the profiles from PARFOCAL_DATA. With PARFOCAL_OUT it saves the last
 //! picture of each camera there as raw NV12. With PARFOCAL_GPU the hardware image processor
 //! stays unused, with PARFOCAL_OWN_CONTROL the control services, and PARFOCAL_TRACE prints the brightness of every picture. PARFOCAL_SIZE is
-//! `WIDTHxHEIGHT` or `photo` for the largest.
+//! `WIDTHxHEIGHT` or `photo` for the largest, and PARFOCAL_FPS a rate above 30.
 
 use parfocal_3a::Tuning;
 use parfocal_daemon::{
@@ -98,15 +98,19 @@ fn finished_pictures() {
     let frames: u32 = std::env::var("PARFOCAL_FRAMES").map_or(75, |n| n.parse().unwrap());
     let only = std::env::var("PARFOCAL_CAMERA").ok();
     let trace = std::env::var_os("PARFOCAL_TRACE").is_some();
+    let fps = std::env::var("PARFOCAL_FPS").map_or(30, |n| n.parse().unwrap());
     for (name, mut camera, sizes) in cameras() {
         if only.as_ref().is_some_and(|only| *only != name) {
             continue;
         }
-        let modes = output_modes(&sizes);
+        let mut modes = output_modes(&sizes);
+        modes.extend(camera.stock.output_modes(&sizes, &camera.services, false));
         let size = |m: &&Mode| (m.format.width, m.format.height);
         let mode = match wanted.as_str() {
             "photo" => modes.iter().step_by(3).max_by_key(size),
-            _ => modes.iter().find(|m| wanted == format!("{}x{}", m.format.width, m.format.height)),
+            _ => modes.iter().find(|m| {
+                wanted == format!("{}x{}", m.format.width, m.format.height) && (fps <= 30 || m.fps == (fps, 1))
+            }),
         };
         let mode = *mode.unwrap();
         for round in 0..2 {
