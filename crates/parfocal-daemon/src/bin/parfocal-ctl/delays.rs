@@ -17,7 +17,13 @@ const STEPS: usize = 8;
 pub fn run(out: &mut impl Write, args: &Args) -> Result<bool> {
     let found = find(args)?;
     let (mut backend, config, buffers) = open(&found, StreamUse::Preview { min_size: (1280, 720) }, 6)?;
-    let state = backend.sensor_state()?;
+    let state = backend.optional_state()?.ok_or("no manual exposure and gain controls")?;
+    if backend.is_generic() {
+        if config.sensor.is_none() || state.exposure_lines.min < 1 {
+            return Err("measuring delays needs line timing and manual exposure in lines".into());
+        }
+        writeln!(out, "frame starts estimated from driver timestamps and sensor timing, verify them before tuning")?;
+    }
     let (long, high) = (state.exposure_lines.max, state.analogue_gain.max);
     let base = FrameControls { exposure_lines: Some(long), analogue_gain: Some(high), ..Default::default() };
     for index in 0..buffers.len() {

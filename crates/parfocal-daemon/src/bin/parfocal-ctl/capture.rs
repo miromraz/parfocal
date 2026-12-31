@@ -31,7 +31,7 @@ impl Default for Options {
 
 pub struct Found {
     path: PathBuf,
-    pub backend: BackendKind,
+    backend: BackendKind,
     graph: MediaGraph,
     camera: Camera,
     resolved: ResolvedCamera,
@@ -89,6 +89,21 @@ pub fn run(out: &mut impl Write, args: &Args) -> Result<bool> {
         Some(file) => Some(Tuning::parse(&fs::read_to_string(&file.path)?)?),
         None => None,
     };
+    if found.backend == BackendKind::GenericRaw {
+        if tuning.is_none() {
+            writeln!(out, "no tuning for this sensor, gain, black level, colour and control delays are uncalibrated")?;
+        }
+        if let Some(position) = options.controls.focus {
+            let lens = resolved
+                .tuning
+                .as_ref()
+                .filter(|t| t.tier == parfocal_discovery::Tier::Board)
+                .and_then(|_| tuning.as_ref()?.lens);
+            if !lens.is_some_and(|l| (l.min..=l.max).contains(&position)) {
+                return Err("focus requires a position inside this module's calibrated range".into());
+            }
+        }
+    }
     fs::create_dir_all(&options.out)?;
 
     let stream = if options.full {
@@ -105,16 +120,10 @@ pub fn run(out: &mut impl Write, args: &Args) -> Result<bool> {
         let controls = if index == 0 { options.controls } else { FrameControls::default() };
         backend.queue_request(index as u32, &controls)?;
     }
-    let state = match backend.sensor_state() {
-        Ok(state) => Some(state),
-        Err(parfocal_pipeline::Error::Kernel(e))
-            if found.backend == BackendKind::GenericRaw && matches!(e.errno(), Some(libc::EINVAL | libc::ENOTTY)) =>
-        {
-            writeln!(out, "sensor controls unavailable, omitting exposure metadata")?;
-            None
-        }
-        Err(e) => return Err(e.into()),
-    };
+    let state = backend.optional_state()?;
+    if state.is_none() {
+        writeln!(out, "sensor controls unavailable, omitting exposure metadata")?;
+    }
     let expected = if let (Some(mode), Some(state)) = (config.sensor, state) {
         let exposure_us = mode.line_ns * f64::from(state.exposure_lines.value) / 1000.0;
         writeln!(
@@ -155,7 +164,7 @@ pub fn run(out: &mut impl Write, args: &Args) -> Result<bool> {
                 black: tuning.as_ref().and_then(|t| {
                     let white = (1u32 << layout.packing.bits()) - 1;
                     let scale = (1u32 << t.bit_depth) - 1;
-                    Some(t.black_level?.map(|b| ((u32::from(b) * white + scale/2) / scale) as u16))
+                    Some(t.black_level?.map(|b| ((u32::from(b) * white + scale / 2) / scale) as u16))
                 }),
                 model: sensor,
             };

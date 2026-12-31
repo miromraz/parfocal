@@ -198,7 +198,9 @@ fn list(out: &mut impl Write, args: &Args) -> Result<bool> {
             writeln!(out, "    lens: {}", part(camera.lens))?;
             match resolved.tuning {
                 Some(t) => writeln!(out, "    tuning: {} (matched by {})", t.path.display(), t.tier)?,
-                None => writeln!(out, "    tuning: built-in generic Bayer")?,
+                None => {
+                    writeln!(out, "    tuning: built-in defaults, gain, black level, colour and delays uncalibrated")?
+                }
             }
         }
     }
@@ -375,28 +377,32 @@ mod tests {
     #[test]
     #[ignore = "needs vimc, run with parfocal-v4l2/tests/vm/run.sh"]
     fn vimc_without_a_profile() -> Result<()> {
-        let root=std::env::temp_dir().join(format!("parfocal-ctl-{}",std::process::id()));
+        let root = std::env::temp_dir().join(format!("parfocal-ctl-{}", std::process::id()));
         std::fs::create_dir(&root)?;
         std::fs::create_dir(root.join("platforms"))?;
-        let mut args=parse("list")?;
-        args.data=root.clone();
-        let mut out=vec![];
-        assert!(list(&mut out,&args)?);
-        let listing=String::from_utf8(out)?;
-        assert!(listing.contains("GenericRaw"),"{listing}");
-        let id=listing.lines().filter_map(|s|s.trim().strip_prefix("id: ")).find(|id|id.ends_with("/Sensor A")).unwrap();
-        let mut graph=vec![];
-        assert!(dump_graph(&mut graph,&parse("dump-graph")?)?);
+        let mut args = parse("list")?;
+        args.data = root.clone();
+        let mut out = vec![];
+        assert!(list(&mut out, &args)?);
+        let listing = String::from_utf8(out)?;
+        assert!(listing.contains("GenericRaw"), "{listing}");
+        let id =
+            listing.lines().filter_map(|s| s.trim().strip_prefix("id: ")).find(|id| id.ends_with("/Sensor A")).unwrap();
+        let mut graph = vec![];
+        assert!(dump_graph(&mut graph, &parse("dump-graph")?)?);
         assert!(String::from_utf8(graph)?.contains("Raw Capture 0"));
-        let mut args=parse_args(["capture-raw","--device",id,"--frames","2"].into_iter().map(String::from))?;
-        args.data=root.clone();
-        args.capture.out=root.clone();
-        let mut out=vec![];
-        assert!(capture::run(&mut out,&args)?, "{}",String::from_utf8_lossy(&out));
-        let files=std::fs::read_dir(&root)?.collect::<io::Result<Vec<_>>>()?;
-        for extension in ["bin","toml","dng"] {
-            let count=files.iter().filter(|e|e.path().extension().is_some_and(|s|s==extension) && e.metadata().unwrap().len()>0).count();
-            assert_eq!(count,2,"{extension}");
+        let mut args = parse_args(["capture-raw", "--device", id, "--frames", "2"].into_iter().map(String::from))?;
+        args.data = root.clone();
+        args.capture.out = root.clone();
+        let mut out = vec![];
+        assert!(capture::run(&mut out, &args)?, "{}", String::from_utf8_lossy(&out));
+        let files = std::fs::read_dir(&root)?.collect::<io::Result<Vec<_>>>()?;
+        for extension in ["bin", "toml", "dng"] {
+            let count = files
+                .iter()
+                .filter(|e| e.path().extension().is_some_and(|s| s == extension) && e.metadata().unwrap().len() > 0)
+                .count();
+            assert_eq!(count, 2, "{extension}");
         }
         std::fs::remove_dir_all(root)?;
         Ok(())

@@ -140,7 +140,7 @@ pub struct ResolvedCamera {
     pub label: Option<String>,
     pub facing: Option<Facing>,
     pub rotation: Option<u32>,
-    /// `None` selects the built-in generic Bayer settings.
+    /// `None` selects the built-in defaults.
     pub tuning: Option<TuningFile>,
     pub services: Vec<ControlService>,
 }

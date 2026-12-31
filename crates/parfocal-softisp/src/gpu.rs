@@ -57,7 +57,7 @@ impl Gpu {
         let app = vk::ApplicationInfo::default().application_name(c"parfocal").api_version(vk::API_VERSION_1_1);
         // SAFETY: application metadata lives through create_instance.
         let handle = unsafe { entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None) }
-            .map_err(vk_err)?;
+            .map_err(|e| Error::other(format!("cannot initialize Vulkan 1.1 compute: {e:?}")))?;
         let instance = Instance { _entry: entry, handle };
         let api = &instance.handle;
         // SAFETY: all queried physical devices belong to this live instance.
