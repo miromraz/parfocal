@@ -227,6 +227,7 @@ impl Lighting {
                         if lamp.ma == 0 {
                             return Ok(false);
                         }
+                        let decision = control.by_hand(decision).unwrap_or(decision);
                         control.series(vec![(0, decision); FRAMES]);
                         photos.ask_lit(self.wanted.take().ok_or_else(gone)?, self.full, faces.to_vec(), decision);
                         self.step = Step::Main { ma: lamp.ma, until: None };

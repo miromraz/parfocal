@@ -380,7 +380,7 @@ impl ControlLoop {
     }
 
     /// A longer time than the stream can have becomes gain. `None` for our own control.
-    fn by_hand(&self, d: Decision) -> Option<Decision> {
+    pub fn by_hand(&self, d: Decision) -> Option<Decision> {
         let (longest, over) = (self.longest_us(), d.exposure_lines as i32 > self.most_lines);
         match self.held() {
             (None, None) => Some(d),

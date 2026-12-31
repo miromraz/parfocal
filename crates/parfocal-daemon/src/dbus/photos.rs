@@ -93,7 +93,8 @@ impl Photos {
     /// wait. To end a burst, stop calling and drop the photos with a later `Timestamp`.
     ///
     /// `Flash`: `on`, `auto` or `off`. The service first looks at the light for about two seconds. The
-    /// fact `Flash` says whether the photo was lit. A burst has no flash.
+    /// fact `Flash` says whether the photo was lit. A burst has no flash. With an exposure time by hand
+    /// `auto` is `off`.
     ///
     /// `Raw` (boolean, beside `Full`): the frame as the sensor sent it, a DMA-BUF that belongs to the
     /// caller, with the facts that `Borrow` has.

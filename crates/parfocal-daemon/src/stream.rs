@@ -2565,6 +2565,30 @@ mod tests {
         assert!(s.r.led.is_off());
     }
 
+    #[test]
+    fn a_photo_with_flash_keeps_the_exposure_by_hand() {
+        for (i, (exposure_us, flash, wanted)) in
+            [(20_000, Flash::On, Some((2109, 2.0))), (20_000, Flash::Auto, None), (200_000, Flash::On, None)]
+                .into_iter()
+                .enumerate()
+        {
+            let mut s = Stage::new(&format!("hand{i}"), &FLASH, None, 2);
+            let control = &mut parts(&mut s.r).started.control;
+            control.allow(BY_HAND_US);
+            control.set_manual(Manual { exposure_us: Some(exposure_us), gain: Some(2.0), ..Default::default() });
+            s.frame(1);
+            s.ask(flash);
+            while s.frame < 40 && s.light().1 == 0 {
+                s.frame(1);
+            }
+            assert_eq!(s.light().1, u32::from(wanted.is_some()), "{exposure_us:?} {flash:?}");
+            if let Some(wanted) = wanted {
+                let used = parts(&mut s.r).started.control.processing(s.frame + 1).exposure;
+                assert_eq!((used.lines, (used.gain * 10.0).round() / 10.0), wanted);
+            }
+        }
+    }
+
     fn play(s: &mut Stage, frames: u32) {
         s.ask(Flash::On);
         while s.frame < frames && s.light().1 == 0 {
@@ -2630,8 +2654,8 @@ mod tests {
         s.ask(Flash::On);
         s.finish();
         assert!(s.heard.lock().unwrap().is_empty());
-        let mut s = Stage::new("manual", &FLASH, None, 2);
-        s.r.control(|c| c.set_manual(Manual { exposure_us: Some(5000), ..Default::default() }));
+        let mut s = Stage::new("locked", &FLASH, None, 2);
+        s.r.control(|c| c.set_manual(Manual { lock_time: true, lock_gain: true, ..Default::default() }));
         s.ask(Flash::On);
         s.finish();
         assert!(s.heard.lock().unwrap().is_empty());

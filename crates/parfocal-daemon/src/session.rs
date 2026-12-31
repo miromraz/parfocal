@@ -203,9 +203,20 @@ impl Session {
     }
 
     pub fn flash(&mut self, always: bool, control: &ControlLoop) -> io::Result<()> {
-        let manual = control.manual();
-        if manual.exposure_us.is_some() || manual.gain.is_some() || manual.lock_time || manual.lock_gain {
-            return Err(io::Error::new(io::ErrorKind::Unsupported, "the exposure is set by hand"));
+        let (manual, (time, gain)) = (control.manual(), control.held());
+        let no = |why| Err(io::Error::new(io::ErrorKind::Unsupported, why));
+        if manual.lock_time || manual.lock_gain {
+            return no("the exposure is locked");
+        }
+        if time.is_some() != gain.is_some() && !control.shares() {
+            return no("the control service cannot plan a flash for half an exposure");
+        }
+        // Android's camera has no automatic flash then either.
+        if time.is_some() && !always {
+            return no("the exposure time is set by hand");
+        }
+        if time.is_some_and(|us| us > control.longest_us()) {
+            return no("the exposure time is longer than the flash");
         }
         if self.decision.merge.is_some() {
             return Err(io::Error::new(io::ErrorKind::Unsupported, "the sensor merges exposures"));
