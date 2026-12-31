@@ -207,13 +207,27 @@ struct Active {
     /// Raw frames beside the processed ones.
     raws: Option<Raws>,
     phase: Option<Phase>,
-    /// From the start of a frame to the driver's time for it. Processed frames have that of
-    /// their first line, and raw ones the one when they were complete.
+    /// The SM7150's driver, which delivers the whole readout.
+    whole: bool,
+    /// From the start of a frame to the driver's time for it. Raw frames have the time when they
+    /// were complete. Processed ones have that of their first line, or in the SM7150's driver
+    /// the same as raw ones.
     readout_ns: i64,
+    line_ns: f64,
     /// Newest frame from the sensor that nobody asked for yet, and its start.
     captured: Option<(u32, i64)>,
     /// What the last frame showed.
     windows: Option<Windows>,
+}
+
+impl Active {
+    /// Frames that take this long are not worth waiting for.
+    const SLOW_NS: f64 = 1e8;
+
+    fn slow(&self) -> bool {
+        let value = |id| self.sensor.as_ref().and_then(|s| s.control(id).ok()).map_or(0.0, |c| f64::from(c.value));
+        value(control::VBLANK) * self.line_ns + self.readout_ns as f64 > Self::SLOW_NS
+    }
 }
 
 pub struct CamssBackend {
@@ -308,7 +322,9 @@ impl CamssBackend {
                 photo: None,
                 raws: None,
                 phase: None,
+                whole: whole_readout,
                 readout_ns: 0,
+                line_ns: 0.0,
                 captured: None,
                 windows: None,
             });
@@ -372,6 +388,14 @@ impl CamssBackend {
         let last = delivered(format);
         propagate(&stages, Which::Active, format, last)?;
 
+        let hblank = sensor.control(control::HBLANK)?.value;
+        let line_ns = (f64::from(format.width) + f64::from(hblank)) * 1e9 / sensor.pixel_rate()?.max(1) as f64;
+        let readout_ns = (f64::from(format.height) * line_ns) as i64;
+        active.line_ns = line_ns;
+        if output == Output::Raw || whole_readout {
+            active.readout_ns = readout_ns;
+        }
+
         if !focus.is_empty() {
             // Contrast is enough to focus, and a picture matters more.
             match Phase::open(graph, &focus, (format.width, format.height)) {
@@ -431,11 +455,6 @@ impl CamssBackend {
 
         // A missing or broken focus motor makes a fixed-focus camera, not an error.
         let lens = camera.lens.and_then(|id| open(id).ok()).filter(|l| l.control(control::FOCUS_ABSOLUTE).is_ok());
-        let hblank = sensor.control(control::HBLANK)?.value;
-        let line_ns = (f64::from(format.width) + f64::from(hblank)) * 1e9 / sensor.pixel_rate()?.max(1) as f64;
-        if output == Output::Raw {
-            active.readout_ns = (f64::from(format.height) * line_ns) as i64;
-        }
         // Sensors start at their fastest rate, 120 frames per second on the IMX355.
         let vblank = sensor.control(control::VBLANK)?;
         let slowed = (FRAME_NS / line_ns) as i32 - format.height as i32;
@@ -646,14 +665,21 @@ impl PipelineBackend for CamssBackend {
             isp.start()?;
         }
         let active = self.active.as_mut().ok_or_else(not_ready)?;
-        // In this order. The driver of the Galaxy A52 refuses phase images after raw frames.
-        active.phase.as_mut().map_or(Ok(()), Phase::start)?;
-        active.raws.as_mut().map_or(Ok(()), Raws::start)?;
         let pool = active.pool.as_mut().ok_or_else(not_ready)?;
         if active.ipe.is_some() || active.photo.is_some() {
             (0..pool.buffers().len() as u32).try_for_each(|index| pool.queue(index, None))?;
         }
-        Ok(pool.start()?)
+        // The pixel path of the SM7150 has to be the first one.
+        if active.whole {
+            pool.start()?;
+        }
+        // In this order. The driver of the Galaxy A52 refuses phase images after raw frames.
+        active.phase.as_mut().map_or(Ok(()), Phase::start)?;
+        active.raws.as_mut().map_or(Ok(()), Raws::start)?;
+        if !active.whole {
+            pool.start()?;
+        }
+        Ok(())
     }
 
     fn poll_fds(&self) -> Vec<BorrowedFd<'_>> {
@@ -692,7 +718,8 @@ impl PipelineBackend for CamssBackend {
             }
             return Ok(frame);
         };
-        while let Some(frame) = pool.dequeue()? {
+        while let Some(mut frame) = pool.dequeue()? {
+            frame.timestamp_ns -= active.readout_ns;
             active.captured = Some((frame.sequence, frame.timestamp_ns));
             active.raws.iter_mut().for_each(|raws| raws.saw(&frame));
             // Every frame has settings, unless something is wrong with it.
@@ -712,6 +739,11 @@ impl PipelineBackend for CamssBackend {
         let Some(mut active) = self.active.take() else { return Ok(()) };
         // They still read the pool's buffers.
         (active.ipe, active.photo) = (None, None);
+        // Stopping the pixel path of the SM7150 resets the other ones, so they come first. With
+        // long exposures they would wait for more frames, and after the reset there are none.
+        if active.whole && !active.slow() {
+            (active.raws, active.phase) = (None, None);
+        }
         let stopped = active.pool.as_mut().map_or(Ok(()), |p| p.stop().map_err(Error::from));
         let stopped = stopped.and(active.isp.as_mut().map_or(Ok(()), Titan170::stop));
         let stopped = stopped.and(active.phase.as_mut().map_or(Ok(()), Phase::stop));
