@@ -3,7 +3,9 @@
 A camera stack for phones and embedded boards that run mainline Linux. It talks to the
 kernel's Media Controller and V4L2 interfaces directly and does not use libcamera.
 
-**Status, 30 December 2026:** the daemon `parfocald` gives the cameras of a Pixel 4a and a
+**Status on 31 December 2026**
+
+The daemon `parfocald` gives the cameras of a Pixel 4a and a
 Galaxy A52 4G to apps through PipeWire. On the A52 it has replaced libcamera for desktop apps:
 GNOME Snapshot takes photos and records 1080p video with sound from four cameras at about
 30 frames per second. The Galaxy A52's own photo app uses it too. On the Pixel, Snapshot 51 streamed from it in a test.
@@ -12,7 +14,9 @@ was tested in daylight yet. No package exists. AI assistants wrote most of the c
 
 | Part | State |
 |-|-|
-| Discovery, raw capture on Qualcomm CAMSS | Works on both phones |
+| Qualcomm CAMSS | Tested on hardware with the Pixel 4a and Galaxy A52 4G. See [phone results](#tested-on). |
+| Other raw camera receivers | Single-stream paths on sun6i-csi, imx7-csi, Unicam, rkcif, J721E, R-Car VIN and other CAMSS generations should work under [these conditions](docs/porting.md). Untested on hardware. |
+| Virtual drivers | Tested raw capture and restart with vimc, and raw video formats with vivid in QEMU. |
 | Image processing with Vulkan (demosaic, white balance, gamma, NV12, YUYV, BGRA) | Works on Adreno 618 |
 | Exposure, white balance and focus control | Work, not judged in daylight yet |
 | Zoom, tap to focus, exposure and focus lock, manual exposure from apps | Work in Snapshot on the Galaxy A52 |
@@ -102,7 +106,7 @@ Known limits:
 |-|-|
 | `parfocal-v4l2` | Safe wrappers for the media, subdevice, video, DMA-BUF and request ioctls |
 | `parfocal-discovery` | Media graph, device tree matching, profiles, hotplug events |
-| `parfocal-pipeline` | `PipelineBackend` and `HardwareIspBackend` traits, the Qualcomm CAMSS backend and its Titan 170 image processor |
+| `parfocal-pipeline` | `PipelineBackend` and `HardwareIspBackend` traits, generic raw capture, Qualcomm CAMSS and its Titan 170 image processor |
 | `parfocal-softisp` | `SoftIsp` trait and its Vulkan compute implementation |
 | `parfocal-3a` | Exposure, white balance and focus control, tuning file format |
 | `parfocal-daemon` | `parfocald` with its PipeWire and D-Bus sides, and `parfocal-ctl` |
@@ -118,7 +122,9 @@ Known limits:
 
 Module rules are tried in this order: board and sensor, SoC and sensor, family and sensor,
 sensor alone. Each setting comes from the first rule that has it. A sensor without any
-tuning gets the built-in generic settings.
+tuning gets the built-in generic settings. Without a bridge rule, parfocal looks for
+a raw path from each sensor through the media graph. See [porting](docs/porting.md)
+for the commands, supported layouts and defaults.
 
 The lens moves only within the `lens` range of the tuning file, because a motor can reach
 further than its lens. Without that range there is no focus control.
@@ -170,7 +176,8 @@ camera and photos with high dynamic range have not been compared this way.
 
 ## What the kernel has to provide
 
-- A `compatible` for the camera interface that a `[[bridge]]` rule lists. The Galaxy A52's
+- Subdevice nodes and a raw capture node on the same media graph. The specialized
+  phone backend uses a `[[bridge]]` rule to match the interface. The Galaxy A52's
   SM7125 uses `qcom,sc7180-camss`. The `qcom,sc7180-camss` and `qcom,sm7150-camss` drivers
   are in the phone kernels, and our October 2026 mainline checkout has neither.
 - `lens-focus` on the sensor node. Without it or without a `lens` range in the tuning file,
@@ -194,7 +201,8 @@ image tests need a Vulkan driver, for which Mesa's lavapipe is enough, and the D
 of a camera.
 
 `crates/parfocal-v4l2/tests/vm/run.sh` runs the remaining tests in a VM on the kernel's
-`vivid` and `vimc` drivers. They cover streaming, DMA-BUF export, requests, links and hotplug.
+`vivid` and `vimc` drivers. They cover streaming, DMA-BUF export, requests, links,
+hotplug, raw format negotiation and restarting both vimc sensors.
 
 The `tests/hardware.rs` programs of `parfocal-pipeline` and `parfocal-daemon` run on a phone. They
 start the cameras, alone and together, and check for lost frames and for a clean restart.
