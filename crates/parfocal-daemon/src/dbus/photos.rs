@@ -1,6 +1,5 @@
 use super::{Command, Requests};
-use crate::{Order, Part, Photo, RawFrame, RawFrames};
-use parfocal_3a::FocusState;
+use crate::{photos::name_of, Order, Part, Photo, RawFrame, RawFrames};
 use parfocal_pipeline::{choice::Wish, developer::Kind};
 use std::{
     collections::HashMap,
@@ -181,12 +180,7 @@ fn lent(frame: RawFrame) -> (Fd<'static>, Facts) {
         light.notes.map(|notes| facts.insert("Notes", floats(&notes)));
     }
     if let Some(state) = focus {
-        let state = match state {
-            FocusState::Scanning => "scanning",
-            FocusState::Focused => "focused",
-            FocusState::Failed => "failed",
-        };
-        facts.insert("FocusState", state.into());
+        facts.insert("FocusState", name_of(state).into());
     }
     used.focus.map(|focus| facts.insert("FocusPosition", focus.into()));
     (buffer.into(), facts)

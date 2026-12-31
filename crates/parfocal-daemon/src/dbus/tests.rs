@@ -136,6 +136,7 @@ async fn exercise(address: &str) -> zbus::Result<()> {
         white_balance: [1.5, 1.0, 2.25],
         focus: Some(91),
         focus_state: None,
+        temperature_k: None,
         gpu_ms: None,
         processed: false,
     };

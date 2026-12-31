@@ -182,6 +182,8 @@ pub struct Status {
     pub focus: Option<i32>,
     /// `None` without automatic focus.
     pub focus_state: Option<FocusState>,
+    /// From a control service.
+    pub temperature_k: Option<f32>,
     pub gpu_ms: Option<f64>,
     /// The hardware image processor made the picture.
     pub processed: bool,
@@ -396,6 +398,7 @@ impl SoftIspCamera {
             white_balance: used.white_balance,
             focus: used.focus,
             focus_state: started.control.focus_state().filter(|_| used.focus.is_some()),
+            temperature_k: used.light.map(|light| light.temperature_k),
             gpu_ms: isp.last_gpu_ms(),
             processed: started.processed,
         })

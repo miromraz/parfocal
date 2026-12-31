@@ -87,6 +87,15 @@ pub struct RawFrame {
     pub focus: Option<FocusState>,
 }
 
+/// For programs.
+pub(crate) fn name_of(state: FocusState) -> &'static str {
+    match state {
+        FocusState::Scanning => "scanning",
+        FocusState::Focused => "focused",
+        FocusState::Failed => "failed",
+    }
+}
+
 pub type RawReply = Box<dyn FnOnce(io::Result<RawFrames>) + Send>;
 
 /// Gets the photo, or why there is none. It runs in some thread and must not wait.

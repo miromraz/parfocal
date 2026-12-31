@@ -1,5 +1,5 @@
 use super::{Command, Requests};
-use crate::{pw, CameraDescription, Part, Status};
+use crate::{photos::name_of, pw, CameraDescription, Part, Status};
 use parfocal_3a::Manual;
 use parfocal_discovery::Facing;
 use std::{borrow::Cow, collections::HashMap};
@@ -50,6 +50,7 @@ impl Camera {
     pub async fn update(&mut self, status: Option<Status>, emitter: &SignalEmitter<'_>) -> zbus::Result<()> {
         let (active, exposure, gain, balance, focus) =
             (self.active(), self.exposure_time(), self.gain(), self.white_balance(), self.focus_position());
+        let (state, temperature) = (self.focus_state(), self.temperature());
         self.status = status;
         let mut changed = HashMap::new();
         if self.active() != active {
@@ -66,6 +67,12 @@ impl Camera {
         }
         if self.focus_position() != focus {
             changed.insert("FocusPosition", Value::from(self.focus_position()));
+        }
+        if self.focus_state() != state {
+            changed.insert("FocusState", Value::from(self.focus_state()));
+        }
+        if self.temperature() != temperature {
+            changed.insert("Temperature", Value::from(self.temperature()));
         }
         if !changed.is_empty() {
             fdo::Properties::properties_changed(emitter, Self::name(), changed, Cow::Borrowed(&[])).await?;
@@ -138,6 +145,18 @@ impl Camera {
     #[zbus(property)]
     fn focus_position(&self) -> i32 {
         self.status.and_then(|s| s.focus).unwrap_or(-1)
+    }
+
+    /// `scanning`, `focused` or `failed`, and empty while nothing focuses.
+    #[zbus(property)]
+    fn focus_state(&self) -> &'static str {
+        self.status.and_then(|s| s.focus_state).map_or("", name_of)
+    }
+
+    /// The colour of the light in kelvin, 0 if no control service says it.
+    #[zbus(property)]
+    fn temperature(&self) -> f64 {
+        self.status.and_then(|s| s.temperature_k).map_or(0.0, f64::from)
     }
 
     #[zbus(property)]

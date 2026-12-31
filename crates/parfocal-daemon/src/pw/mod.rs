@@ -2,7 +2,7 @@ mod controls;
 mod params;
 mod pool;
 
-use crate::{BufferOffer, CameraDescription, Frontend, FrontendEvent, SAME_APP};
+use crate::{photos::name_of, BufferOffer, CameraDescription, Frontend, FrontendEvent, SAME_APP};
 use parfocal_3a::FocusState;
 use parfocal_discovery::Facing;
 use pipewire::{
@@ -294,12 +294,7 @@ impl PipeWireFrontend {
     /// Tell the apps what the autofocus does, `None` while the camera is off or without one.
     pub fn set_focus_state(&self, id: &str, state: Option<FocusState>) {
         let Some(node) = self.connection.as_ref().and_then(|c| c.nodes.get(id)) else { return };
-        let state = match state {
-            None => "",
-            Some(FocusState::Scanning) => "scanning",
-            Some(FocusState::Focused) => "focused",
-            Some(FocusState::Failed) => "failed",
-        };
+        let state = state.map_or("", name_of);
         let key = "api.libcamera.af-state";
         if node.stream.properties().get(key).unwrap_or_default() != state {
             pool::update_properties(&node.stream, &properties! { key => state });
