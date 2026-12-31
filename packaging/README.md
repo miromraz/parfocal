@@ -119,6 +119,11 @@ a part of the picture, given as left, top, width and height between 0 and 1.
 either. Both can come before the stream and are forgotten once it was off for
 two seconds.
 
+PipeWire gives each picture the start of its readout as its time. A program that
+steadies videos also needs the exposure. `Exposures() → a(xu)` returns that time
+in nanoseconds and the exposure in microseconds for the newest 16 pictures, and
+knows each picture before PipeWire delivers it.
+
 ## Photos beside a stream
 
 Cameras also implement `local.parfocal.Parfocal1.Photos`.

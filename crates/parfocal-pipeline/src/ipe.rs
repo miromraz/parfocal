@@ -62,6 +62,10 @@ const WHOLE: [((u32, u32), bool); 7] = [
     ((4032, 3024), false),
 ];
 
+/// Programs cut off a little of the width, and a library that steadies videos knows the lens only by
+/// the whole one. Its pictures do without the noise filter.
+const WHOLE_WIDTH: [(u32, u32); 2] = [(2400, 1352), (3264, 1840)];
+
 impl Program {
     /// One that compares pictures by the smallest copy, with the driver's usual stride.
     const fn copied(size: (u32, u32), output: (u32, u32)) -> Self {
@@ -74,9 +78,17 @@ impl Program {
         Self { size, output, stride: 0, copies: [bytes(quarter), bytes(sixteenth)], compared: (1, sixteenth) }
     }
 
-    /// The smallest that needs no enlarging after it, for a sensor with so many columns.
+    /// The smallest that needs no enlarging after it, for a sensor with so many columns. None has
+    /// the shape of a picture that is narrower than all of them, and it would lose lines.
     pub fn covering(size: (u32, u32), columns: u32) -> Option<Self> {
-        let fits = |p: &Self| p.output.0 >= size.0 && p.output.1 >= size.1 && p.size.0 <= columns;
+        let fits = |p: &Self| {
+            let narrow = p.output.0 * size.1 <= size.0 * p.output.1;
+            narrow
+                && !WHOLE_WIDTH.contains(&size)
+                && p.output.0 >= size.0
+                && p.output.1 >= size.1
+                && p.size.0 <= columns
+        };
         [PREVIEW, VIDEO, UHD, UHD_ENLARGED].into_iter().find(fits)
     }
 
@@ -402,6 +414,8 @@ mod tests {
         assert_eq!(chosen(1440, 1080), Some((1440, 1080)));
         assert_eq!(chosen(1920, 1080), Some((1920, 1088)));
         assert_eq!((chosen(3840, 2176), chosen(4096, 3072)), (Some((3840, 2176)), None));
+        assert_eq!((chosen(2432, 1088), chosen(1536, 1440)), (Some((3840, 2176)), None));
+        assert_eq!(chosen(2400, 1352), None);
         let narrow = |columns| Program::covering((3840, 2176), columns).map(|p| (p.size, p.output));
         assert_eq!((narrow(3264), narrow(2576)), (Some(((3264, 2160), (3840, 2176))), None));
         // What the driver of the image processor wants for a picture with its copies.
