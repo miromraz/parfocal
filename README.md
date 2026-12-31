@@ -156,7 +156,14 @@ processors and 0.9 to 3.9 with GPU processing.
 
 The correction of the lens shading in photos was checked with seven photos recorded on Android,
 from the main, ultra-wide, front and macro cameras. All 1024 values are equal in each of them.
-No scene was photographed with both systems side by side yet.
+
+On 31 December 2026 the main and macro cameras photographed the same daylight scene with both
+systems. Brightness differed by at most 0.1 stops, grey parts by at most 3.3 % in red and blue.
+Clips of the main camera were 0.09 stops brighter in 1080p and up to 0.15 in 4K. With the exposure
+that Android uses for a photo, 1/50 s, detail and noise of the main camera's photos were within
+about 10 %. In that light the viewfinder can run at 1/100 s with twice the gain. Photos of several
+frames took that exposure until this comparison, and now take the one for photos. The ultra-wide
+camera and photos with high dynamic range have not been compared this way.
 
 ## What the kernel has to provide
 
