@@ -233,6 +233,11 @@ impl BufferPool {
 
     /// `None` when no frame is ready. Poll the descriptor for `POLLIN` to wait.
     pub fn dequeue(&self) -> Result<Option<Frame>> {
+        Ok(self.dequeue_timed()?.map(|(frame, _)| frame))
+    }
+
+    /// The flag is true for a start-of-exposure timestamp instead of end-of-frame.
+    pub fn dequeue_timed(&self) -> Result<Option<(Frame, bool)>> {
         let (b, plane) = match self.node.buffer_ioctl("VIDIOC_DQBUF", abi::IO_VIDIOC_DQBUF, 0, None) {
             Err(e) if e.errno() == Some(libc::EAGAIN) => return Ok(None),
             r => r?,
@@ -245,13 +250,15 @@ impl BufferPool {
         if self.node.mplane() && plane.data_offset != 0 {
             return Err(Error::invalid("VIDIOC_DQBUF", "image does not start at the start of the buffer"));
         }
-        Ok(Some(Frame {
+        let start = b.flags & abi::V4L2_BUF_FLAG_TSTAMP_SRC_MASK == abi::V4L2_BUF_FLAG_TSTAMP_SRC_SOE;
+        let frame = Frame {
             index: b.index,
             sequence: b.sequence,
             timestamp_ns: b.timestamp.tv_sec * 1_000_000_000 + b.timestamp.tv_usec * 1_000,
             bytes_used,
             corrupt: b.flags & abi::V4L2_BUF_FLAG_ERROR != 0,
-        }))
+        };
+        Ok(Some((frame, start)))
     }
 
     pub fn start(&mut self) -> Result<()> {

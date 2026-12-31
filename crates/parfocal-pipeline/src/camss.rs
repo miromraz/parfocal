@@ -172,8 +172,7 @@ pub(crate) fn modes_on(
 ) -> Result<Vec<(MbusFormat, Rect)>> {
     let mut modes = vec![];
     for code in sensor.bus_codes(pad)?.into_iter().filter(|&c| accepts(c)) {
-        let sizes = sensor.frame_sizes(pad, code)?;
-        for (width, height) in sizes.into_iter().chain(preview) {
+        for (width, height) in sensor.frame_sizes_for(pad, code, preview)? {
             let mode = sensor.set_format(pad, Which::Try, MbusFormat { width, height, code })?;
             if mode.code != code || mode.width == 0 || mode.height == 0 {
                 continue;
@@ -278,6 +277,18 @@ impl CaptureBackend {
         backend
     }
 
+    pub fn is_generic(&self) -> bool {
+        self.generic
+    }
+
+    pub fn optional_state(&self) -> Result<Option<SensorState>> {
+        match self.sensor_state() {
+            Ok(state) => Ok(Some(state)),
+            Err(Error::Kernel(e)) if self.generic && matches!(e.errno(), Some(libc::EINVAL | libc::ENOTTY)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     fn configure_generic(&mut self, graph: &MediaGraph, camera: &Camera, stream: StreamUse) -> Result<StreamConfig> {
         if !matches!(stream, StreamUse::Preview { .. } | StreamUse::Still { .. }) {
             return Err(Error::Unsupported("generic receivers only deliver raw frames".into()));
@@ -318,8 +329,15 @@ impl CaptureBackend {
                         .lens
                         .and_then(|id| open(&graph, id).ok())
                         .filter(|l| l.control(control::FOCUS_ABSOLUTE).is_ok());
-                    self.active =
-                        Some(Active { entities, sensor: Some(sensor), lens, node: Some(node), ..Default::default() });
+                    let readout_ns = config.sensor.map_or(0, |mode| (mode.line_ns * f64::from(mode.size.1)) as i64);
+                    self.active = Some(Active {
+                        entities,
+                        sensor: Some(sensor),
+                        lens,
+                        node: Some(node),
+                        readout_ns,
+                        ..Default::default()
+                    });
                     return Ok(config);
                 }
                 Err(e) => {
@@ -764,14 +782,16 @@ impl PipelineBackend for CaptureBackend {
             return Ok(done);
         }
         let (Some(ipe), Some(isp)) = (&mut active.ipe, &mut active.isp) else {
-            let mut frame = pool.dequeue()?;
-            if let Some(frame) = &mut frame {
-                frame.timestamp_ns -= active.readout_ns;
-                active.captured = Some((frame.sequence, frame.timestamp_ns));
-                active.raws.iter_mut().for_each(|raws| raws.saw(frame));
-                active.phase.iter_mut().for_each(|phase| phase.saw(frame));
+            let Some((mut frame, start)) = pool.dequeue_timed()? else { return Ok(None) };
+            let readout = if self.generic && start { 0 } else { active.readout_ns };
+            let first_line = frame.timestamp_ns - readout;
+            active.captured = Some((frame.sequence, first_line));
+            if !self.generic {
+                frame.timestamp_ns = first_line;
             }
-            return Ok(frame);
+            active.raws.iter_mut().for_each(|raws| raws.saw(&frame));
+            active.phase.iter_mut().for_each(|phase| phase.saw(&frame));
+            return Ok(Some(frame));
         };
         while let Some(mut frame) = pool.dequeue()? {
             frame.timestamp_ns -= active.readout_ns;

@@ -36,6 +36,20 @@ fn every_camera_has_a_raw_path() {
 }
 
 #[test]
+fn graph_walk_finds_the_raw_endpoints_on_both_recorded_graphs() {
+    for name in ["sunfish", "a52q"] {
+        let phone = Phone::load(&format!("graph-{name}"), name);
+        let graph = &phone.graph;
+        for camera in graph.cameras() {
+            let raw = route(graph, camera.sensor, Output::Raw, &HashSet::new()).expect(&camera.id);
+            let paths = graph.raw_routes(camera.sensor, &HashSet::new());
+            assert!(paths.iter().any(|path| path.last() == raw.last()), "{}", camera.id);
+            assert!(graph.raw_routes(camera.sensor, &HashSet::from([raw[0].sink.entity])).is_empty());
+        }
+    }
+}
+
+#[test]
 fn every_camera_has_a_processed_path() {
     for name in ["sunfish", "a52q"] {
         let phone = Phone::load(&format!("pix-{name}"), name);

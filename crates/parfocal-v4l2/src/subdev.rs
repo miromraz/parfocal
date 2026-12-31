@@ -74,18 +74,32 @@ impl Subdev {
 
     /// The largest size of each range.
     pub fn frame_sizes(&self, pad: u16, code: u32) -> Result<Vec<(u32, u32)>> {
+        self.frame_sizes_for(pad, code, None)
+    }
+
+    /// Include a preview size only where the sensor advertises a range.
+    pub fn frame_sizes_for(&self, pad: u16, code: u32, preview: Option<(u32, u32)>) -> Result<Vec<(u32, u32)>> {
         let mut sizes = vec![];
-        loop {
-            let index = sizes.len() as u32;
+        for index in 0.. {
             let mut e = abi::v4l2_subdev_frame_size_enum { pad: pad.into(), code, index, ..Default::default() };
             e.which = Which::Active.raw();
             // SAFETY: the request takes a v4l2_subdev_frame_size_enum, which holds no pointers.
             match unsafe { ioctl!(&self.0, IO_VIDIOC_SUBDEV_ENUM_FRAME_SIZE, &mut e) } {
-                Ok(()) => sizes.push((e.max_width, e.max_height)),
-                Err(e) if e.errno() == Some(libc::EINVAL) && index > 0 => return Ok(sizes),
+                Ok(()) => {
+                    let largest = (e.max_width, e.max_height);
+                    sizes.push(largest);
+                    if let Some((w, h)) = preview {
+                        let size = (w.max(e.min_width).min(e.max_width), h.max(e.min_height).min(e.max_height));
+                        if size != largest {
+                            sizes.push(size);
+                        }
+                    }
+                }
+                Err(e) if e.errno() == Some(libc::EINVAL) && index > 0 => break,
                 Err(e) => return Err(e),
             }
         }
+        Ok(sizes)
     }
 
     pub fn format(&self, pad: u16, which: Which) -> Result<MbusFormat> {
