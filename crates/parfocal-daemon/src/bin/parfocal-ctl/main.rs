@@ -11,16 +11,18 @@ use std::{
     error::Error,
     io::{self, Write},
     path::{Path, PathBuf},
-    process::ExitCode,
+    process::{Command, ExitCode},
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 const USAGE: &str = "\
-usage: parfocal-ctl [--data DIR] list
+usage: parfocal-ctl use parfocal|libcamera
+       parfocal-ctl [--data DIR] list
        parfocal-ctl dump-graph [--device /dev/mediaN] [--raw]
        parfocal-ctl [--data DIR] capture-raw --device CAMERA [--frames N] [--out DIR] [options]
 
+use          choose who gives your apps the cameras, now and after a restart
 list         show each camera with its matched backend, profile and tuning
 dump-graph   show every entity and link, and the active formats of subdevices
   --raw      print the kernel's topology in the form the unit tests read
@@ -40,6 +42,7 @@ measure-delays --device CAMERA
 
 struct Args {
     command: String,
+    source: String,
     data: PathBuf,
     device: Option<PathBuf>,
     raw: bool,
@@ -50,6 +53,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> std::result::Result<Args, S
     let mut args = args.peekable();
     let mut parsed = Args {
         command: String::new(),
+        source: String::new(),
         data: "/usr/share/parfocal".into(),
         device: None,
         raw: false,
@@ -72,6 +76,10 @@ fn parse_args(args: impl Iterator<Item = String>) -> std::result::Result<Args, S
             "--digital-gain" => capture.controls.digital_gain = Some(number(value()?)?),
             "--vblank" => capture.controls.vblank = Some(number(value()?)?),
             "--focus" => capture.controls.focus = Some(number(value()?)?),
+            "use" if parsed.command.is_empty() => {
+                parsed.source = value()?;
+                parsed.command = arg;
+            }
             "list" | "dump-graph" | "capture-raw" | "measure-delays" if parsed.command.is_empty() => {
                 parsed.command = arg
             }
@@ -81,6 +89,9 @@ fn parse_args(args: impl Iterator<Item = String>) -> std::result::Result<Args, S
     let capturing = parsed.command == "capture-raw";
     match parsed.command.as_str() {
         "" => Err("no command given".into()),
+        "use" if !["parfocal", "libcamera"].contains(&parsed.source.as_str()) => {
+            Err("use takes parfocal or libcamera".into())
+        }
         "list" if parsed.device.is_some() => Err("list takes no --device".into()),
         "capture-raw" | "measure-delays" if parsed.device.is_none() => Err("--device is missing".into()),
         "capture-raw" if parsed.capture.frames == 0 => Err("--frames has to be at least 1".into()),
@@ -104,6 +115,7 @@ fn main() -> ExitCode {
     };
     let out = &mut io::stdout().lock();
     let done = match args.command.as_str() {
+        "use" => choose(&args.source),
         "list" => list(out, &args),
         "dump-graph" => dump_graph(out, &args),
         "capture-raw" => capture::run(out, &args),
@@ -129,6 +141,20 @@ fn joined(list: &[String]) -> String {
     } else {
         list.join(", ")
     }
+}
+
+/// A program that calls the D-Bus name would start a service that is only stopped or disabled.
+fn choose(source: &str) -> Result<bool> {
+    let commands: &[&[&str]] = match source {
+        "parfocal" => &[&["unmask"], &["start"]],
+        _ => &[&["mask", "--now"]],
+    };
+    for command in commands {
+        if !Command::new("systemctl").arg("--user").args(*command).arg("parfocald.service").status()?.success() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Returns false when a device could not be read.
