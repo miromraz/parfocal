@@ -50,8 +50,12 @@ const SLOW_FRAME_NS: f64 = 1e9 / 15.0;
 const VIDEO: (u32, u32) = (1920, 1088);
 /// The same for 2160p.
 const UHD: (u32, u32) = (3840, 2176);
-/// The same for 720p, in slow motion.
-const SLOW: (u32, u32) = (1280, 736);
+/// The same for 720p.
+const HD: (u32, u32) = (1280, 736);
+/// The same for 1440 lines and columns.
+const SQUARE: (u32, u32) = (1536, 1440);
+/// The same for 2400x1080, the shape of a phone's screen.
+const FULL: (u32, u32) = (2432, 1088);
 /// The image processors can enlarge a picture with fewer columns to that, but not from less.
 const UHD_COLUMNS: u32 = 3264;
 /// The ISP cannot measure less than this.
@@ -131,7 +135,8 @@ impl StockTuning {
     /// How the hardware makes pictures of this size, if it can, and the settings for that.
     fn plan(&self, mode: Mode) -> (Option<StreamUse>, Option<Arc<[u8]>>) {
         let size = (mode.format.width, mode.format.height);
-        if let Some(video) = self.video.as_ref().filter(|_| size == UHD) {
+        // The image processor has the same program for both. The GPU makes FULL of its picture.
+        if let Some(video) = self.video.as_ref().filter(|_| [UHD, FULL].contains(&size)) {
             return (Some(StreamUse::Processed { size }), Some(self.uhd.as_ref().unwrap_or(video).clone()));
         }
         if let Some(photos) = self.photos.as_ref().filter(|_| size.0 > VIDEO.0) {
@@ -142,7 +147,9 @@ impl StockTuning {
             31..=60 => &self.fast,
             _ => &self.slow,
         };
-        let video = video.as_ref().filter(|_| size == VIDEO || fast(mode));
+        let video = video.as_ref().filter(|_| records(mode));
+        // The program for recordings has these lines, and the GPU shrinks its picture.
+        let size = if size == HD && !fast(mode) { VIDEO } else { size };
         (hardware_fits(mode).then_some(StreamUse::Processed { size }), video.or(self.pictures.as_ref()).cloned())
     }
 }
@@ -777,7 +784,8 @@ fn all_pixels(job: &Job, backend: &mut CamssBackend, faces: Vec<Part>) -> io::Re
 
 /// Recorders ask for these sizes.
 fn records(mode: Mode) -> bool {
-    [VIDEO, UHD].contains(&(mode.format.width, mode.format.height)) || fast(mode)
+    let size = (mode.format.width, mode.format.height);
+    [VIDEO, UHD, HD, SQUARE, FULL].contains(&size) || fast(mode)
 }
 
 /// More frames than a sensor makes from its whole view.
@@ -1004,16 +1012,18 @@ pub fn largest(raw: &[(u32, u32)]) -> Option<(u32, u32)> {
 }
 
 impl StockTuning {
-    /// Sizes that only the image processors can deliver at their rate, for a sensor with these
-    /// raw sizes and services.
+    /// Sizes for recordings that need the image processors, for a sensor with these raw sizes and
+    /// services.
     pub fn output_modes(&self, raw: &[(u32, u32)], services: &[ControlService]) -> Vec<Mode> {
-        let uhd = self.video.is_some() && raw.iter().any(|r| r.0 >= UHD_COLUMNS);
+        let large = self.video.is_some() && raw.iter().any(|r| r.0 >= UHD_COLUMNS);
         let fast = services.iter().filter(|s| raw.contains(&s.readout)).filter_map(|s| match s.fps? {
             60 => self.fast.as_ref().map(|_| (VIDEO, 60)),
-            fps => self.slow.as_ref().map(|_| (SLOW, fps)),
+            fps => self.slow.as_ref().map(|_| (HD, fps)),
         });
-        uhd.then_some((UHD, 30))
-            .into_iter()
+        let sizes = if large { &[UHD, HD, SQUARE, FULL][..] } else { &[] };
+        sizes
+            .iter()
+            .map(|size| (*size, 30))
             .chain(fast)
             .filter_map(|((width, height), fps)| {
                 Some(Mode { format: output_format(width, height, NV12).ok()?, fps: (fps, 1) })
@@ -1443,8 +1453,11 @@ mod tests {
         assert_eq!(plan(&StockTuning { uhd: None, ..all.clone() }, UHD.0, UHD.1).1, all.video);
         let sixty = Mode { format: output_format(VIDEO.0, VIDEO.1, NV12).unwrap(), fps: (60, 1) };
         assert_eq!(all.plan(sixty), (Some(StreamUse::Processed { size: VIDEO }), all.fast.clone()));
-        let slow = Mode { format: output_format(SLOW.0, SLOW.1, NV12).unwrap(), fps: (240, 1) };
-        assert_eq!(all.plan(slow), (Some(StreamUse::Processed { size: SLOW }), all.slow.clone()));
+        let slow = Mode { format: output_format(HD.0, HD.1, NV12).unwrap(), fps: (240, 1) };
+        assert_eq!(all.plan(slow), (Some(StreamUse::Processed { size: HD }), all.slow.clone()));
+        assert_eq!(plan(&all, HD.0, HD.1), (Some(StreamUse::Processed { size: VIDEO }), all.video.clone()));
+        assert_eq!(plan(&all, SQUARE.0, SQUARE.1), (Some(StreamUse::Processed { size: SQUARE }), all.video.clone()));
+        assert_eq!(plan(&all, FULL.0, FULL.1), (Some(StreamUse::Processed { size: FULL }), all.uhd.clone()));
         let size = (4608, 3456);
         assert_eq!(plan(&all, 4608, 3456), (Some(StreamUse::Photo { size }), all.photos.clone()));
         // Too large for the image processor, so the GPU has to do it.
