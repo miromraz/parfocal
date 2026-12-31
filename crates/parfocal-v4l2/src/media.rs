@@ -10,7 +10,8 @@ use std::{
 pub mod function {
     pub use crate::abi::{
         MEDIA_ENT_F_CAM_SENSOR as SENSOR, MEDIA_ENT_F_FLASH as FLASH, MEDIA_ENT_F_IO_V4L as VIDEO_IO,
-        MEDIA_ENT_F_LENS as LENS,
+        MEDIA_ENT_F_LENS as LENS, MEDIA_ENT_F_PROC_VIDEO_PIXEL_FORMATTER as FORMATTER,
+        MEDIA_ENT_F_VID_IF_BRIDGE as BRIDGE, MEDIA_ENT_F_VID_MUX as MUX,
     };
 }
 

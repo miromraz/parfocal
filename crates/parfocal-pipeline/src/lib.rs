@@ -3,6 +3,7 @@
 pub mod camss;
 pub mod choice;
 pub mod developer;
+pub mod generic;
 mod helper;
 mod ipe;
 mod phase;
@@ -16,6 +17,7 @@ use parfocal_discovery::{Camera, MediaGraph};
 use parfocal_v4l2::{BayerOrder, ControlInfo, DmaBuf, Frame, PixelFormat, Rect};
 use std::{fmt, os::fd::BorrowedFd};
 
+pub use camss::{CaptureBackend, CaptureDevice};
 pub use ipe::WHOLE_WIDTH;
 pub use stock::ShadingMesh;
 
@@ -75,6 +77,7 @@ pub enum StreamUse {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StreamConfig {
     pub format: PixelFormat,
+    /// None for monochrome and processed frames. Check the fourcc to distinguish them.
     pub bayer: Option<BayerOrder>,
     pub sensor: Option<SensorMode>,
 }

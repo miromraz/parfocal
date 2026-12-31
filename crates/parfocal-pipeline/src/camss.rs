@@ -1,6 +1,7 @@
-//! Capture on Qualcomm CAMSS, raw (RDI) or through the VFE's pixel path (PIX).
+//! Common capture lifecycle and Qualcomm CAMSS setup (RDI and PIX).
 
 use crate::{
+    generic,
     ipe::{Ipe, Program},
     phase::{self, Phase},
     photo::Photo,
@@ -23,15 +24,18 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
+pub use CaptureBackend as CamssBackend;
+pub use CaptureDevice as CamssDevice;
+
 /// Shared by every camera on the device. Reserved against other programs, including libcamera.
 #[derive(Debug)]
-pub struct CamssDevice {
+pub struct CaptureDevice {
     media: MediaDevice,
     original: Vec<Link>,
     in_use: Mutex<HashSet<u32>>,
 }
 
-impl CamssDevice {
+impl CaptureDevice {
     pub fn open(path: &Path) -> Result<Arc<Self>> {
         let media = MediaDevice::open(path)?;
         media.lock().map_err(|e| match e.errno() {
@@ -42,6 +46,14 @@ impl CamssDevice {
         Ok(Arc::new(Self { media, original, in_use: Mutex::default() }))
     }
 
+    fn enable(&self, graph: &MediaGraph, route: &[Link]) -> Result<()> {
+        let steps = conflicts(graph, route).map(|l| (l, false));
+        for (link, enable) in steps.chain(route.iter().filter(|l| !l.enabled()).map(|l| (l, true))) {
+            self.media.setup_link(link, enable)?;
+        }
+        Ok(())
+    }
+
     /// The last stream puts the links back. An earlier one could break a camera that still runs.
     fn release(&self, entities: &[u32]) -> Result<()> {
         let mut in_use = self.in_use();
@@ -49,10 +61,14 @@ impl CamssDevice {
         if !in_use.is_empty() {
             return Ok(());
         }
+        self.restore(&self.original)
+    }
+
+    fn restore(&self, original: &[Link]) -> Result<()> {
         let now = self.media.topology()?.links;
         let changed = |enable| {
             let now = &now;
-            self.original.iter().filter(move |old| {
+            original.iter().filter(move |old| {
                 let same = now.iter().find(|l| (l.source, l.sink) == (old.source, old.sink));
                 old.enabled() == enable && same.is_some_and(|l| l.enabled() != enable)
             })
@@ -145,22 +161,32 @@ pub fn rank_modes(mut modes: Vec<(MbusFormat, Rect)>, stream: StreamUse) -> Vec<
 }
 
 fn sensor_modes(sensor: &Subdev) -> Result<Vec<(MbusFormat, Rect)>> {
+    modes_on(sensor, 0, None, |c| BayerOrder::from_mbus(c).is_some())
+}
+
+pub(crate) fn modes_on(
+    sensor: &Subdev,
+    pad: u16,
+    preview: Option<(u32, u32)>,
+    accepts: impl Fn(u32) -> bool,
+) -> Result<Vec<(MbusFormat, Rect)>> {
     let mut modes = vec![];
-    for code in sensor.bus_codes(0)?.into_iter().filter(|&c| BayerOrder::from_mbus(c).is_some()) {
-        for (width, height) in sensor.frame_sizes(0, code)? {
-            let mode = sensor.set_format(0, Which::Try, MbusFormat { width, height, code })?;
+    for code in sensor.bus_codes(pad)?.into_iter().filter(|&c| accepts(c)) {
+        let sizes = sensor.frame_sizes(pad, code)?;
+        for (width, height) in sizes.into_iter().chain(preview) {
+            let mode = sensor.set_format(pad, Which::Try, MbusFormat { width, height, code })?;
             if mode.code != code || mode.width == 0 || mode.height == 0 {
                 continue;
             }
             // Without selection support, assume that the mode shows the whole view.
             let whole = Rect { left: 0, top: 0, width: u32::MAX, height: u32::MAX };
-            modes.push((mode, sensor.selection(0, Which::Try, selection::CROP).unwrap_or(whole)));
+            modes.push((mode, sensor.selection(pad, Which::Try, selection::CROP).unwrap_or(whole)));
         }
     }
     Ok(modes)
 }
 
-fn open_sensor(graph: &MediaGraph, camera: &Camera) -> Result<Subdev> {
+pub(crate) fn open_sensor(graph: &MediaGraph, camera: &Camera) -> Result<Subdev> {
     let devnode = graph.entities.get(&camera.sensor).and_then(|e| e.devnode.as_ref());
     Ok(Subdev::open(devnode.ok_or_else(|| Error::Unsupported("the sensor has no device node".into()))?)?)
 }
@@ -180,6 +206,7 @@ pub fn gain_codes(graph: &MediaGraph, camera: &Camera) -> Result<(i32, i32)> {
     Ok((gain.min, gain.max))
 }
 
+#[derive(Default)]
 struct Active {
     entities: Vec<u32>,
     sensor: Option<Subdev>,
@@ -210,8 +237,9 @@ impl Active {
     }
 }
 
-pub struct CamssBackend {
-    device: Arc<CamssDevice>,
+pub struct CaptureBackend {
+    generic: bool,
+    device: Arc<CaptureDevice>,
     active: Option<Active>,
     tuning: Option<Arc<Tree>>,
     ipe_failed: bool,
@@ -227,9 +255,10 @@ pub struct CamssBackend {
 const INPUTS: u32 = 7;
 const PHOTOS: u32 = 3;
 
-impl CamssBackend {
-    pub fn new(device: Arc<CamssDevice>) -> Self {
+impl CaptureBackend {
+    pub fn new(device: Arc<CaptureDevice>) -> Self {
         Self {
+            generic: false,
             device,
             active: None,
             tuning: None,
@@ -241,6 +270,65 @@ impl CamssBackend {
             phase: false,
             merge: false,
         }
+    }
+
+    pub fn generic(device: Arc<CaptureDevice>) -> Self {
+        let mut backend = Self::new(device);
+        backend.generic = true;
+        backend
+    }
+
+    fn configure_generic(&mut self, graph: &MediaGraph, camera: &Camera, stream: StreamUse) -> Result<StreamConfig> {
+        if !matches!(stream, StreamUse::Preview { .. } | StreamUse::Still { .. }) {
+            return Err(Error::Unsupported("generic receivers only deliver raw frames".into()));
+        }
+        let mut graph = graph.clone();
+        let mut busy = self.device.in_use();
+        graph.links = self.device.media.topology()?.links;
+        let mut error = Error::Unsupported(format!("no raw route for {}", camera.id));
+        let routes = graph.raw_routes(camera.sensor, &busy);
+        if routes.is_empty() && !graph.raw_routes(camera.sensor, &HashSet::new()).is_empty() {
+            return Err(Error::Busy(format!("a running camera shares hardware with {}", camera.id)));
+        }
+        for route in routes {
+            // The kernel also validates fixed links to other consumers of the same pixels.
+            let fixed: Vec<_> = graph
+                .links
+                .iter()
+                .copied()
+                .filter(|l| {
+                    l.immutable()
+                        && l.enabled()
+                        && graph.entities[&l.sink.entity].function != function::VIDEO_IO
+                        && route.iter().any(|r| r.source == l.source && r.sink != l.sink)
+                })
+                .collect();
+            if fixed.iter().any(|l| busy.contains(&l.sink.entity)) {
+                error = Error::Busy(format!("a fixed link of {} is in use", camera.id));
+                continue;
+            }
+            let all = [&route[..], &fixed[..]].concat();
+            let result = generic::negotiate(&graph, &route, &fixed, stream, || self.device.enable(&graph, &all));
+            match result {
+                Ok((sensor, node, config)) => {
+                    let entities: Vec<_> =
+                        [camera.sensor].into_iter().chain(all.iter().map(|l| l.sink.entity)).collect();
+                    busy.extend(&entities);
+                    let lens = camera
+                        .lens
+                        .and_then(|id| open(&graph, id).ok())
+                        .filter(|l| l.control(control::FOCUS_ABSOLUTE).is_ok());
+                    self.active =
+                        Some(Active { entities, sensor: Some(sensor), lens, node: Some(node), ..Default::default() });
+                    return Ok(config);
+                }
+                Err(e) => {
+                    error = e;
+                    self.device.restore(&graph.links)?;
+                }
+            }
+        }
+        Err(error)
     }
 
     fn configure(&mut self, graph: &MediaGraph, camera: &Camera, stream: StreamUse) -> Result<StreamConfig> {
@@ -283,43 +371,16 @@ impl CamssBackend {
             let sinks = all.iter().chain(beside.iter().flatten()).map(|l| l.sink.entity);
             let entities: Vec<u32> = [camera.sensor].into_iter().chain(sinks).collect();
             in_use.extend(&entities);
-            self.active = Some(Active {
-                entities,
-                sensor: None,
-                lens: None,
-                node: None,
-                pool: None,
-                isp: None,
-                ipe: None,
-                photo: None,
-                raws: None,
-                phase: None,
-                whole: whole_readout,
-                readout_ns: 0,
-                line_ns: 0.0,
-                merges: false,
-                captured: None,
-                windows: None,
-            });
-            let steps = conflicts(graph, &all).map(|l| (l, false));
-            for (link, enable) in steps.chain(all.iter().filter(|l| !l.enabled()).map(|l| (l, true))) {
-                self.device.media.setup_link(link, enable)?;
-            }
+            self.active = Some(Active { entities, whole: whole_readout, ..Default::default() });
+            self.device.enable(graph, &all)?;
             (route, beside, focus)
         };
         let graph = &graph;
         let Some(active) = &mut self.active else { unreachable!("set above") };
 
-        let open = |id: u32| -> Result<Subdev> {
-            let devnode = graph.entities.get(&id).and_then(|e| e.devnode.as_ref());
-            let missing = || Error::Unsupported(format!("entity {id} has no device node"));
-            Ok(Subdev::open(devnode.ok_or_else(missing)?)?)
-        };
+        let open = |id| open(graph, id);
         let sensor = open(camera.sensor)?;
-        let stages = route
-            .windows(2)
-            .map(|pair| Ok((open(pair[0].sink.entity)?, pair[0].sink, pair[1].source)))
-            .collect::<Result<Vec<_>>>()?;
+        let stages = stages(graph, &route)?;
         let mut modes = sensor_modes(&sensor)?;
         let whole = modes.iter().map(|m| m.1).reduce(around);
         if output == Output::Processed {
@@ -509,8 +570,23 @@ fn share(part: Rect, whole: Rect) -> [f32; 4] {
     [left / width, top / height, part.width as f32 / width, part.height as f32 / height]
 }
 
+pub(crate) fn open(graph: &MediaGraph, id: u32) -> Result<Subdev> {
+    let devnode = graph.entities.get(&id).and_then(|e| e.devnode.as_ref());
+    let missing = || Error::Unsupported(format!("entity {id} has no device node"));
+    Ok(Subdev::open(devnode.ok_or_else(missing)?)?)
+}
+
+pub(crate) fn stages(graph: &MediaGraph, route: &[Link]) -> Result<Vec<(Subdev, PadId, PadId)>> {
+    route.windows(2).map(|pair| Ok((open(graph, pair[0].sink.entity)?, pair[0].sink, pair[1].source))).collect()
+}
+
 /// Every stage has to pass the format on unchanged, and the last one has to deliver `last`.
-fn propagate(stages: &[(Subdev, PadId, PadId)], which: Which, format: MbusFormat, last: MbusFormat) -> Result<()> {
+pub(crate) fn propagate(
+    stages: &[(Subdev, PadId, PadId)],
+    which: Which,
+    format: MbusFormat,
+    last: MbusFormat,
+) -> Result<()> {
     for (i, (stage, sink, source)) in stages.iter().enumerate() {
         let out = if i + 1 == stages.len() { last } else { format };
         for (pad, want) in [(sink.index, format), (source.index, out)] {
@@ -531,13 +607,19 @@ pub(crate) fn check_layout(got: &PixelFormat, size: (u32, u32), fourcc: FourCc, 
     Ok(())
 }
 
-impl PipelineBackend for CamssBackend {
+impl PipelineBackend for CaptureBackend {
     fn match_topology(&self, graph: &MediaGraph, camera: &Camera) -> bool {
+        if self.generic {
+            return !graph.raw_routes(camera.sensor, &HashSet::new()).is_empty();
+        }
         graph.bridge.info.driver == "qcom-camss" && route(graph, camera.sensor, Output::Raw, &HashSet::new()).is_some()
     }
 
     fn configure_streams(&mut self, graph: &MediaGraph, camera: &Camera, stream: StreamUse) -> Result<StreamConfig> {
         self.teardown()?;
+        if self.generic {
+            return self.configure_generic(graph, camera, stream);
+        }
         self.configure(graph, camera, stream).inspect_err(|_| {
             let _ = self.teardown();
         })
@@ -615,7 +697,7 @@ impl PipelineBackend for CamssBackend {
             Some(Active { ipe: Some(ipe), .. }) => ipe.give(buffer).inspect_err(|_| self.ipe_failed = true)?,
             _ => self.pool()?.queue(buffer, None)?,
         }
-        // CAMSS has no Request API.
+        // Subdevice controls were written immediately.
         Ok(ControlTiming::Delayed)
     }
 
@@ -725,7 +807,7 @@ impl PipelineBackend for CamssBackend {
     }
 }
 
-impl CamssBackend {
+impl CaptureBackend {
     fn isp(&mut self) -> Result<&mut Titan170> {
         self.active.as_mut().and_then(|a| a.isp.as_mut()).ok_or_else(not_ready)
     }
@@ -735,7 +817,7 @@ impl CamssBackend {
     }
 }
 
-impl HardwareIspBackend for CamssBackend {
+impl HardwareIspBackend for CaptureBackend {
     fn keep_raw(&mut self, buffers: u32) {
         self.keep_raw = buffers;
     }
@@ -809,7 +891,7 @@ impl HardwareIspBackend for CamssBackend {
     }
 }
 
-impl Drop for CamssBackend {
+impl Drop for CaptureBackend {
     fn drop(&mut self) {
         let _ = self.teardown();
     }

@@ -171,3 +171,33 @@ fn other_devices_are_refused() {
     let missing = Subdev::open("/dev/v4l-subdev-missing".as_ref()).unwrap_err();
     assert!(missing.to_string().contains("/dev/v4l-subdev-missing"), "{missing}");
 }
+
+#[test]
+#[ignore = "needs the vivid module and root"]
+fn vivid_raw_storage() {
+    let media = media("vivid");
+    let formats = vivid_capture(&media).formats().unwrap();
+    for code in [b"BA81", b"RG10", b"GB12", b"GREY", b"Y10 ", b"Y12 "] {
+        let fourcc = FourCc(u32::from_le_bytes(*code));
+        assert!(formats.contains(&fourcc), "{fourcc}");
+        let raw = RawFormat::from_fourcc(fourcc).unwrap();
+        let video = vivid_capture(&media);
+        let got = video.set_format(640, 360, fourcc).unwrap();
+        assert_eq!(got.fourcc, fourcc);
+        assert!(got.stride >= raw.packing.line_bytes(got.width));
+        let mut pool = video.into_pool(3).unwrap();
+        for index in 0..pool.buffers().len() {
+            pool.queue(index as u32, None).unwrap();
+        }
+        pool.start().unwrap();
+        wait(pool.as_fd(), libc::POLLIN);
+        let frame = pool.dequeue().unwrap().unwrap();
+        assert!(!frame.corrupt && frame.bytes_used >= got.stride * got.height);
+        // SAFETY: this buffer stays dequeued until the mapping is dropped.
+        let data = unsafe { pool.buffers()[frame.index as usize].map() }.unwrap();
+        let row = &data[(got.height / 2 * got.stride) as usize..];
+        assert!((1..got.width as usize).any(|x| raw.packing.sample(row, x) != raw.packing.sample(row, 0)));
+        drop(data);
+        pool.stop().unwrap();
+    }
+}

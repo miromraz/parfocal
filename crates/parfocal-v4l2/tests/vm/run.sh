@@ -4,7 +4,7 @@
 #   run.sh VMLINUZ MODULES_DIR TEST_BINARY...
 #
 # MODULES_DIR is a /lib/modules/VERSION directory. `cargo test --no-run` prints the
-# test binaries. The ones with ignored tests are parfocal-v4l2's virtual_drivers and
+# test binaries. Include parfocal-v4l2's virtual_drivers, parfocal-pipeline's generic and
 # parfocal-discovery's unit tests.
 # Needs qemu-system-x86_64, a static busybox, cpio, xz and zstd. Not root.
 set -euo pipefail

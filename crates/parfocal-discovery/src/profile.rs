@@ -10,6 +10,7 @@ use std::{
 #[serde(rename_all = "kebab-case")]
 pub enum BackendKind {
     QcomCamssRdi,
+    GenericRaw,
     HardwareIsp,
 }
 
@@ -224,6 +225,13 @@ impl Profiles {
             return self.bridges.iter().find(|b| b.driver.as_ref() == Some(&bridge.info.driver));
         }
         bridge.compatible().iter().find_map(|c| self.bridges.iter().find(|b| b.compatible.contains(c)))
+    }
+
+    pub fn backend(&self, graph: &MediaGraph, camera: &Camera) -> Option<BackendKind> {
+        if let Some(rule) = self.bridge(&graph.bridge) {
+            return Some(rule.backend);
+        }
+        (!graph.raw_routes(camera.sensor, &Default::default()).is_empty()).then_some(BackendKind::GenericRaw)
     }
 
     /// Each setting comes from the most specific matching rule that has it.

@@ -1,7 +1,7 @@
 use crate::{sysfs::device_number, Device, Result, Roots};
 use parfocal_v4l2::{function, DeviceInfo, Link, MediaDevice, MediaTopology, Pad};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet, VecDeque},
     path::{Path, PathBuf},
 };
 
@@ -103,6 +103,36 @@ impl MediaGraph {
     fn csiphy(&self, sensor: u32) -> Option<u32> {
         let names = self.downstream(sensor).into_iter().filter_map(|id| Some(&self.entities.get(&id)?.name));
         names.filter_map(|name| name.rsplit_once("csiphy")).next()?.1.parse().ok()
+    }
+
+    /// Shortest paths first. Do not follow an ISP, debayer or scaler to its processed output.
+    pub fn raw_routes(&self, sensor: u32, busy: &HashSet<u32>) -> Vec<Vec<Link>> {
+        let mut routes = vec![];
+        let mut queue = VecDeque::from([(sensor, Vec::new())]);
+        let mut seen = HashSet::new();
+        while let Some((id, path)) = queue.pop_front() {
+            if busy.contains(&id) || !seen.insert(id) {
+                continue;
+            }
+            let Some(entity) = self.entities.get(&id).filter(|e| e.devnode.is_some()) else { continue };
+            match entity.function {
+                function::VIDEO_IO => {
+                    routes.push(path);
+                    continue;
+                }
+                function::BRIDGE | function::MUX | function::FORMATTER => (),
+                function::SENSOR if id == sensor => (),
+                _ => continue,
+            }
+            let mut links: Vec<_> = self.outgoing(id).filter(|l| l.enabled() || !l.immutable()).collect();
+            links.sort_by_key(|l| !l.enabled());
+            for link in links {
+                let mut next = path.clone();
+                next.push(*link);
+                queue.push_back((link.sink.entity, next));
+            }
+        }
+        routes
     }
 
     pub fn downstream(&self, entity: u32) -> Vec<u32> {
