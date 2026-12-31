@@ -21,8 +21,10 @@ use parfocal_v4l2::{DmaBuf, Frame, Rect};
 use std::{
     cell::RefCell,
     collections::VecDeque,
-    fs, io, mem,
-    os::fd::BorrowedFd,
+    fs,
+    io::{self, Read, Write},
+    mem,
+    os::{fd::BorrowedFd, unix::net::UnixStream},
     path::{Path, PathBuf},
     rc::Rc,
     sync::{
@@ -68,6 +70,16 @@ const RESTARTS: u32 = 3;
 /// Keep a photo's exposure from a control service for this many frames. Without statistics for
 /// the service, our own control has to do it if the stream lasts longer.
 const PHOTO_FRAMES: u32 = 30;
+/// The tone curve of a control service while another program applies the tones.
+const FLAT: [u32; 128] = {
+    let mut curve = [0; 128];
+    let mut i = 0;
+    while i < 64 {
+        curve[i] = 4096;
+        i += 1;
+    }
+    curve
+};
 /// A camera that was just closed can need this long to let go of shared hardware.
 const CLOSING: Duration = Duration::from_millis(2500);
 
@@ -149,11 +161,15 @@ impl StockTuning {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Finished {
     pub buffer: u32,
     pub sequence: u32,
     pub timestamp_ns: i64,
+    /// For a program that applies the tones, only while the picture has none: the exposure in
+    /// milliseconds times the gain of the sensor, the gain of the image processor, and the notes
+    /// of the control service.
+    pub light: Option<[f32; 18]>,
 }
 
 /// What the last finished frame was taken with.
@@ -204,6 +220,8 @@ pub struct SoftIspCamera {
     photo_mode: Wish,
     /// How many raw frames other programs want at once.
     lending: u32,
+    /// The program that applies the tones, until it closes the other end.
+    painter: Option<UnixStream>,
     /// Until when `chosen` and `photos_wanted` count. PipeWire can end and start a stream while
     /// it negotiates, and an app does it between two pictures.
     expires: Option<Instant>,
@@ -302,6 +320,7 @@ impl SoftIspCamera {
             photos_wanted: false,
             photo_mode: Wish::default(),
             lending: 0,
+            painter: None,
             expires: None,
             running: None,
             leaving: None,
@@ -321,7 +340,27 @@ impl SoftIspCamera {
     }
 
     fn wanted(&self) -> Manual {
-        merge(self.manual, self.controls())
+        Manual { flat: self.painter.is_some(), ..merge(self.manual, self.controls()) }
+    }
+
+    /// Give the picture no tones, for a program that applies its own. What it needs for that
+    /// goes through this socket for each frame.
+    pub fn leave_tones(&mut self, to: UnixStream) {
+        self.painter = Some(to);
+        self.set_manual(self.manual);
+    }
+
+    fn tell_painter(&mut self, finished: &[Finished]) {
+        let Some(painter) = &mut self.painter else { return };
+        let gone = matches!(painter.read(&mut [0]), Ok(0));
+        // One that does not read for seconds has no use for this either.
+        let told = finished.iter().filter_map(|f| Some((f.sequence, f.light?))).try_for_each(|(sequence, light)| {
+            painter.write_all(&[&sequence.to_le_bytes()[..], &light.map(f32::to_le_bytes).concat()].concat())
+        });
+        if gone || told.is_err() {
+            self.painter = None;
+            self.set_manual(self.manual);
+        }
     }
 
     /// An app that uses D-Bus has no way to tell PipeWire the same.
@@ -495,6 +534,7 @@ impl SoftIspCamera {
         let mut finished = vec![];
         let failure = match r.advance(self.tuning.as_ref(), &mut finished) {
             Ok(()) if r.worker.is_some() || r.last_frame.elapsed() < STALLED => {
+                self.tell_painter(&finished);
                 self.take_all_pixels()?;
                 return Ok(finished);
             }
@@ -1288,7 +1328,13 @@ impl<C: HardwareIspBackend, I: SoftIsp<Error = io::Error> + Send + 'static> Runn
             let sequence = self.first_sequence.wrapping_add(frame.sequence);
             self.next_sequence = sequence.wrapping_add(1);
             // Before `requeue`, which can fail. The picture is good in any case.
-            finished.push(Finished { buffer, sequence, timestamp_ns: frame.timestamp_ns });
+            let light = used.light.filter(|l| l.tones == Some(FLAT)).and_then(|l| l.notes).map(|notes| {
+                let sensor = f64::from(used.exposure.lines) * started.line_ns / 1e6 * f64::from(used.exposure.gain);
+                let mut light = [sensor as f32, used.digital_gain].to_vec();
+                light.extend(notes);
+                light.try_into().unwrap()
+            });
+            finished.push(Finished { buffer, sequence, timestamp_ns: frame.timestamp_ns, light });
             requeue(capture, &frame)?;
             self.restarts = 0;
         }
@@ -1927,6 +1973,30 @@ mod tests {
         }
         assert_eq!(got, [0, 1, 1].map(|n: usize| kinds[n].exposure_lines));
         assert!(!r.photos.busy(), "photos can go on");
+    }
+
+    #[test]
+    fn a_picture_without_tones_says_how_it_was_exposed() {
+        let mut r = running();
+        let mut decision = crate::service::tests::decision_for_tests();
+        decision.light.notes = Some([2.0; 16]);
+        let mut frame = 0;
+        let mut light = |tones| {
+            decision.light.tones = tones;
+            parts(&mut r).started.control.follow(decision);
+            let mut finished = vec![];
+            // The first ones were on their way already.
+            for _ in 0..6 {
+                parts(&mut r).capture.ready.push_back(frame);
+                r.advance(None, &mut finished).unwrap();
+                r.free.push_back(finished.last().unwrap().buffer);
+                frame += 1;
+            }
+            finished[5].light
+        };
+        assert_eq!(light(None), None);
+        let got = light(Some(FLAT)).unwrap();
+        assert!(got[0] > 0.0 && got[1] > 0.0 && got[2..] == [2.0; 16], "{got:?}");
     }
 
     #[test]

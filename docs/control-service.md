@@ -70,8 +70,11 @@ make photos of the raw frames. parfocal hands them on unread. Zeros mean that th
 yet.
 
 `A3C1` has no answer and holds for all later statistics: `f32` brightness correction in stops,
-`u32` 1 to lock the exposure, 4 × `f32` left, top, width and height of the part that counts, as
-fractions of the readout. All zero means the whole picture.
+`u32` 1 to lock the exposure, 2 to leave the tones to another program, 3 for both, 4 × `f32` left, top, width and height of the part that counts, as
+fractions of the readout. All zero means the whole picture. For the tones of another program, the
+service exposes as for a photo of several frames, makes the picture only as bright as the
+highlights allow, and answers with a flat curve: factors of 4096 and slopes of 0. One that does not
+know this ignores it.
 
 `A3B1` asks how to take up to four photos now: four pairs of `i8`, first 1 if the photo has a
 brightness correction, then that in tenths of a stop. The answer is `A3E1`, `u32 status` and for

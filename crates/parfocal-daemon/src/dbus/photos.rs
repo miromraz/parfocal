@@ -2,7 +2,11 @@ use super::{Command, Requests};
 use crate::{Order, Part, Photo, RawFrame, RawFrames};
 use parfocal_3a::FocusState;
 use parfocal_pipeline::{choice::Wish, developer::Kind};
-use std::{collections::HashMap, io};
+use std::{
+    collections::HashMap,
+    io,
+    os::{fd::OwnedFd, unix::net::UnixStream},
+};
 use zbus::{
     fdo,
     zvariant::{Fd, Value},
@@ -69,6 +73,23 @@ impl Photos {
             return Err(fdo::Error::InvalidArgs("no exposures for frames".into()));
         }
         self.requests.send(Command::Expose(self.id.clone(), self.incarnation, frames))
+    }
+
+    /// Show the picture without a tone curve, as dark as the frames of a photo, for a program that
+    /// gives it the tones of its photos. All viewers of the camera get it like that until the
+    /// program closes the socket. Every message there is about one frame: its number as in
+    /// the picture's header (`u32`), then as `f32` the exposure in milliseconds times the gain of
+    /// the sensor, the gain that the picture has besides, and the 16 `Notes` that `Borrow`
+    /// has, too. Without a control service that can do this, nothing changes and nothing comes.
+    fn leave_tones(&self) -> fdo::Result<Fd<'static>> {
+        let pair = || {
+            let (ours, theirs) = UnixStream::pair()?;
+            ours.set_nonblocking(true)?;
+            Ok((ours, theirs))
+        };
+        let (ours, theirs) = pair().map_err(failure)?;
+        self.requests.send(Command::LeaveTones(self.id.clone(), self.incarnation, ours))?;
+        Ok(OwnedFd::from(theirs).into())
     }
 
     /// Take a photo of this moment while the stream goes on. Returns NV12 data without

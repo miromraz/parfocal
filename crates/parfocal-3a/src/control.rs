@@ -85,6 +85,8 @@ pub struct Manual {
     pub spot: bool,
     /// Search the focus on request only.
     pub focus_once: bool,
+    /// Another program applies the tones. Only a service can expose for that.
+    pub flat: bool,
 }
 
 /// Runs exposure, white balance and focus for one stream.

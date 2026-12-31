@@ -314,6 +314,7 @@ impl Session {
             compensation: manual.exposure_compensation,
             // It would run away from an exposure that it did not choose.
             lock: manual.lock_time || manual.lock_gain || manual.exposure_us.is_some() || manual.gain.is_some(),
+            flat: manual.flat,
             touch: meter.map(part),
         });
     }

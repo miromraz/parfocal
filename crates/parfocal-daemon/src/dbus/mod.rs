@@ -17,7 +17,7 @@ use std::{
     io,
     os::{
         fd::{AsFd, BorrowedFd},
-        unix::net::UnixDatagram,
+        unix::net::{UnixDatagram, UnixStream},
     },
     sync::{
         mpsc::{self, Receiver, SyncSender},
@@ -42,6 +42,7 @@ enum Command {
     Prepare(String, u64, Wish, u32),
     Raws(String, u64, u32, RawReply),
     Expose(String, u64, Vec<(f64, f64)>),
+    LeaveTones(String, u64, UnixStream),
     Photo(String, u64, Order, Reply),
     Prefer(String, Option<u64>, u64),
     Reconnect(SyncSender<Update>),
@@ -245,6 +246,9 @@ impl Bus {
                     if let Err(e) = daemon.camera(&id).unwrap().expose_raws(&frames) {
                         eprintln!("{id}: {e}");
                     }
+                }
+                Command::LeaveTones(id, n, to) if daemon.incarnation(&id) == Some(n) => {
+                    daemon.camera(&id).unwrap().leave_tones(to);
                 }
                 Command::Photo(id, n, order, reply) if daemon.incarnation(&id) == Some(n) => {
                     daemon.camera(&id).unwrap().take_photo(order, reply);

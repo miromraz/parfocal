@@ -134,6 +134,8 @@ pub struct Wishes {
     /// In stops.
     pub compensation: f32,
     pub lock: bool,
+    /// The picture without a tone curve and as dark as the frames of a photo.
+    pub flat: bool,
     /// Left, top, width and height of the part that counts, in fractions of the readout.
     pub touch: Option<[f32; 4]>,
 }
@@ -218,7 +220,7 @@ impl ExposureService {
         let [left, top, width, height] = wishes.touch.unwrap_or_default();
         let mut request = b"A3C1".to_vec();
         request.extend(wishes.compensation.clamp(-2.0, 2.0).to_le_bytes());
-        request.extend(u32::from(wishes.lock).to_le_bytes());
+        request.extend((u32::from(wishes.lock) + 2 * u32::from(wishes.flat)).to_le_bytes());
         request.extend([left, top, width, height].map(f32::to_le_bytes).concat());
         self.wire.send(request, 0);
     }
@@ -434,7 +436,7 @@ pub(crate) mod tests {
             client.write_all(&greeting()).unwrap();
             let mut wishes = [0; 28];
             client.read_exact(&mut wishes).unwrap();
-            assert_eq!((&wishes[..4], Fields(&wishes).float(4), Fields(&wishes).long(8)), (&b"A3C1"[..], 2.0, 1));
+            assert_eq!((&wishes[..4], Fields(&wishes).float(4), Fields(&wishes).long(8)), (&b"A3C1"[..], 2.0, 3));
             assert_eq!(Fields(&wishes).float(24), 0.25);
             for sequence in [5, 6] {
                 let mut request = vec![0; 28 + STATISTICS];
@@ -451,7 +453,7 @@ pub(crate) mod tests {
         });
         let mut service = ExposureService::connect(&path).unwrap();
         assert_eq!((service.first.exposure_lines, service.first.settled), (1000, true));
-        let wishes = Wishes { compensation: 3.0, lock: true, touch: Some([0.5, 0.5, 0.25, 0.25]) };
+        let wishes = Wishes { compensation: 3.0, lock: true, flat: true, touch: Some([0.5, 0.5, 0.25, 0.25]) };
         service.wish(wishes);
         // Nothing new, so nothing goes out.
         service.wish(wishes);
