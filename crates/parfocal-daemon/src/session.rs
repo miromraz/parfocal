@@ -32,6 +32,8 @@ pub(crate) struct Session {
     windows: Option<FocusWindows>,
     /// Statistics for the focus, until the phase image of their frame is there.
     unsharp: Option<RawStatistics>,
+    /// The last frame whose statistics the services got.
+    served: Option<u32>,
     /// Frames since the last phase image.
     blind: u32,
     shading: Option<ShadingService>,
@@ -49,6 +51,12 @@ const RECENT: usize = 8;
 
 /// After this many frames, focus without phase images. Until then they may only be late.
 const BLIND: u32 = 10;
+
+/// Whether the services should get this frame after the last one that they got. A lens follows
+/// 60 steps a second, and the statistics of every frame in slow motion would keep the processor busy.
+fn due(served: Option<u32>, sequence: u32, frame_ns: f64) -> bool {
+    served.is_none_or(|last| f64::from(sequence.wrapping_sub(last)) * frame_ns > 16e6)
+}
 
 /// Services for readouts that they know. One of them has to be there now, or the stream needs
 /// the readout for its frame rate.
@@ -115,6 +123,7 @@ impl Session {
             focus,
             windows: None,
             unsharp: None,
+            served: None,
             blind: 0,
             shading,
             cells: VecDeque::new(),
@@ -215,6 +224,11 @@ impl Session {
                 }
             }
             let used = control.applied(statistics.sequence);
+            let frame_ns = (used.vblank as f64 + f64::from(self.readout.1)) * self.line_ns;
+            if !due(self.served, statistics.sequence, frame_ns) {
+                continue;
+            }
+            self.served = Some(statistics.sequence);
             let (lines, gain_code) = (used.exposure_lines as u32, used.gain_code as u32);
             self.exposure.submit(statistics.sequence, lines, gain_code, &statistics.data)?;
             self.unsharp = Some(statistics);
@@ -409,6 +423,22 @@ mod tests {
         os::unix::net::UnixStream,
         time::{Duration, Instant},
     };
+
+    #[test]
+    fn services_get_at_most_60_frames_a_second() {
+        for (fps, expected) in [(30.0, 1), (60.0, 1), (119.79, 2), (239.52, 4)] {
+            let (mut last, mut frames) = (None, vec![]);
+            for sequence in 0..40 {
+                if due(last, sequence, 1e9 / fps) {
+                    last = Some(sequence);
+                    frames.push(sequence);
+                }
+            }
+            assert!(frames.windows(2).all(|w| w[1] - w[0] == expected), "{fps}: {frames:?}");
+        }
+        // The driver counts from 0 again after a restart.
+        assert!(due(Some(500), 0, 4e6));
+    }
 
     /// A face, and then that it is gone.
     fn expect_faces(client: &mut UnixStream) {
