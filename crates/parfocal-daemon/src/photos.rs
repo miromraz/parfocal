@@ -93,7 +93,7 @@ pub struct RawFrame {
     pub readout_ns: i64,
     pub used: Processing,
     pub exposure_us: f64,
-    /// Now, not when the frame was taken. `None` without automatic focus.
+    /// Now, not when the frame was taken. `None` without automatic focus, and for all pixels.
     pub focus: Option<FocusState>,
 }
 
@@ -107,6 +107,9 @@ pub(crate) fn name_of(state: FocusState) -> &'static str {
 }
 
 pub type RawReply = Box<dyn FnOnce(io::Result<RawFrames>) + Send>;
+
+/// Gets one raw frame that belongs to nobody else.
+pub type FrameReply = Box<dyn FnOnce(io::Result<RawFrame>) + Send>;
 
 /// Gets the photo, or why there is none. It runs in some thread and must not wait.
 pub type Reply = Box<dyn FnOnce(io::Result<Photo>) + Send>;
@@ -605,6 +608,23 @@ pub(crate) struct Raw {
 }
 
 impl Raw {
+    /// The first frame as it is.
+    pub fn frame(self) -> io::Result<RawFrame> {
+        let format = self.format;
+        let order = BayerOrder::ALL.into_iter().find(|order| order.packed() == format.fourcc);
+        let (frame, buffer, used) = self.frames.into_iter().next().ok_or(io::ErrorKind::NotFound)?;
+        Ok(RawFrame {
+            buffer: buffer.as_fd().try_clone_to_owned()?,
+            format,
+            order: order.ok_or(io::ErrorKind::Unsupported)?,
+            timestamp_ns: frame.timestamp_ns,
+            readout_ns: (f64::from(format.height) * self.line_ns) as i64,
+            used,
+            exposure_us: f64::from(used.exposure.lines) * self.line_ns / 1000.0,
+            focus: None,
+        })
+    }
+
     /// `stock` is the manufacturer's tuning for this size, and `merged` that for several frames.
     pub fn develop(self, stock: &[u8], merged: Option<&[u8]>, enlarge: bool) -> io::Result<Photo> {
         let Self { frames, plan, format: raw, tuning, line_ns, mut shown, shading, faces, flash } = self;
