@@ -3,10 +3,10 @@
 
 use parfocal_discovery::{Camera, MediaGraph, Roots};
 use parfocal_pipeline::{
-    camss::sizes, CaptureBackend, CaptureDevice,
+    camss::sizes,
     choice::{Choice, Plan, Scene, Wish},
     developer::{Developer, Kind},
-    Error, FrameControls, HardwareIspBackend, IspSettings, PipelineBackend, StreamUse,
+    CaptureBackend, CaptureDevice, Error, FrameControls, HardwareIspBackend, IspSettings, PipelineBackend, StreamUse,
 };
 use parfocal_v4l2::{DmaBuf, Link, MediaDevice, PixelFormat, Rect};
 use std::{

@@ -327,7 +327,9 @@ impl CaptureBackend {
                         .and_then(|id| open(&graph, id).ok())
                         .filter(|l| l.control(control::FOCUS_ABSOLUTE).is_ok());
                     // Unicam timestamps the first byte on UNICAM_FSI despite reporting EOF.
-                    let readout_ns = config.sensor.filter(|_| node.driver != "unicam")
+                    let readout_ns = config
+                        .sensor
+                        .filter(|_| node.driver != "unicam")
                         .map_or(0, |mode| (mode.line_ns * f64::from(mode.size.1)) as i64);
                     self.active = Some(Active {
                         entities,
