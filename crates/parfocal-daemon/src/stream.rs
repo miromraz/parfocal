@@ -1123,6 +1123,10 @@ fn capture(
         frame
     } else {
         isp.import_processed(buffers, config.format)?;
+        if WHOLE_WIDTH.contains(&size) {
+            // The noise filter adds lines without meaning at the bottom of these.
+            isp.set_crop(Some(Rect { left: 0, top: 0, width: size.0, height: size.1 }))?;
+        }
         if let Some(session) = &mut session {
             session.find_faces(&job.services, buffers, config.format);
         }

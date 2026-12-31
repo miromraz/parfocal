@@ -62,9 +62,10 @@ const WHOLE: [((u32, u32), bool); 7] = [
     ((4032, 3024), false),
 ];
 
-/// Programs cut off a little of the width, and a library that steadies videos knows the lens only by
-/// the whole one. Its pictures do without the noise filter. These are the sizes that the library of
-/// the Galaxy A52 wants for its clips, with two more lines at the top and bottom of the largest one.
+/// Sizes with programs of their own, which keep the whole width of the sensor. A library that steadies
+/// videos knows the lens only by that, and the other programs cut off a little. These are the sizes
+/// that the library of the Galaxy A52 wants for its clips, with two more lines at the top and bottom
+/// of the largest one.
 pub const WHOLE_WIDTH: [(u32, u32); 6] =
     [(2400, 1352), (3264, 1840), (2304, 1296), (1536, 864), (1728, 1728), (2880, 1296)];
 
@@ -85,12 +86,11 @@ impl Program {
     pub fn covering(size: (u32, u32), columns: u32) -> Option<Self> {
         let fits = |p: &Self| {
             let narrow = p.output.0 * size.1 <= size.0 * p.output.1;
-            narrow
-                && !WHOLE_WIDTH.contains(&size)
-                && p.output.0 >= size.0
-                && p.output.1 >= size.1
-                && p.size.0 <= columns
+            narrow && p.output.0 >= size.0 && p.output.1 >= size.1 && p.size.0 <= columns
         };
+        if WHOLE_WIDTH.contains(&size) {
+            return Some(Self::copied(size, size)).filter(fits);
+        }
         [PREVIEW, VIDEO, UHD, UHD_ENLARGED].into_iter().find(fits)
     }
 
@@ -417,7 +417,12 @@ mod tests {
         assert_eq!(chosen(1920, 1080), Some((1920, 1088)));
         assert_eq!((chosen(3840, 2176), chosen(4096, 3072)), (Some((3840, 2176)), None));
         assert_eq!((chosen(2432, 1088), chosen(1536, 1440)), (Some((3840, 2176)), None));
-        assert_eq!(WHOLE_WIDTH.map(|(w, h)| chosen(w, h)), [None; 6]);
+        assert_eq!(WHOLE_WIDTH.map(|(w, h)| chosen(w, h)), WHOLE_WIDTH.map(Some));
+        // As the driver counts them.
+        let copies = WHOLE_WIDTH.map(|size| Program::copied(size, size).copies);
+        let [quarters, sixteenths] = [0, 1].map(|i| copies.map(|c| c[i]));
+        assert_eq!(quarters, [2496 * 172, 3264 * 232, 2304 * 164, 1536 * 108, 1728 * 216, 2880 * 164]);
+        assert_eq!(sixteenths, [768 * 44, 960 * 60, 576 * 44, 384 * 28, 576 * 56, 768 * 44]);
         let narrow = |columns| Program::covering((3840, 2176), columns).map(|p| (p.size, p.output));
         assert_eq!((narrow(3264), narrow(2576)), (Some(((3264, 2160), (3840, 2176))), None));
         // What the driver of the image processor wants for a picture with its copies.
