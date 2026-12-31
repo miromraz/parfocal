@@ -33,10 +33,6 @@ sensor = "sony,imx258"
 tuning = "sony,imx258.toml"
 
 [[module]]
-sensor = "ovti,ov5640"
-tuning = "ovti,ov5640.toml"
-
-[[module]]
 sensor = "ovti,ov5693"
 tuning = "ovti,ov5693.toml"
 

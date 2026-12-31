@@ -1,3 +1,6 @@
-# Linux drivers/media/i2c/ov5693.c, ov5693_analog_gain_configure() shifts the integer control past four fractional bits.
+# Gain = code per Linux ov5693.c (write shifts left by 4, read shifts right by 4).
+# Unmeasured. The libcamera 0.7.2 helper instead uses code / 16.
 bit_depth = 10
+# Black level from the libcamera 0.7.2 sensor helper, scaled from 16 to 10 bits.
+black_level = [16, 16, 16, 16]
 gain = { m0 = 1, c0 = 0, m1 = 0, c1 = 1 }

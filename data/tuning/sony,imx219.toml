@@ -1,3 +1,5 @@
 # Linux drivers/media/i2c/imx219.c, analogue code 0..232. Reciprocal scale per libcamera 0.7.2 sensor helper.
 bit_depth = 10
+# Black level from the libcamera 0.7.2 sensor helper, scaled from 16 to 10 bits.
+black_level = [64, 64, 64, 64]
 gain = { m0 = 0, c0 = 256, m1 = -1, c1 = 256 }

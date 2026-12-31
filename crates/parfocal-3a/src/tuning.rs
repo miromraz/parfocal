@@ -96,6 +96,19 @@ impl fmt::Display for TuningError {
 impl std::error::Error for TuningError {}
 
 impl Tuning {
+    pub fn calibration_warning(tuning: Option<&Self>) -> Option<String> {
+        let missing = [
+            ("gain", tuning.is_none()),
+            ("black_level", tuning.is_none_or(|t| t.black_level.is_none())),
+            ("exposure_delay", tuning.is_none_or(|t| t.exposure_delay.is_none())),
+            ("gain_delay", tuning.is_none_or(|t| t.gain_delay.is_none())),
+            ("colour_matrix", tuning.is_none_or(|t| t.colour_matrix.is_empty())),
+            ("lens_shading", tuning.is_none_or(|t| t.lens_shading.is_none())),
+        ];
+        let names: Vec<_> = missing.into_iter().filter_map(|(name, absent)| absent.then_some(name)).collect();
+        (!names.is_empty()).then(|| format!("uncalibrated fields: {}", names.join(", ")))
+    }
+
     pub fn parse(text: &str) -> Result<Self, TuningError> {
         let t: Self = toml::from_str(text).map_err(|e| TuningError(e.to_string()))?;
         let fail = |why: &str| Err(TuningError(why.into()));
@@ -203,19 +216,22 @@ mod tests {
     }
 
     #[test]
-    fn gain_only_profiles_do_not_claim_calibration() {
+    fn sensor_profiles_report_missing_calibration() {
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/tuning");
-        for (sensor, unity, twice) in [
-            ("sony,imx219", 0, 128),
-            ("sony,imx258", 0, 256),
-            ("ovti,ov5693", 1, 2),
-            ("ovti,ov13858", 128, 256),
-            ("ovti,ov5640", 16, 32),
+        for (sensor, unity, twice, black) in [
+            ("sony,imx219", 0, 128, Some(64)),
+            ("sony,imx258", 0, 256, Some(64)),
+            ("ovti,ov5693", 1, 2, Some(16)),
+            ("ovti,ov13858", 128, 256, None),
         ] {
             let text = std::fs::read_to_string(format!("{dir}/{sensor}.toml")).unwrap();
             let tuning = Tuning::parse(&text).unwrap();
             assert_eq!((tuning.gain.code(1.), tuning.gain.code(2.)), (unity, twice));
-            assert_eq!((tuning.black_level, tuning.exposure_delay, tuning.gain_delay), (None, None, None));
+            assert_eq!(tuning.black_level, black.map(|v| [v; 4]));
+            assert_eq!((tuning.exposure_delay, tuning.gain_delay), (None, None));
+            let warning = Tuning::calibration_warning(Some(&tuning)).unwrap();
+            assert_eq!(warning.contains("black_level"), black.is_none());
+            assert!(warning.contains("exposure_delay, gain_delay, colour_matrix, lens_shading"));
         }
     }
 

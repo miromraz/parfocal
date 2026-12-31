@@ -103,15 +103,19 @@ refer to `drivers/media/i2c/` at the Linux revision above. The additional
 reference for gain scales is libcamera 0.7.2
 `src/ipa/libipa/camera_sensor_helper.cpp` (facts only).
 
+The helper reports black levels on a 16-bit scale. At 10 bits this gives
+64 for IMX219 and IMX258, and 16 for OV5693. These are reference values.
+No black level is supplied there for OV13858.
+
 | Sensor | Gain and evidence | Delay evidence in this tree |
 |---|---|---|
 | IMX219, IMX258 | `imx219.c`, `imx258.c` give the code ranges. The helper gives 256/(256−x) and 512/(512−x). | None |
 | IMX355 | `imx355.c`, 1024/(1024−x) | Pixel 4a exposure 2 frames |
 | IMX363 | Existing Pixel profile, 512/(512−x). No driver in this kernel tree. | None |
 | S5K3L6 | `s5k3l6xx.c` starts at 0x20, existing A52 profile uses x/32 | A52 exposure and gain 2 frames |
-| OV5640 | `ov5640.c` uses gain in sixteenths in `ov5640_set_mode_exposure_calc`. Normally runs automatic exposure. | None |
-| OV5693 | `ov5693.c` shifts x left four bits in `ov5693_analog_gain_configure`, so x already counts whole gains. | None |
-| OV13858 | x/128. The default in `ov13858.c` and the helper agree. | None |
+| OV5640 | `ov5640.c` defaults to automatic exposure and gain and allows zero lines. Leave controls to the sensor and omit the manual gain profile. | None |
+| OV5693 | Unmeasured. Use x because `ov5693.c` shifts x left four bits on write and right four on read. The libcamera helper uses x/16, which disagrees with this driver interface. | None |
+| OV13858 | x/128. The default in `ov13858.c` and the helper agree. The ACPI-only driver in this tree cannot select the device tree profile automatically. | None |
 | OV8856 | `ov8856.c` gives 128 as minimum and default. This alone does not establish a linear scale. Use the driver default pending measurement. | None |
 | GC2145, HI846, IMX519 | No analogue gain control in `gc2145.c`, no verified gain scale in `hi846.c`, no IMX519 driver in this tree. No profiles added. | None |
 

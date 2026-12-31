@@ -1,7 +1,6 @@
 //! `parfocal-ctl capture-raw`
 
-use crate::{dng, Args, Result};
-use parfocal_3a::Tuning;
+use crate::{dng, read_tuning, Args, Result};
 use parfocal_discovery::{BackendKind, Camera, MediaGraph, Profiles, ResolvedCamera, Roots};
 use parfocal_pipeline::{
     CaptureBackend, CaptureDevice, FrameControls, PipelineBackend, SensorState, StreamConfig, StreamUse,
@@ -85,14 +84,9 @@ pub fn run(out: &mut impl Write, args: &Args) -> Result<bool> {
     let options = &args.capture;
     let found = find(args)?;
     let Found { graph, camera, resolved, .. } = &found;
-    let tuning = match &resolved.tuning {
-        Some(file) => Some(Tuning::parse(&fs::read_to_string(&file.path)?)?),
-        None => None,
-    };
-    if found.backend == BackendKind::GenericRaw {
-        if tuning.is_none() {
-            writeln!(out, "no tuning for this sensor, gain, black level, colour and control delays are uncalibrated")?;
-        }
+    let generic = found.backend == BackendKind::GenericRaw;
+    let tuning = read_tuning(out, resolved, generic)?;
+    if generic {
         if let Some(position) = options.controls.focus {
             let lens = resolved
                 .tuning

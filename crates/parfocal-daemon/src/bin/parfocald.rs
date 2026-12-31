@@ -113,11 +113,9 @@ fn find_cameras(profiles: &Profiles, mains_hz: Option<u32>, devices: &mut Device
                     if resolved.tuning.as_ref().is_none_or(|f| f.tier != parfocal_discovery::Tier::Board) {
                         tuning.lens = None;
                     }
-                } else {
-                    scan.messages.push(format!(
-                        "{}: no sensor tuning, gain, black level, colour and control delays are uncalibrated",
-                        camera.id
-                    ));
+                }
+                if let Some(warning) = Tuning::calibration_warning(tuning.as_ref()) {
+                    scan.messages.push(format!("{}: {warning}", camera.id));
                 }
                 generic::sizes(&graph, &camera).map(|sizes| (sizes, camss::gain_codes(&graph, &camera).ok()))
             } else {

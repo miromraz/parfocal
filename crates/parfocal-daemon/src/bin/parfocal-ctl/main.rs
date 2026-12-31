@@ -4,7 +4,8 @@ mod capture;
 mod delays;
 mod dng;
 
-use parfocal_discovery::{Entity, MediaGraph, Profiles, Roots};
+use parfocal_3a::Tuning;
+use parfocal_discovery::{Entity, MediaGraph, Profiles, ResolvedCamera, Roots};
 use parfocal_v4l2::{control, function, selection, MbusFormat, MediaDevice, Subdev, VideoNode, Which};
 use std::{
     collections::HashSet,
@@ -131,6 +132,19 @@ fn joined(list: &[String]) -> String {
     }
 }
 
+fn read_tuning(out: &mut impl Write, camera: &ResolvedCamera, warn: bool) -> Result<Option<Tuning>> {
+    let tuning = match &camera.tuning {
+        Some(file) => Some(Tuning::parse(&std::fs::read_to_string(&file.path)?)?),
+        None => None,
+    };
+    if warn {
+        if let Some(warning) = Tuning::calibration_warning(tuning.as_ref()) {
+            writeln!(out, "    {warning}")?;
+        }
+    }
+    Ok(tuning)
+}
+
 /// Returns false when a device could not be read.
 fn list(out: &mut impl Write, args: &Args) -> Result<bool> {
     let roots = Roots::default();
@@ -196,10 +210,14 @@ fn list(out: &mut impl Write, args: &Args) -> Result<bool> {
             }
             let part = |id: Option<u32>| id.map_or("none", |id| graph.entities[&id].name.as_str());
             writeln!(out, "    lens: {}", part(camera.lens))?;
-            match resolved.tuning {
+            match &resolved.tuning {
                 Some(t) => writeln!(out, "    tuning: {} (matched by {})", t.path.display(), t.tier)?,
-                None => {
-                    writeln!(out, "    tuning: built-in defaults, gain, black level, colour and delays uncalibrated")?
+                None => writeln!(out, "    tuning: built-in defaults")?,
+            }
+            if rule.is_none() {
+                if let Err(e) = read_tuning(out, &resolved, true) {
+                    writeln!(out, "    cannot read tuning: {e}")?;
+                    complete = false;
                 }
             }
         }
@@ -386,6 +404,7 @@ mod tests {
         assert!(list(&mut out, &args)?);
         let listing = String::from_utf8(out)?;
         assert!(listing.contains("GenericRaw"), "{listing}");
+        assert!(listing.contains("gain, black_level, exposure_delay, gain_delay"), "{listing}");
         let id =
             listing.lines().filter_map(|s| s.trim().strip_prefix("id: ")).find(|id| id.ends_with("/Sensor A")).unwrap();
         let mut graph = vec![];
