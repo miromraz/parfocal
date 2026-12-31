@@ -10,15 +10,15 @@ path, default routes and bus format propagation. Used for facts only.
 This table records driver interfaces. It says nothing about picture quality
 or tests on boards.
 
-| Media driver and source | Capture API | Raw storage and constraints |
-|---|---|---|
-| Allwinner sun6i-csi, `sunxi/sun6i-csi/sun6i_csi_capture.c` | Single | 8, 10/12 in 16. Uses the graph despite lacking IO_MC. Width and height are bounded and aligned. |
-| NXP imx7-csi, `nxp/imx7-media-csi.c`, `nxp/imx8mq-mipi-csi2.c` | Single | i.MX7 and i.MX8MQ, 8, 10/12 in 16. Rounds width up to an eight-byte line. |
-| Broadcom unicam, `broadcom/bcm2835-unicam.c` | Single | 8, packed and expanded 10/12. 32-byte pitch alignment. Separate metadata node. |
-| Qualcomm qcom-camss, `qcom/camss/camss-{vfe,video}.c` | MPLANE | RDI offers 8 and packed 10/12, VFE-dependent pitch. Some generations have an ISPIF between CSID and VFE. Not every virtual channel or RDI combination works. |
-| Rockchip rockchip-cif, `rockchip/rkcif/rkcif-{capture-mipi,capture-dvp,stream}.c` | MPLANE | MIPI has 8, packed and expanded 10/12. DVP has 8 and expanded 10/12. Uses the V4L2 format helper for pitch. |
-| TI j721e-csi2rx, `ti/j721e-csi2rx/j721e-csi2rx.c` | Single | 8 or 10 in 16, pitch is width times bytes per sample. Requires an active route through the shim. |
-| Renesas rcar_vin, `renesas/rcar-vin/rcar-{core,v4l2,dma}.c` | Single | Only the media-controller configurations with raw support. RAW8 rounds to 32 pixels, 10 in 16 to 16 pixels. Legacy video-node control differs. |
+| Media driver and source | Capture API | Raw storage and constraints | Dequeued timestamp in this kernel |
+|---|---|---| --- |
+| Allwinner sun6i-csi, `sunxi/sun6i-csi/sun6i_csi_capture.c` | Single | 8, 10/12 in 16. Uses the graph despite lacking IO_MC. Width and height are bounded and aligned. | Previous frame at the next VS interrupt, in `sun6i_csi_capture_state_complete`. |
+| NXP imx7-csi, `nxp/imx7-media-csi.c`, `nxp/imx8mq-mipi-csi2.c` | Single | i.MX7 and i.MX8MQ, 8, 10/12 in 16. Rounds width up to an eight-byte line. | DMA buffer done interrupt, in `imx7_csi_vb2_buf_done`. |
+| Broadcom unicam, `broadcom/bcm2835-unicam.c` | Single | 8, packed and expanded 10/12. 32-byte pitch alignment. Separate metadata node. | First data byte at `UNICAM_FSI`, before buffer completion. |
+| Qualcomm qcom-camss, `qcom/camss/camss-{vfe,video}.c` | MPLANE | RDI offers 8 and packed 10/12, VFE-dependent pitch. Some generations have an ISPIF between CSID and VFE. Not every virtual channel or RDI combination works. | Write master completion interrupt, see also `camss-vfe-gen1.c` and `camss-vfe-17x.c`. |
+| Rockchip rockchip-cif, `rockchip/rkcif/rkcif-{capture-mipi,capture-dvp,stream}.c` | MPLANE | MIPI has 8, packed and expanded 10/12. DVP has 8 and expanded 10/12. Uses the V4L2 format helper for pitch. | Frame end interrupt in ping-pong mode, in `rkcif_stream_complete_buffer`. |
+| TI j721e-csi2rx, `ti/j721e-csi2rx/j721e-csi2rx.c` | Single | 8 or 10 in 16, pitch is width times bytes per sample. Requires an active route through the shim. | DMA completion in `ti_csi2rx_dma_callback`. |
+| Renesas rcar_vin, `renesas/rcar-vin/rcar-{core,v4l2,dma}.c` | Single | Only the media-controller configurations with raw support. RAW8 rounds to 32 pixels, 10 in 16 to 16 pixels. Legacy video-node control differs. | Slot completion on `VNINTS_FIS` for progressive frames. Frame sync is a separate event. |
 
 Each row needs a sensor subdevice, transparent links and a streaming capture
 node with **one memory plane**. Use the returned bytesperline and sizeimage.
@@ -61,8 +61,12 @@ timing and, optionally, Titan 170. None of those identifies a general receiver.
 
 3. For manual sensors, measure under bright steady light with
    `parfocal-ctl --data data measure-delays --device "$id"`. Repeat each
-   readout before recording a result. The estimate for end-of-frame timestamps
-   subtracts height times line time. Verify it against the sensor on hardware.
+   readout before recording a result. The generic backend preserves the driver
+   timestamp. For control timing it uses Unicam's timestamp directly and
+   subtracts height times line time from completion timestamps. None of the
+   drivers above marks its timestamps as start of exposure. The estimate
+   omits interrupt latency and blanking, especially at the next VS on sun6i.
+   Verify it against the sensor on hardware.
    Leave uncertain values out. Start `parfocald --data data` and check a
    PipeWire preview, then a second start, including colour and orientation.
 
