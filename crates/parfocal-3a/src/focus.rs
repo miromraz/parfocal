@@ -4,34 +4,29 @@ use crate::{AutoFocus, FrameStats};
 pub enum FocusState {
     Scanning,
     Focused,
-    /// No position was sharper than the others.
     Failed,
 }
 
-/// Steps the lens through its range and keeps the sharpest position. It searches again
-/// when the picture's contrast changes for good.
+/// Searches again when the picture's contrast changes for good.
 #[derive(Debug, Clone)]
 pub struct ContrastFocus {
     range: (i32, i32),
     fallback: i32,
-    /// Where the lens was sent last.
     lens: i32,
     state: State,
     wait: u32,
-    /// Search only when triggered, not after a change of the picture.
     pub(crate) once: bool,
 }
 
 #[derive(Debug, Clone)]
 enum State {
-    /// Move by one position per frame. Frames show where the lens was, so nothing waits.
+    /// One position per frame. Frames show where the lens was, so nothing waits.
     Scan {
         positions: Vec<i32>,
         samples: Vec<(i32, f32)>,
         next: usize,
         settle: u32,
         fine: bool,
-        /// This is the second visit, for positions whose frame got lost.
         again: bool,
     },
     Hold {
@@ -60,13 +55,11 @@ impl State {
 impl ContrastFocus {
     /// Flickering light may never give us steady exposure.
     const FOCUS_ANYWAY: u32 = 15;
-    /// The same after a tap, when somebody waits for the result.
     const FOCUS_SOON: u32 = 8;
     const COARSE_STEPS: i32 = 10;
     /// Frames to skip after a long move, from the first that shows most of it.
     const SETTLE: u32 = 1;
-    /// Relative contrast between the best and the worst position that counts as a peak. In
-    /// dim light most of the sharpness is noise, and a real peak adds little to it.
+    /// Relative contrast that counts as a peak. In dim light most of the sharpness is noise.
     const PEAK: f32 = 0.03;
     /// The same in standard deviations of the noise. Noise alone spans three to five.
     const PEAK_OVER_NOISE: f32 = 6.0;
@@ -75,7 +68,6 @@ impl ContrastFocus {
     const PATIENCE: u32 = 15;
 
     /// `fallback` is used when no position is sharper than the others, as in the dark.
-    /// Returns `None` for an empty range.
     pub fn new(range: (i32, i32), fallback: i32) -> Option<Self> {
         if range.1.checked_sub(range.0)? <= 0 {
             return None;
@@ -91,7 +83,6 @@ impl ContrastFocus {
         })
     }
 
-    /// `Scanning` until a frame shows the lens at its final position.
     pub fn state(&self) -> FocusState {
         match self.state {
             State::Hold { found: true, settle: 0, .. } => FocusState::Focused,
@@ -100,7 +91,6 @@ impl ContrastFocus {
         }
     }
 
-    /// The position that the last search chose, and whether the picture was sharp there.
     pub(crate) fn settled(&self) -> Option<(i32, bool)> {
         match self.state {
             State::Hold { position, found, .. } => Some((position, found)),
@@ -108,13 +98,11 @@ impl ContrastFocus {
         }
     }
 
-    /// Stay at the result of an earlier search, once a frame shows the lens there.
     pub(crate) fn resume(&mut self, (position, found): (i32, bool)) {
         self.lens = position.clamp(self.range.0, self.range.1);
         self.state = State::hold(self.lens, found, Self::SETTLE);
     }
 
-    /// Sharpness is measured somewhere else now, so earlier values do not compare.
     pub(crate) fn view_changed(&mut self) {
         match &mut self.state {
             State::Scan { .. } => self.state = Self::coarse(self.range, self.lens),
@@ -132,7 +120,6 @@ impl ContrastFocus {
         State::scan((0..=Self::COARSE_STEPS).map(at).collect(), lens, false)
     }
 
-    /// Standard deviation of values that otherwise follow a smooth curve.
     fn noise(samples: &[(i32, f32)]) -> f32 {
         let mut bends: Vec<f32> = samples.windows(3).map(|w| (w[0].1 - 2.0 * w[1].1 + w[2].1).abs()).collect();
         bends.sort_by(f32::total_cmp);
@@ -140,9 +127,7 @@ impl ContrastFocus {
         bends.get(bends.len() / 2).map_or(0.0, |m| m / 1.65)
     }
 
-    /// What to do after a scan.
     fn evaluate(&self, samples: &[(i32, f32)], fine: bool) -> State {
-        // Neighbours of a fine scan differ less than the noise.
         let value = |i: usize| match samples[i.saturating_sub(1)..].get(..3) {
             Some([a, b, c]) if fine && i > 0 => (a.1 + 2.0 * b.1 + c.1) / 4.0,
             _ => samples[i].1,
@@ -181,7 +166,6 @@ impl AutoFocus for ContrastFocus {
                     _ => {}
                 }
                 if Some(&position) != positions.last() {
-                    // Several frames can be measured between two writes.
                     if written == positions[*next] && *next + 1 < positions.len() {
                         *next += 1;
                     }
@@ -227,7 +211,6 @@ impl AutoFocus for ContrastFocus {
 mod tests {
     use super::*;
 
-    /// A lens that frames show two writes late, and measurements that arrive a frame later.
     struct Bench {
         focus: ContrastFocus,
         lens: i32,
@@ -290,13 +273,11 @@ mod tests {
 
     #[test]
     fn a_lost_frame_does_not_hide_the_peak() {
-        // Narrower than one step, so just one position of the first pass sees it.
         let narrow = |lens: i32| 0.1 + 0.18 * (-((lens - 511) as f32 / 40.0).powi(2)).exp();
         for lost in 0..45 {
             let mut bench = Bench::new();
             for frame in 0..90 {
                 if frame == lost {
-                    // The lens and its commands go on, but nobody measures.
                     let [_, newer, newest] = bench.commands;
                     (bench.lens, bench.commands) = (newer, [newer, newest, newest]);
                 } else {
@@ -316,7 +297,6 @@ mod tests {
         bench.focus.resume(result);
         bench.run(5, peak(140));
         assert_eq!(bench.focus.state(), FocusState::Focused);
-        // Zoom changes the measured contrast, but not the distance.
         let moves = bench.moves;
         bench.run(50, peak(140));
         bench.focus.view_changed();
@@ -360,7 +340,6 @@ mod tests {
     fn tells_a_weak_peak_from_noise() {
         // Measured with the main camera of a Galaxy A52 in a dim room.
         let room = [145, 148, 144, 140, 138, 138, 137, 137, 140, 140, 139];
-        // Normal noise of the same strength, one per cent.
         let flat = [137, 139, 138, 136, 139, 137, 138, 140, 137, 138, 138];
         let focus = ContrastFocus::new((187, 759), 282).unwrap();
         let scan = |values: [u16; 11]| {

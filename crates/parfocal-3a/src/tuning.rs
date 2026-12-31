@@ -1,31 +1,23 @@
 use serde::Deserialize;
 use std::fmt;
 
-/// Settings measured for one sensor or sensor module, from `tuning/*.toml`.
-///
-/// Leave out what has not been measured. An absent colour matrix or shading table
-/// skips that correction, and an absent delay has to be measured before 3A can
-/// rely on it.
+/// Leave out what has not been measured.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Tuning {
-    /// Bits per sample that `black_level` refers to.
     pub bit_depth: u8,
-    /// Sensor output without light, for the R, Gr, Gb and B pixels.
+    /// For the R, Gr, Gb and B pixels.
     pub black_level: [u16; 4],
     pub gain: GainModel,
     /// Frames from the one that the sensor sends during the change until a new
     /// `V4L2_CID_EXPOSURE` value shows.
     pub exposure_delay: Option<u8>,
-    /// The same for `V4L2_CID_ANALOGUE_GAIN`.
     pub gain_delay: Option<u8>,
-    /// The sensor takes new settings as long before the next frame as the shortest pause
-    /// between two frames lasts, and not at the start of that frame.
+    /// The deadline for new settings is before the next frame's start, by the shortest pause of two frames.
     #[serde(default)]
     pub takes_settings_early: bool,
-    /// Positions of the focus motor that the module is calibrated for. Drivers know only
-    /// what the motor's chip accepts, and the lens can hit its stops there. Without this,
-    /// nothing moves the lens.
+    /// Positions that the module is calibrated for. Drivers know only what the motor's chip accepts,
+    /// and the lens can hit its stops there. Without this, nothing moves the lens.
     pub lens: Option<LensRange>,
     /// Sorted by temperature.
     #[serde(default)]
@@ -34,24 +26,20 @@ pub struct Tuning {
     /// For a service that corrects the lens shading: up to the first light index it counts nearly
     /// all of the picture, and from the second one only what is not too dark.
     pub shading_light: Option<(f32, f32)>,
-    /// How to expose when something after the sensor removes noise well. Without it, time
-    /// comes before gain.
     pub exposure: Option<ExposurePlan>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExposurePlan {
-    /// Gain and microseconds, from bright to dark. In between only the value that differs
-    /// changes.
+    /// Gain and microseconds, from bright to dark. In between only the value that differs changes.
     pub steps: Vec<(f32, f32)>,
-    /// The mean brightness to reach, from 0 to 1, between two values of the light index. See
-    /// [`light_index`]. Between two ranges it changes evenly.
+    /// Mean brightness from 0 to 1 between two values of [`light_index`].
     pub brightness: Vec<(f32, f32, f32)>,
 }
 
-/// Qualcomm's measure of the light, from an exposure that fits it. It is higher in the dark,
-/// by 23.4 for half the light. The constant was measured on the Galaxy A52's main camera.
+/// Qualcomm's measure of the light. It is higher in the dark, by 23.4 for half the light.
+/// The constant was measured on the Galaxy A52's main camera.
 pub fn light_index(exposure_ns: f64, gain: f64) -> f64 {
     ((exposure_ns * gain).ln() / 1.03f64.ln() - 285.0).clamp(1.0, 999.0)
 }
@@ -67,13 +55,12 @@ pub struct GainModel {
     pub c1: i32,
 }
 
-/// Lens positions in the driver's units.
+/// In the driver's units.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LensRange {
     pub min: i32,
     pub max: i32,
-    /// For the first frame, and when no position is sharper than the others.
     pub default: i32,
 }
 
@@ -168,7 +155,7 @@ impl ExposurePlan {
 }
 
 impl GainModel {
-    /// Lowest and highest gain for a range of codes, `None` if the formula breaks in it.
+    /// `None` if the formula breaks in the range.
     pub fn range(&self, (min, max): (i32, i32)) -> Option<(f32, f32)> {
         // With no pole between the endpoints, the gain is monotone.
         let denominator = |code| i64::from(self.m1) * i64::from(code) + i64::from(self.c1);
@@ -185,12 +172,10 @@ impl GainModel {
         at(self.m0, self.c0) / at(self.m1, self.c1)
     }
 
-    /// The nearest code. Clamp it to the driver's control range.
     pub fn code(&self, gain: f32) -> i32 {
         self.raw_code(gain).round() as i32
     }
 
-    /// Keep the fraction until the driver step is known.
     pub(crate) fn raw_code(&self, gain: f32) -> f64 {
         let [m0, c0, m1, c1] = [self.m0, self.c0, self.m1, self.c1].map(f64::from);
         let gain = f64::from(gain);
