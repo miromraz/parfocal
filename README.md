@@ -21,6 +21,7 @@ was tested in daylight yet. No package exists. AI assistants wrote most of the c
 | D-Bus control of manual settings | Works on both phones |
 | Torch over D-Bus | Not tried on a phone |
 | Merged photos, HDR, night photos and bursts | Work on the Galaxy A52 with the photo processors and the phone's own tuning. Merged photos take 1.3 seconds until the file is saved, HDR 2 to 3 and night 3 to 4. A burst has 7 to 11 photos per second, Android's has 10. The ultra-wide camera's lines are straightened |
+| HDR video | The front sensor of the Galaxy A52 merges the exposures itself, in 1080p, 720p and square videos with 30 pictures per second and photos beside them. Tested only in a dark room so far, where the sensor has nothing to merge. |
 | Android's own exposure, white balance, focus, lens shading and face detection | Work on the Galaxy A52 if the owner has installed the phone's libraries, see [control services](docs/control-service.md). Without them parfocal uses its own control and does not look for faces |
 | Colour matrices and lens shading | Supported in the tuning files, no sensor measured |
 | Image processor of the Snapdragon 720G (Titan 170) | Works on all five cameras of the Galaxy A52, with a kernel driver that is not in mainline yet. Uses crop, scaling, black level, lens shading, white balance, colour matrix, gamma and the brightness and focus statistics |
