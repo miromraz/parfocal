@@ -133,6 +133,19 @@ impl Pool {
                 return Err(io::Error::new(io::ErrorKind::TimedOut, "all camera buffers pinned"));
             }
             if !self.suspending && since.elapsed() > SUSPEND_AFTER {
+                // SAFETY: as above
+                let busy = |slot: &Slot| {
+                    unsafe { slot.busy.as_mut() }.map(|n| unsafe { AtomicU32::from_ptr(n) }.load(Ordering::Acquire))
+                };
+                let slots = self
+                    .slots
+                    .iter()
+                    .map(|s| format!("{}/{}", s.sent.map_or(0, |n| self.cycle - n), busy(s).unwrap_or(0)));
+                eprintln!(
+                    "parfocald: node {}: taking back all buffers, age/holders {}",
+                    stream.node_id(),
+                    slots.collect::<Vec<_>>().join(" ")
+                );
                 suspend(core, stream.node_id())?;
                 self.suspending = true;
             }
