@@ -138,6 +138,9 @@ impl Node {
             // opens, and then takes the new client's buffers away.
             "session.suspend-timeout-seconds"=>"0",
             "priority.session"=>camera.priority(),
+            // packaging/wireplumber/parfocal.lua hides what other monitors publish of the same hardware.
+            "parfocal.camera"=>camera.id.as_str(),
+            "device.devids"=>format!("{:?}", camera.nodes),
         };
         if let Some(facing) = camera.facing {
             props.insert(

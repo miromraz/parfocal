@@ -50,6 +50,8 @@ pub struct CameraDescription {
     pub mappable: bool,
     pub flash: Option<PathBuf>,
     pub hdr_video: bool,
+    /// Device numbers of the video nodes behind it. WirePlumber's own monitors leave these alone.
+    pub nodes: Vec<u64>,
 }
 
 impl CameraDescription {

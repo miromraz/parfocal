@@ -143,7 +143,8 @@ replaced = [obj["info"]["props"] for obj in json.load(open("recovered.json"))
             if obj["type"]=="PipeWire:Interface:Node" and obj["info"]["props"].get("node.name")=="parfocal.test"]
 assert len(replaced)==1 and replaced[0]["object.serial"] != nodes[0]["object.serial"]
 for key, value in {"media.role":"Camera","media.class":"Video/Source","node.description":"Parfocal Test",
-                   "api.libcamera.location":"front","api.libcamera.rotation":"90","priority.session":"700"}.items():
+                   "api.libcamera.location":"front","api.libcamera.rotation":"90","priority.session":"700",
+                   "parfocal.camera":"test","device.devids":"[20736]"}.items():
     assert str(nodes[0][key]) == value, (key, nodes[0])
 
 names = {info["description"]: info for info in nodes_info[0]["params"]["PropInfo"]}
