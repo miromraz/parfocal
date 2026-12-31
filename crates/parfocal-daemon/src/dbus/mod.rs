@@ -42,6 +42,7 @@ enum Command {
     Prepare(String, u64, Wish, u32),
     Raws(String, u64, u32, RawReply),
     Photo(String, u64, Order, Reply),
+    Exposures(String, u64, async_channel::Sender<Vec<(i64, u32)>>),
     Prefer(String, Option<u64>, u64),
     Reconnect(SyncSender<Update>),
 }
@@ -242,6 +243,9 @@ impl Bus {
                 }
                 Command::Photo(id, n, order, reply) if daemon.incarnation(&id) == Some(n) => {
                     daemon.camera(&id).unwrap().take_photo(order, reply);
+                }
+                Command::Exposures(id, n, reply) if daemon.incarnation(&id) == Some(n) => {
+                    drop(reply.try_send(daemon.camera(&id).unwrap().exposures()));
                 }
                 Command::Prefer(id, n, revision) => {
                     self.revision = revision;

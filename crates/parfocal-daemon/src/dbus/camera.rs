@@ -235,6 +235,14 @@ impl Camera {
         self.requests.send(Command::FocusOn(self.id().into(), self.incarnation, part))
     }
 
+    /// The time of each of the newest pictures in the stream, which is the start of its readout,
+    /// and its exposure time in microseconds. The first line was exposed until that start.
+    async fn exposures(&self) -> fdo::Result<Vec<(i64, u32)>> {
+        let (tx, rx) = async_channel::bounded(1);
+        self.requests.send(Command::Exposures(self.id().into(), self.incarnation, tx))?;
+        rx.recv().await.map_err(|_| fdo::Error::Failed("the camera is gone".into()))
+    }
+
     fn trigger_autofocus(&self) -> fdo::Result<()> {
         if !self.active() {
             return Err(fdo::Error::Failed("camera is idle".into()));

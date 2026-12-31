@@ -17,7 +17,7 @@ use parfocal_pipeline::{
     Error, FrameControls, HardwareIspBackend, IspSettings, PipelineBackend, SensorState, StreamConfig, StreamUse,
 };
 use parfocal_softisp::{output_format, Demosaic, IspParams, SoftIsp, VulkanIsp, ARGB8888, NV12, YUYV};
-use parfocal_v4l2::{DmaBuf, Frame, Rect};
+use parfocal_v4l2::{DmaBuf, Frame, PixelFormat, Rect};
 use std::{
     cell::RefCell,
     collections::VecDeque,
@@ -56,6 +56,11 @@ const HD: (u32, u32) = (1280, 736);
 const SQUARE: (u32, u32) = (1536, 1440);
 /// The same for 2400x1080, the shape of a phone's screen.
 const FULL: (u32, u32) = (2432, 1088);
+/// What the library of the Galaxy A52 that steadies videos wants of the main camera and of the
+/// ultra-wide one, there with two more lines at the top and bottom.
+const UNSTEADY: [(u32, u32); 2] = [(2400, 1352), (3264, 1840)];
+/// So many exposures of the newest pictures are kept.
+const EXPOSURES: usize = 16;
 /// The image processors can enlarge a picture with fewer columns to that, but not from less.
 const UHD_COLUMNS: u32 = 3264;
 /// The ISP cannot measure less than this.
@@ -139,7 +144,7 @@ impl StockTuning {
         if let Some(video) = self.video.as_ref().filter(|_| [UHD, FULL].contains(&size)) {
             return (Some(StreamUse::Processed { size }), Some(self.uhd.as_ref().unwrap_or(video).clone()));
         }
-        if let Some(photos) = self.photos.as_ref().filter(|_| size.0 > VIDEO.0) {
+        if let Some(photos) = self.photos.as_ref().filter(|_| size.0 > VIDEO.0 && !UNSTEADY.contains(&size)) {
             return (Some(StreamUse::Photo { size }), Some(photos.clone()));
         }
         let video = match mode.fps.0 / mode.fps.1 {
@@ -240,6 +245,8 @@ struct Running<C = CamssBackend, I = VulkanIsp> {
     raws: u32,
     /// How the last finished frame was taken.
     used: Option<Processing>,
+    /// Time and exposure of the newest pictures, oldest first.
+    exposures: VecDeque<(i64, u32)>,
     last_frame: Instant,
     restarts: u32,
     /// The sensor counts from 0 after a restart. Clients see one continuous count.
@@ -365,6 +372,11 @@ impl SoftIspCamera {
             gpu_ms: isp.last_gpu_ms(),
             processed: started.processed,
         })
+    }
+
+    /// Time and exposure time in microseconds of the newest pictures.
+    pub fn exposures(&self) -> Vec<(i64, u32)> {
+        self.running.iter().flat_map(|r| &r.exposures).copied().collect()
     }
 
     pub fn trigger_focus(&mut self) {
@@ -785,7 +797,7 @@ fn all_pixels(job: &Job, backend: &mut CamssBackend, faces: Vec<Part>) -> io::Re
 /// Recorders ask for these sizes.
 fn records(mode: Mode) -> bool {
     let size = (mode.format.width, mode.format.height);
-    [VIDEO, UHD, HD, SQUARE, FULL].contains(&size) || fast(mode)
+    [VIDEO, UHD, HD, SQUARE, FULL].contains(&size) || UNSTEADY.contains(&size) || fast(mode)
 }
 
 /// More frames than a sensor makes from its whole view.
@@ -1020,13 +1032,15 @@ impl StockTuning {
             60 => self.fast.as_ref().map(|_| (VIDEO, 60)),
             fps => self.slow.as_ref().map(|_| (HD, fps)),
         });
-        let sizes = if large { &[UHD, HD, SQUARE, FULL][..] } else { &[] };
+        let sizes = if large { &[UHD, HD, SQUARE, FULL, UNSTEADY[0], UNSTEADY[1]][..] } else { &[] };
         sizes
             .iter()
             .map(|size| (*size, 30))
             .chain(fast)
             .filter_map(|((width, height), fps)| {
-                Some(Mode { format: output_format(width, height, NV12).ok()?, fps: (fps, 1) })
+                // GPUs want lines in shared memory to be a multiple of 64 pixels long.
+                let whole = output_format(width.next_multiple_of(64), height, NV12).ok()?;
+                Some(Mode { format: PixelFormat { width, ..whole }, fps: (fps, 1) })
             })
             .collect()
     }
@@ -1259,6 +1273,9 @@ impl<C: HardwareIspBackend, I: SoftIsp<Error = io::Error> + Send + 'static> Runn
                 self.processing.pop_front().ok_or_else(|| io::Error::other("the ISP finished an unknown frame"))?;
             started.control.measured(&stats, &used);
             self.used = Some(used);
+            let exposure_us = f64::from(used.exposure.lines) * started.line_ns / 1000.0;
+            self.exposures.push_back((frame.timestamp_ns, exposure_us.round() as u32));
+            self.exposures.drain(..self.exposures.len().saturating_sub(EXPOSURES));
             let sequence = self.first_sequence.wrapping_add(frame.sequence);
             self.next_sequence = sequence.wrapping_add(1);
             // Before `requeue`, which can fail. The picture is good in any case.
@@ -1342,6 +1359,7 @@ impl CameraStream for SoftIspCamera {
             all_pixels: None,
             raws,
             used: None,
+            exposures: VecDeque::new(),
             last_frame: Instant::now(),
             restarts: 0,
             first_sequence: 0,
@@ -1416,7 +1434,7 @@ mod tests {
     use super::*;
     use parfocal_3a::FrameStats;
     use parfocal_pipeline::{ControlTiming, PhaseFrame, RawStatistics};
-    use parfocal_v4l2::{BayerOrder, PixelFormat};
+    use parfocal_v4l2::BayerOrder;
     use std::sync::mpsc;
 
     #[test]
@@ -1458,6 +1476,12 @@ mod tests {
         assert_eq!(plan(&all, HD.0, HD.1), (Some(StreamUse::Processed { size: VIDEO }), all.video.clone()));
         assert_eq!(plan(&all, SQUARE.0, SQUARE.1), (Some(StreamUse::Processed { size: SQUARE }), all.video.clone()));
         assert_eq!(plan(&all, FULL.0, FULL.1), (Some(StreamUse::Processed { size: FULL }), all.uhd.clone()));
+        for size in UNSTEADY {
+            assert_eq!(plan(&all, size.0, size.1), (Some(StreamUse::Processed { size }), all.video.clone()));
+        }
+        let modes = all.output_modes(&[(4624, 2604)], &[]);
+        let unsteady = modes.iter().find(|m| m.format.width == 2400).unwrap().format;
+        assert_eq!((unsteady.stride, unsteady.size), (2432, 2432 * 2028));
         let size = (4608, 3456);
         assert_eq!(plan(&all, 4608, 3456), (Some(StreamUse::Photo { size }), all.photos.clone()));
         // Too large for the image processor, so the GPU has to do it.
@@ -1780,6 +1804,7 @@ mod tests {
             all_pixels: None,
             raws: 0,
             used: None,
+            exposures: VecDeque::new(),
             last_frame: Instant::now(),
             restarts: 0,
             first_sequence: 0,
@@ -1932,6 +1957,7 @@ mod tests {
         }
         assert_eq!(finished.iter().map(|f| f.sequence).collect::<Vec<_>>(), [0, 1, 2, 3, 4]);
         assert_eq!(parts(&mut r).capture.queued.len(), 5, "every raw buffer went back");
+        assert_eq!(r.exposures.iter().map(|e| e.0).collect::<Vec<_>>(), [0, 1, 2, 3, 4]);
     }
 
     #[test]
