@@ -22,7 +22,8 @@ For a cross build pass an absolute `BINDIR` pointing to the target's release
 directory. Install the staged tree under `/` through the package manager.
 Run `systemd-sysusers` and reload the udev rules at install time. Reboot or
 replug the devices to apply the rules. Logind gives the active seat access
-to video, subdevice, media and DRM render nodes.
+to video, subdevice, media and DRM render nodes, and to `/dev/dma_heap/system`.
+Without that one, the noise filter of Qualcomm's image processor stays off.
 
 The torch needs separate permission because sysfs attributes have no seat
 ACL. `91-parfocal-torch.rules` runs after both `72-feedbackd.rules` and

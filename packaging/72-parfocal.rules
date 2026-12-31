@@ -2,3 +2,5 @@
 SUBSYSTEM=="video4linux", KERNEL=="video[0-9]*|v4l-subdev[0-9]*", TAG+="uaccess"
 SUBSYSTEM=="media", KERNEL=="media[0-9]*", TAG+="uaccess"
 SUBSYSTEM=="drm", KERNEL=="renderD[0-9]*", TAG+="uaccess"
+# The image processors of Qualcomm phones need memory from here.
+SUBSYSTEM=="dma_heap", KERNEL=="system", TAG+="uaccess"
