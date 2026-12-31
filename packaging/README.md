@@ -130,6 +130,11 @@ a part of the picture, given as left, top, width and height between 0 and 1.
 either. Both can come before the stream and are forgotten once it was off for
 two seconds.
 
+If `HdrVideo` is true, the sensor can merge several exposures to one picture for
+recordings, for scenes with a bright window. `PrepareVideo(b)` turns that on or off, for streams of
+1920x1088, 1280x736 and 1536x1440 with 30 frames per second. It can come before the stream too, and is
+forgotten like `Show`. Exposures by hand, `Expose` and photos with flash do not work meanwhile.
+
 PipeWire gives each picture the start of its readout as its time. A program that
 steadies videos also needs the exposure. `Exposures() → a(xu)` returns that time
 in nanoseconds and the exposure in microseconds for the newest 16 pictures, and

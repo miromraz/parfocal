@@ -33,6 +33,8 @@ pub struct Settings {
     /// Our own control leaves this gain to the ISP, which has no delay.
     pub digital_gain: Option<i32>,
     pub focus: Option<i32>,
+    /// See [`Decision::merge`]. The sensor takes only this then.
+    pub merge: Option<[u16; 20]>,
 }
 
 /// What the sensor and lens used for one frame, and what the ISP has to apply to it.
@@ -339,7 +341,7 @@ impl ControlLoop {
         self.whole = true;
         self.steady = if decision.settled { self.steady.saturating_add(1) } else { 0 };
         let held = self.held();
-        if held.0.is_some() && held.1.is_some() {
+        if held.0.is_some() && held.1.is_some() && decision.merge.is_none() {
             // It cannot know what the frame was exposed with, so it takes the light for another one.
             let used = self.processing(decision.sequence);
             let light = |lines: u32, gain: f32| light_index(f64::from(lines) * self.range.line_ns, gain.into()) as f32;
@@ -354,7 +356,7 @@ impl ControlLoop {
             }
             return decision;
         }
-        if held != (None, None) && !self.halves {
+        if held != (None, None) && !self.halves && decision.merge.is_none() {
             self.decision = Some(decision);
             return decision;
         }
@@ -435,6 +437,8 @@ impl ControlLoop {
         let (longest, over) = (self.longest_us(), d.exposure_lines as i32 > self.most_lines);
         match self.held() {
             (None, None) => Some(d),
+            // Nobody here can make the sensor's numbers from one time and gain.
+            _ if d.merge.is_some() => Some(d),
             (Some(us), Some(gain)) if us > longest => {
                 let gain = (f64::from(gain) * us / longest) as f32;
                 Some(self.filled(d, longest, gain.min(Self::HIGHEST_GAIN)))
@@ -611,6 +615,7 @@ impl ControlLoop {
                 gain_code: (d.gain_code as i32).clamp(r.gain_code.0, r.gain_code.1),
                 digital_gain: r.digital_gain.map(|_| d.digital_gain_code as i32),
                 focus: self.want_focus,
+                merge: d.merge,
             };
         }
         let limits = self.exposure.limits();
@@ -637,7 +642,7 @@ impl ControlLoop {
             (f64::from(min) + steps.clamp(0.0, last) * step) as i32
         };
         let digital_gain = r.digital_gain.map(|(none, _)| none);
-        Settings { vblank, exposure_lines: lines, gain_code, digital_gain, focus: self.want_focus }
+        Settings { vblank, exposure_lines: lines, gain_code, digital_gain, focus: self.want_focus, merge: None }
     }
 
     /// Call after writing `initial` or `frame_done`, with the values the driver accepted. The
@@ -1384,7 +1389,20 @@ mod tests {
             },
             settled: true,
             bright: None,
+            merge: None,
         }
+    }
+
+    #[test]
+    fn merged_exposures_reach_the_sensor_whatever_is_held() {
+        let mut control = by_hand(false, Some(10_000), Some(4.0));
+        let merge = |first| Some(std::array::from_fn(|i| first + i as u16));
+        let followed = control.follow(Decision { merge: merge(1), ..decision(1, 1500) });
+        assert_eq!((followed.exposure_lines, control.initial().merge), (1500, merge(1)));
+        control.accepted(control.initial(), 0.0);
+        control.follow(Decision { merge: merge(2), ..decision(2, 1500) });
+        let written = (3..9).find_map(|sequence| Some((sequence, control.frame_done(sequence, 0.0)?.merge)));
+        assert_eq!(written, Some((4, merge(2))), "two frames before the one that shows it");
     }
 
     #[test]

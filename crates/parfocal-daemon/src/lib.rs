@@ -52,6 +52,8 @@ pub struct CameraDescription {
     pub mappable: bool,
     /// The LED for photos that this camera takes, a directory in sysfs.
     pub flash: Option<PathBuf>,
+    /// The sensor can merge several exposures for recordings.
+    pub hdr_video: bool,
 }
 
 impl CameraDescription {

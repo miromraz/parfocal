@@ -131,6 +131,7 @@ pub struct StockTuning {
     uhd: Option<Arc<[u8]>>,
     fast: Option<Arc<[u8]>>,
     slow: Option<Arc<[u8]>>,
+    hdr: Option<Arc<[u8]>>,
     photos: Option<Arc<[u8]>>,
     merged: Option<Arc<[u8]>>,
     all_pixels: Option<Arc<[u8]>>,
@@ -139,7 +140,8 @@ pub struct StockTuning {
 impl StockTuning {
     /// They lie beside our tuning file: `NAME.tree`, `NAME-video.tree` for recordings,
     /// `NAME-video4k.tree` if those are others in 4K, `NAME-video60.tree` for 60 frames per
-    /// second, `NAME-slow.tree` for slow motion, `NAME-photo.tree`, `NAME-photo-merged.tree` for photos of several frames, and
+    /// second, `NAME-slow.tree` for slow motion, `NAME-videohdr.tree` for recordings with merged exposures,
+    /// `NAME-photo.tree`, `NAME-photo-merged.tree` for photos of several frames, and
     /// `NAME-photo-full.tree` for those with all pixels of a sensor that has four of them for
     /// each colour filter.
     pub fn beside(tuning: &Path) -> Self {
@@ -151,10 +153,16 @@ impl StockTuning {
             uhd: read("-video4k"),
             fast: read("-video60"),
             slow: read("-slow"),
+            hdr: read("-videohdr"),
             photos: read("-photo"),
             merged: read("-photo-merged"),
             all_pixels: read("-photo-full"),
         }
+    }
+
+    /// Whether recordings can have several exposures, merged by a sensor with these raw sizes.
+    pub fn merges(&self, raw: &[(u32, u32)], services: &[ControlService]) -> bool {
+        self.hdr.is_some() && services.iter().any(|s| s.hdr && raw.contains(&s.readout))
     }
 
     /// How the hardware makes pictures of this size, if it can, and the settings for that.
@@ -251,9 +259,11 @@ pub struct SoftIspCamera {
     photo_mode: Wish,
     /// How many raw frames other programs want at once.
     lending: u32,
+    /// The app wants recordings with merged exposures.
+    hdr_wanted: bool,
     /// The program that applies the tones, until it closes the other end.
     painter: Option<UnixStream>,
-    /// Until when `chosen` and `photos_wanted` count. PipeWire can end and start a stream while
+    /// Until when `chosen`, `photos_wanted` and `hdr_wanted` count. PipeWire can end and start a stream while
     /// it negotiates, and an app does it between two pictures.
     expires: Option<Instant>,
     running: Option<Running>,
@@ -285,6 +295,8 @@ struct Running<C = CamssBackend, I = VulkanIsp> {
     led: Led,
     /// Buffers for raw frames that were asked for.
     raws: u32,
+    /// Merged exposures were asked for. The stream can do without them after an error.
+    hdr: bool,
     /// How the last finished frame was taken.
     used: Option<Processing>,
     /// Time and exposure of the newest pictures, oldest first.
@@ -358,6 +370,7 @@ impl SoftIspCamera {
             photos_wanted: false,
             photo_mode: Wish::default(),
             lending: 0,
+            hdr_wanted: false,
             painter: None,
             expires: None,
             running: None,
@@ -477,12 +490,32 @@ impl SoftIspCamera {
 
     fn keep_raws(&mut self) -> io::Result<()> {
         self.photos_wanted = true;
+        self.suit()
+    }
+
+    /// Let the sensor merge several exposures while the stream has a size for recordings that it can do
+    /// that for. A stream that runs starts over for it.
+    pub fn prepare_video(&mut self, hdr: bool) -> io::Result<()> {
+        self.hdr_wanted = hdr;
+        self.suit()
+    }
+
+    /// Start over if the stream does not have what was asked for.
+    fn suit(&mut self) -> io::Result<()> {
         self.expires = None;
         // While a start goes on, `process` does this after it.
-        if self.running.as_ref().is_some_and(|r| r.parts.is_some() && r.raws != self.raws(r.mode)) {
+        let other = |r: &Running| r.raws != self.raws(r.mode) || r.hdr != self.merges(r.mode);
+        if self.running.as_ref().is_some_and(|r| r.parts.is_some() && other(r)) {
             self.restart()?;
         }
         Ok(())
+    }
+
+    /// Whether to let the sensor merge exposures for these pictures.
+    fn merges(&self, mode: Mode) -> bool {
+        let size = (mode.format.width, mode.format.height);
+        let there = || self.services.iter().any(|s| s.hdr && s.exposure.exists());
+        self.hdr_wanted && [VIDEO, HD, SQUARE].contains(&size) && !fast(mode) && self.stock.hdr.is_some() && there()
     }
 
     /// How many buffers for raw frames the stream should have.
@@ -515,6 +548,9 @@ impl SoftIspCamera {
         }
         let parts = r.parts.as_mut().ok_or(io::ErrorKind::NotConnected)?;
         let session = parts.session.as_ref().ok_or_else(|| io::Error::other("no control service"))?;
+        if session.decision().merge.is_some() {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "the sensor merges exposures"));
+        }
         let control = &mut parts.started.control;
         control.series([]);
         let exposed = |(us, gain): &(f64, f64)| control.exposed(*session.decision(), *us, *gain as f32);
@@ -593,9 +629,7 @@ impl SoftIspCamera {
             if mem::take(&mut self.focus_wanted) {
                 self.trigger_focus();
             }
-            if self.photos_wanted {
-                self.keep_raws()?;
-            }
+            self.suit()?;
         }
         let Some(r) = &mut self.running else { return Ok(vec![]) };
         let mut finished = vec![];
@@ -676,7 +710,7 @@ impl SoftIspCamera {
             r.photos.forget_frames();
             r.used = None;
             let job = self.job(r.mode, r.cancelled.clone());
-            r.raws = job.raws;
+            (r.raws, r.hdr) = (job.raws, job.plain.is_some());
             r.worker = Some(thread::Builder::new().name("parfocal-start".into()).spawn(move || {
                 capture.teardown().map_err(io::Error::other)?;
                 if let Some(photo) = photo {
@@ -710,6 +744,12 @@ impl SoftIspCamera {
 
     fn job(&self, mode: Mode, cancelled: Arc<AtomicBool>) -> Job {
         let (hardware, stock) = self.stock.plan(mode);
+        let plain = (stock, services_for(&self.services, mode, false));
+        let merged = self.merges(mode).then(|| (self.stock.hdr.clone(), services_for(&self.services, mode, true)));
+        let ((stock, services), plain) = match merged {
+            Some(merged) => (merged, Some(plain)),
+            None => (plain, None),
+        };
         Job {
             graph: self.graph.clone(),
             camera: self.camera.clone(),
@@ -722,7 +762,8 @@ impl SoftIspCamera {
             hardware: hardware.filter(|_| self.processor),
             stock,
             raws: self.raws(mode),
-            services: services_for(&self.services, mode),
+            services,
+            plain,
             mains_hz: self.mains_hz,
             kept: self.device.kept.borrow().clone(),
             cancelled,
@@ -731,10 +772,10 @@ impl SoftIspCamera {
 }
 
 /// Those for the frame rate, and only those that name the size of the pictures if any does.
-fn services_for(services: &[ControlService], mode: Mode) -> Vec<ControlService> {
+fn services_for(services: &[ControlService], mode: Mode, hdr: bool) -> Vec<ControlService> {
     let size = (mode.format.width, mode.format.height);
     let fps = fast(mode).then_some(mode.fps.0);
-    let mut found: Vec<_> = services.iter().filter(|s| s.fps == fps).cloned().collect();
+    let mut found: Vec<_> = services.iter().filter(|s| s.fps == fps && s.hdr == hdr).cloned().collect();
     if found.iter().any(|s| s.sizes.contains(&size)) {
         found.retain(|s| s.sizes.contains(&size));
     }
@@ -765,6 +806,9 @@ fn join<T>(worker: JoinHandle<io::Result<T>>) -> io::Result<T> {
     worker.join().unwrap_or_else(|_| Err(io::Error::other("starting the camera panicked")))
 }
 
+/// The manufacturer's tuning for a stream, and the services that decide for it.
+type Guides = (Option<Arc<[u8]>>, Vec<ControlService>);
+
 /// All that a worker needs to start capture.
 struct Job {
     graph: Arc<MediaGraph>,
@@ -781,13 +825,16 @@ struct Job {
     /// Buffers for raw frames beside the pictures.
     raws: u32,
     services: Vec<ControlService>,
+    /// Those and the tuning without merged exposures, while the sensor should merge them.
+    plain: Option<Guides>,
     mains_hz: Option<u32>,
     kept: Kept,
     cancelled: Arc<AtomicBool>,
 }
 
 impl Job {
-    fn run(self, mut isp: VulkanIsp, mut backend: CamssBackend) -> io::Result<Parts<CamssBackend, VulkanIsp>> {
+    /// Tell the backend what the next start needs.
+    fn prepare(&self, backend: &mut CamssBackend) {
         if let Some(Err(e)) = self.stock.as_ref().map(|data| backend.set_tuning(data)) {
             eprintln!("{}: {e}, going on without it", self.camera.id);
         }
@@ -795,7 +842,12 @@ impl Job {
         backend.record(records(self.mode));
         // The sensors have phase images only at their usual rate.
         let phase = session::focuses(&self.services) && !fast(self.mode);
-        backend.set_readouts(session::readouts(&self.services), self.mode.fps.0 / self.mode.fps.1, phase);
+        let fps = self.mode.fps.0 / self.mode.fps.1;
+        backend.set_readouts(session::readouts(&self.services), fps, phase, self.plain.is_some());
+    }
+
+    fn run(mut self, mut isp: VulkanIsp, mut backend: CamssBackend) -> io::Result<Parts<CamssBackend, VulkanIsp>> {
+        self.prepare(&mut backend);
         let deadline = Instant::now() + CLOSING;
         let mut retried = false;
         let mut hardware = self.hardware;
@@ -814,6 +866,12 @@ impl Job {
                 continue;
             }
             let closing = e.kind() == io::ErrorKind::ResourceBusy && Instant::now() < deadline;
+            if let Some((stock, services)) = self.plain.take_if(|_| !closing) {
+                eprintln!("{}: {e}, going on without merged exposures", self.camera.id);
+                (self.stock, self.services) = (stock, services);
+                self.prepare(&mut backend);
+                continue;
+            }
             if !closing && retried && hardware.is_some() {
                 eprintln!("{}: {e}, going on without the image processor", self.camera.id);
                 (hardware, retried) = (None, false);
@@ -1043,6 +1101,9 @@ fn capture(
         ready.expose_like_viewfinder(job);
         None
     };
+    if job.plain.is_some() && session.is_none() {
+        return Err(io::Error::other("no control service for merged exposures"));
+    }
     ready.write(backend)?;
     let Ready { config, raw, range, control, .. } = ready;
     let aim = aim(job.controls, job.area, raw, mode);
@@ -1141,6 +1202,7 @@ fn controls(s: Settings) -> FrameControls {
         digital_gain: s.digital_gain,
         vblank: Some(s.vblank),
         focus: s.focus,
+        merge: s.merge,
     }
 }
 
@@ -1152,6 +1214,7 @@ fn settings(taken: &FrameControls, asked: Settings) -> Settings {
         gain_code: taken.analogue_gain.unwrap_or(asked.gain_code),
         digital_gain: taken.digital_gain,
         focus: taken.focus,
+        merge: taken.merge,
     }
 }
 
@@ -1326,7 +1389,12 @@ impl<C: HardwareIspBackend, I: SoftIsp<Error = io::Error> + Send + 'static> Runn
         }
         let exchanged = session.as_mut().map(|s| s.advance(&mut started.control, capture, started.aim));
         if let Some(Err(e)) = exchanged {
-            session.take().into_iter().for_each(|s| s.fail(&mut started.control, &e));
+            let failed = session.take();
+            if failed.as_ref().is_some_and(|s| s.decision().merge.is_some()) {
+                // Our own control has only one exposure.
+                return Err(e);
+            }
+            failed.into_iter().for_each(|s| s.fail(&mut started.control, &e));
         }
         // Soon, because the sensor's delay counts from the newest frame. Several can wait
         // here when the caller was busy.
@@ -1521,14 +1589,14 @@ impl CameraStream for SoftIspCamera {
         }
         if self.expires.take().is_some_and(|at| at < Instant::now()) {
             (self.chosen, self.photos_wanted, self.photo_mode) = ((None, None), false, Wish::default());
-            self.lending = 0;
+            (self.lending, self.hdr_wanted) = (0, false);
         }
         let mut isp = VulkanIsp::new()?;
         let count = if mode.format.width == UHD.0 || fast(mode) { MORE_BUFFERS } else { OUTPUT_BUFFERS };
         let outputs = isp.allocate_output(count, mode.format)?;
         let cancelled = Arc::<AtomicBool>::default();
         let (backend, job) = (CamssBackend::new(self.device.get()?), self.job(mode, cancelled.clone()));
-        let raws = job.raws;
+        let (raws, hdr) = (job.raws, job.plain.is_some());
         let leaving = self.leaving.take();
         let worker = thread::Builder::new().name("parfocal-start".into()).spawn(move || {
             if let Some(previous) = leaving {
@@ -1550,6 +1618,7 @@ impl CameraStream for SoftIspCamera {
             flash: None,
             led: Led::new(self.flash.clone()),
             raws,
+            hdr,
             used: None,
             exposures: VecDeque::new(),
             last_frame: Instant::now(),
@@ -1655,6 +1724,7 @@ mod tests {
             uhd: tree("uhd"),
             fast: tree("fast"),
             slow: tree("slow"),
+            hdr: None,
             photos: tree("photos"),
             merged: None,
             all_pixels: None,
@@ -1700,6 +1770,7 @@ mod tests {
             exposure: Default::default(),
             exposure_video: None,
             exposure_uhd: None,
+            hdr: false,
             focus: None,
             shading: None,
             faces: None,
@@ -1723,11 +1794,20 @@ mod tests {
         let services = [&services[..], &[other]].concat();
         let chosen = |(width, height), fps| {
             let mode = Mode { format: output_format(width, height, NV12).unwrap(), fps: (fps, 1) };
-            services_for(&services, mode).iter().map(|s| (s.readout, s.fps)).collect::<Vec<_>>()
+            services_for(&services, mode, false).iter().map(|s| (s.readout, s.fps)).collect::<Vec<_>>()
         };
         assert_eq!(chosen(whole, 30), [(whole, None)]);
         assert_eq!(chosen((1440, 1080), 30), [(whole, None), ((4032, 3024), None)]);
         assert_eq!(chosen(VIDEO, 120), [(whole, Some(120))]);
+        // Only recordings that ask for it get the service for merged exposures.
+        let merged = ControlService { readout: (3264, 1836), hdr: true, ..service(None, &[]) };
+        let services = [&services[..], &[merged]].concat();
+        let mode = Mode { format: output_format(VIDEO.0, VIDEO.1, NV12).unwrap(), fps: (30, 1) };
+        let found = |hdr| services_for(&services, mode, hdr).iter().map(|s| s.readout).collect::<Vec<_>>();
+        assert_eq!((found(false), found(true)), (vec![whole, (4032, 3024)], vec![(3264, 1836)]));
+        let stock = StockTuning { hdr: stock.video.clone(), ..stock };
+        assert!(stock.merges(&[(3264, 1836)], &services) && !stock.merges(&[whole], &services));
+        assert!(!StockTuning::default().merges(&[(3264, 1836)], &services));
     }
 
     #[test]
@@ -1970,7 +2050,7 @@ mod tests {
         fn take_raw_statistics(&mut self) -> Option<RawStatistics> {
             self.raw_statistics.pop_front()
         }
-        fn set_readouts(&mut self, _: Vec<(u32, u32)>, _: u32, _: bool) {
+        fn set_readouts(&mut self, _: Vec<(u32, u32)>, _: u32, _: bool, _: bool) {
             unreachable!()
         }
         fn take_phase(&mut self, _: u32) -> parfocal_pipeline::Result<Option<PhaseFrame>> {
@@ -2055,6 +2135,7 @@ mod tests {
             flash: None,
             led: Led::new(None),
             raws: 0,
+            hdr: false,
             used: None,
             exposures: VecDeque::new(),
             last_frame: Instant::now(),
@@ -2403,6 +2484,7 @@ mod tests {
                 exposure,
                 exposure_video: None,
                 exposure_uhd: None,
+                hdr: false,
                 focus: Some(FocusSocket { socket: focus, video: None, start: (365, 251) }),
                 shading: None,
                 faces: None,

@@ -90,6 +90,10 @@ pub struct ControlService {
     pub readout: (u32, u32),
     /// Only for streams with this many frames per second. Without it, for those up to 30.
     pub fps: Option<u32>,
+    /// The sensor merges several exposures itself, with `V4L2_CID_HDR_SENSOR_MODE`, and the service for
+    /// `exposure` plans all of them. Only for recordings that ask for it.
+    #[serde(default)]
+    pub hdr: bool,
     /// Picture sizes to offer besides the usual ones, which only the readouts that name them give.
     /// Without them, 1920x1088 at 60 frames per second and 1280x736 above that.
     #[serde(default)]

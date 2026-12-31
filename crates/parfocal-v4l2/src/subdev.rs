@@ -1,5 +1,5 @@
 use crate::{abi, ioctl, open_rw, Error, MbusFormat, Rect, Request, Result};
-use std::{fs::File, os::fd::AsRawFd, path::Path};
+use std::{fs::File, mem, os::fd::AsRawFd, path::Path};
 
 /// Control ids used by the capture and 3A code.
 pub mod control {
@@ -11,6 +11,11 @@ pub mod control {
     /// `V4L2_CID_SAMSUNG_OIS_MODE`, how the controller of a moving lens steadies the picture: 0 for
     /// photos, 1 for recordings. It is in `linux/samsung-ois-mcu.h` of the driver, not in mainline.
     pub const OIS_MODE: u32 = 0x0098_0900 + 0x1380;
+    /// `V4L2_CID_HDR_SENSOR_MODE`. 1: the sensor merges its exposures itself. Every new format sets it back to 0.
+    pub const HDR_SENSOR_MODE: u32 = 0x009a_0924;
+    /// `V4L2_CID_IMX616_HDR` of the IMX616's driver, not in mainline: 20 values of 16 bits for each
+    /// frame while the sensor merges exposures. They take the place of exposure and gain.
+    pub const IMX616_HDR: u32 = 0x0098_1b70;
 }
 
 /// Selection targets.
@@ -137,6 +142,16 @@ impl Subdev {
     /// and limits.
     pub fn set_controls(&self, values: &[(u32, i32)], request: Option<&Request>) -> Result<Vec<i32>> {
         set_controls(&self.0, values, request)
+    }
+
+    /// Set a control that is an array of 16-bit numbers. The driver refuses one of another length.
+    pub fn set_array(&self, id: u32, values: &[u16]) -> Result<()> {
+        let mut values = values.to_vec();
+        let mut c = abi::v4l2_ext_control { id, size: mem::size_of_val(&values[..]) as u32, ..Default::default() };
+        c.__bindgen_anon_1.p_u16 = values.as_mut_ptr();
+        let mut arg = abi::v4l2_ext_controls { count: 1, controls: &mut c, ..Default::default() };
+        // SAFETY: `controls` points to one entry, and that to `size` bytes. Both outlive the call.
+        unsafe { ioctl!(&self.0, IO_VIDIOC_S_EXT_CTRLS, &mut arg) }.map(drop).map_err(|e| control_error(e, Some(id)))
     }
 }
 

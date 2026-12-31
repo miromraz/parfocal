@@ -94,7 +94,7 @@ impl Session {
         let uhd = service.exposure_uhd.as_ref().filter(|_| recorded.is_some_and(|size| size.0 > readout.0));
         let path = uhd.or(service.exposure_video.as_ref().filter(|_| video)).unwrap_or(&service.exposure);
         let own = |path: &Path, e: &io::Error| eprintln!("{name}: {}: {e}, using our own control", path.display());
-        let exposure = ExposureService::connect(path).inspect_err(|e| own(path, e)).ok()?;
+        let exposure = ExposureService::connect(path, service.hdr).inspect_err(|e| own(path, e)).ok()?;
         eprintln!("{name}: {} decides the exposure", path.display());
         control.share(exposure.halves);
         let decision = control.follow(exposure.first);
@@ -229,6 +229,9 @@ impl Session {
         let manual = control.manual();
         if manual.exposure_us.is_some() || manual.gain.is_some() || manual.lock_time || manual.lock_gain {
             return Err(io::Error::new(io::ErrorKind::Unsupported, "the exposure is set by hand"));
+        }
+        if self.decision.merge.is_some() {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "the sensor merges exposures"));
         }
         self.lamps.clear();
         self.exposure.flash(always, self.focus.is_some() && manual.focus.is_none())
@@ -433,6 +436,9 @@ impl Session {
 
     /// The same for frames of this stream, each with a brightness correction in stops.
     pub fn series(&mut self, stops: &[f32]) -> io::Result<Vec<Decision>> {
+        if self.decision.merge.is_some() {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "the sensor merges exposures"));
+        }
         let photos = self.photos(&stops.iter().copied().map(Some).collect::<Vec<_>>())?;
         Ok(photos.into_iter().map(|p| taken_with(self.decision, p, 1.0)).collect())
     }
@@ -484,6 +490,7 @@ fn taken_with(last: Decision, p: PhotoExposure, scale: f64) -> Decision {
         isp_gain: p.isp_gain,
         predictive: 1.0,
         light,
+        merge: None,
         ..last
     }
 }
@@ -559,6 +566,7 @@ mod tests {
             exposure: exposure.clone(),
             exposure_video: None,
             exposure_uhd: None,
+            hdr: false,
             focus: Some(FocusSocket { socket: socket.clone(), video: None, start: (365, 251) }),
             shading: None,
             faces: Some(faces),

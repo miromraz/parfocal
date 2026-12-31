@@ -24,6 +24,9 @@ pub struct Decision {
     /// How many cells of a grid of 16 by 16 are brighter than 120 of 255, and their mean
     /// brightness. `None` while the exposure changes, or if the service does not tell.
     pub bright: Option<(u32, u32)>,
+    /// For a sensor that merges several exposures itself: all of them in the driver's own form. The
+    /// numbers above are then those of the shortest one, for the image processor.
+    pub merge: Option<[u16; 20]>,
 }
 
 /// What the image processor's own settings depend on.

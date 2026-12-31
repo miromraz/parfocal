@@ -22,6 +22,7 @@ pub(super) fn description() -> CameraDescription {
         max_gain: 32,
         mappable: true,
         flash: None,
+        hdr_video: false,
     }
 }
 

@@ -126,6 +126,7 @@ fn find_cameras(profiles: &Profiles, mains_hz: Option<u32>, devices: &mut Device
             let modes =
                 [output_modes(&sizes), stock.output_modes(&sizes, &resolved.services, !camss::delivers_whole(&graph))]
                     .concat();
+            let hdr_video = stock.merges(&sizes, &resolved.services);
             let Some(area) = largest(&sizes).filter(|_| !modes.is_empty()) else {
                 scan.messages.push(format!("{}: no usable raw mode", camera.id));
                 continue;
@@ -144,6 +145,7 @@ fn find_cameras(profiles: &Profiles, mains_hz: Option<u32>, devices: &mut Device
                 // The ISP exports coherent memory.
                 mappable: true,
                 flash: flash.clone(),
+                hdr_video,
             };
             let parts = graph.downstream(camera.sensor).into_iter().chain(camera.lens);
             let nodes = parts.map(|id| (id, graph.entities.get(&id).and_then(|e| e.devnode.clone()))).collect();
@@ -362,6 +364,7 @@ mod tests {
             max_gain: 1,
             mappable: true,
             flash: None,
+            hdr_video: false,
         };
         Published { description, hardware: ("/dev/media0".into(), camera, [(sensor, Some(node.into()))].into()) }
     }

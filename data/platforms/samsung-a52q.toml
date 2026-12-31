@@ -71,6 +71,13 @@ fps = 60
 exposure = "/run/a52q-3a/3a-fastfront-samsung-video.sock"
 shading = "/run/a52q-3a/tintless.sock"
 
+[[module.service]]
+readout = [3264, 1836]
+hdr = true
+exposure = "/run/a52q-3a/3a-hdrfront-samsung-video.sock"
+shading = "/run/a52q-3a/tintless.sock"
+faces = "/run/a52q-3a/face.sock"
+
 # Slow motion.
 [[module.service]]
 readout = [3264, 1836]

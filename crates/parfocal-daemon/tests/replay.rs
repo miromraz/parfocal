@@ -39,7 +39,7 @@ fn decisions_reach_the_sensor_as_recorded() {
     let recording = fs::read(path("PARFOCAL_RECORDING")).unwrap();
     let decisions = fs::read_to_string(path("PARFOCAL_DECISIONS")).unwrap();
     let tuning = Tuning::parse(include_str!("../../../data/tuning/samsung,s5kgw1p.toml")).unwrap();
-    let mut service = ExposureService::connect(Path::new(&path("PARFOCAL_SERVICE"))).unwrap();
+    let mut service = ExposureService::connect(Path::new(&path("PARFOCAL_SERVICE")), false).unwrap();
     let mut control = ControlLoop::new(RANGE, Some(&tuning), (33.3e6, 100e6), None).unwrap();
     control.follow(service.first);
     // As in a stream, where the first answer comes after the first frame.

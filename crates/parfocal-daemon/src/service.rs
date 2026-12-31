@@ -29,6 +29,8 @@ const BRIGHT: usize = 12;
 const LOOK: usize = 36 + 512 + 64;
 /// Of a photo with flash: its state, the current and the light.
 const LAMP: usize = 12;
+/// Of the numbers for a sensor that merges exposures, right behind each decision.
+const MERGE: usize = 40;
 /// Most exposures that one request for photos can ask for.
 pub const PHOTOS: usize = 4;
 /// Statistics that may wait for an answer. More would only make the answers late.
@@ -200,22 +202,25 @@ pub struct ExposureService {
     /// It takes `Held`.
     pub(crate) halves: bool,
     asked: bool,
+    /// The sensor merges exposures.
+    merges: bool,
     /// What belongs to the last decision that was received.
     pub(crate) lamp: Option<Lamp>,
     wishes: Wishes,
 }
 
 impl ExposureService {
-    /// Waits for the service to start.
-    pub fn connect(path: &Path) -> io::Result<Self> {
+    /// Waits for the service to start. `merges`: it is one for a sensor that merges exposures.
+    pub fn connect(path: &Path, merges: bool) -> io::Result<Self> {
         let mut socket = connect(path)?;
-        let mut greeting = [0; GREETING];
+        let mut greeting = vec![0; GREETING + if merges { MERGE } else { 0 }];
         socket.read_exact(&mut greeting)?;
+        let merge = merges.then(|| merge(&mut greeting, GREETING));
         let fields = Fields(&greeting);
         if &greeting[..4] != b"A3H3" || fields.long(4) != 0 {
             return Err(unknown("greeting"));
         }
-        let first = decision(&greeting[12..])?;
+        let first = Decision { merge, ..decision(&greeting[12..])? };
         let knows = Fields(&greeting[12..]).long(8);
         Ok(Self {
             wire: Wire::new(socket)?,
@@ -225,6 +230,7 @@ impl ExposureService {
             flash: knows & 2 != 0,
             halves: knows & 8 != 0,
             asked: false,
+            merges,
             lamp: None,
             wishes: Wishes::default(),
         })
@@ -243,6 +249,8 @@ impl ExposureService {
             _ => b"A3Q1",
         };
         let size = if self.look { statistics.len() } else { STATISTICS };
+        // These are not the exposures that the service compares them with.
+        let (lines, gain_code) = if self.merges { (0, 0) } else { (lines, gain_code) };
         let mut request = Vec::with_capacity(28 + size);
         request.extend(name);
         request.extend(sequence.to_le_bytes());
@@ -253,11 +261,12 @@ impl ExposureService {
         } else {
             add_known_blocks(statistics, &mut request).ok_or_else(|| unknown("statistics"))?;
         }
-        self.wire.send(request, self.length() + if self.asked { LAMP } else { 0 });
+        let more = if self.asked { LAMP } else { 0 } + if self.merges { MERGE } else { 0 };
+        self.wire.send(request, self.length() + more);
         Ok(())
     }
 
-    /// Of an answer to statistics, without the lamp.
+    /// Of an answer to statistics, without the lamp and the numbers for merged exposures.
     fn length(&self) -> usize {
         match (self.photos, self.look) {
             (_, true) => DECISION + BRIGHT + LOOK,
@@ -321,13 +330,14 @@ impl ExposureService {
 
     /// The next decision, if there is one.
     pub fn receive(&mut self) -> io::Result<Option<Decision>> {
-        let Some(answer) = self.wire.receive()? else { return Ok(None) };
+        let Some(mut answer) = self.wire.receive()? else { return Ok(None) };
+        let merge = self.merges.then(|| merge(&mut answer, DECISION));
         // The first ones after the request for a flash can still be without a lamp.
         let (answer, lamp) = answer.split_at(self.length());
         let lamp = Some(Fields(lamp)).filter(|_| lamp.len() == LAMP);
         // The share has no end when there is no other light, and `max` makes 0 of what is no number.
         self.lamp = lamp.map(|l| Lamp { state: l.long(0), ma: l.long(4), share: l.float(8).max(0.0) });
-        decision(answer).map(Some)
+        Ok(Some(Decision { merge, ..decision(answer)? }))
     }
 
     /// Ask how to take a series of up to four photos now. Each gets a brightness correction in
@@ -402,6 +412,12 @@ impl Fields<'_> {
     }
 }
 
+/// Take the numbers for merged exposures out of an answer that has them at `at`.
+fn merge(answer: &mut Vec<u8>, at: usize) -> [u16; 20] {
+    let bytes: Vec<u8> = answer.drain(at..at + MERGE).collect();
+    std::array::from_fn(|i| u16::from_le_bytes([bytes[2 * i], bytes[2 * i + 1]]))
+}
+
 fn decision(data: &[u8]) -> io::Result<Decision> {
     let fields = Fields(data);
     let more = match &data[..4] {
@@ -445,6 +461,7 @@ fn decision(data: &[u8]) -> io::Result<Decision> {
         light,
         settled: fields.long(76) != 0,
         bright: (more && fields.long(92) != 0).then(|| (fields.long(84), fields.long(88))),
+        merge: None,
     };
     let positive = [gain, isp_gain, predictive, red, blue, light.gain, light.temperature_k];
     let valid = positive.iter().all(|v| v.is_finite() && *v > 0.0)
@@ -547,7 +564,7 @@ pub(crate) mod tests {
                 client.write_all(&bright(reply, [70, 180, sequence - 5])).unwrap();
             }
         });
-        let mut service = ExposureService::connect(&path).unwrap();
+        let mut service = ExposureService::connect(&path, false).unwrap();
         assert_eq!((service.first.exposure_lines, service.first.settled), (1000, true));
         let wishes = Wishes {
             compensation: 3.0,
@@ -612,7 +629,7 @@ pub(crate) mod tests {
                 client.write_all(&reply).unwrap();
             }
         });
-        let mut service = ExposureService::connect(&path).unwrap();
+        let mut service = ExposureService::connect(&path, false).unwrap();
         // The first answer is on its way when somebody asks for the photo.
         service.submit(5, 1000, 64, &statistics()).unwrap();
         service.flash(false, true).unwrap();
@@ -628,7 +645,7 @@ pub(crate) mod tests {
         server.join().unwrap();
         // This one has never heard of it.
         let (path, server) = serve("no-flash", |mut client| client.write_all(&super::tests::greeting()).unwrap());
-        let error = ExposureService::connect(&path).unwrap().flash(true, false).unwrap_err();
+        let error = ExposureService::connect(&path, false).unwrap().flash(true, false).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Unsupported);
         server.join().unwrap();
     }
@@ -654,7 +671,7 @@ pub(crate) mod tests {
                 let found: Vec<_> = got.windows(20).filter(|w| w.starts_with(b"A3X1")).map(<[u8]>::to_vec).collect();
                 assert_eq!(found, expected);
             });
-            let mut service = ExposureService::connect(&path).unwrap();
+            let mut service = ExposureService::connect(&path, false).unwrap();
             assert_eq!(service.halves, knows == 8);
             for held in [Held::Gain(2.5), Held::Gain(2.5), Held::Time(20_000_000), Held::Time(1), Held::Neither] {
                 service.wish(Wishes { held, ..Default::default() });
@@ -687,7 +704,7 @@ pub(crate) mod tests {
                 client.write_all(&reply).unwrap();
             }
         });
-        let mut service = ExposureService::connect(&path).unwrap();
+        let mut service = ExposureService::connect(&path, false).unwrap();
         let mut looks = (5..8).map(|sequence| {
             service.submit(sequence, 1000, 64, &[9; 100]).unwrap();
             wait(&mut service).map(|got| (got.light.matrix, got.light.tones, got.light.notes))
@@ -715,7 +732,7 @@ pub(crate) mod tests {
             }
             client.write_all(&answer).unwrap();
         });
-        let mut service = ExposureService::connect(&path).unwrap();
+        let mut service = ExposureService::connect(&path, false).unwrap();
         service.submit(1, 0, 0, &statistics()).unwrap();
         let photos = service.photos(&[Some(0.0), Some(-3.0), None]).unwrap();
         assert_eq!(
@@ -729,13 +746,40 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn merged_exposures_come_behind_each_decision() {
+        let numbers = |first: u16| -> [u16; 20] { std::array::from_fn(|i| first + i as u16) };
+        let bytes = move |first| numbers(first).map(u16::to_le_bytes).concat();
+        let (path, server) = serve("merge", move |mut client| {
+            client.write_all(&[greeting(), bytes(100)].concat()).unwrap();
+            client.read_exact(&mut [0; 8]).unwrap();
+            let mut request = vec![0; 28 + STATISTICS];
+            client.read_exact(&mut request).unwrap();
+            assert_eq!((Fields(&request).long(16), Fields(&request).long(20)), (0, 0));
+            let mut reply = bright(reply(5, 9, 2000), [70, 180, 1]);
+            reply.splice(DECISION..DECISION, bytes(200));
+            reply.extend([LENS, 120, 0].map(u32::to_le_bytes).concat());
+            client.write_all(&reply).unwrap();
+        });
+        let mut service = ExposureService::connect(&path, true).unwrap();
+        assert_eq!((service.first.exposure_lines, service.first.merge), (1000, Some(numbers(100))));
+        service.flash(false, false).ok();
+        (service.flash, service.photos) = (true, true);
+        service.flash(false, false).unwrap();
+        service.submit(5, 1000, 64, &statistics()).unwrap();
+        let got = wait(&mut service).unwrap();
+        assert_eq!((got.exposure_lines, got.bright, got.merge), (2000, Some((70, 180)), Some(numbers(200))));
+        assert_eq!(service.lamp.map(|l| (l.state, l.ma)), Some((LENS, 120)));
+        server.join().unwrap();
+    }
+
+    #[test]
     fn a_silent_service_never_holds_up_a_frame() {
         let (done, wait_for) = mpsc::channel::<()>();
         let (path, server) = serve("silent", move |mut client| {
             client.write_all(&greeting()).unwrap();
             let _ = wait_for.recv();
         });
-        let mut service = ExposureService::connect(&path).unwrap();
+        let mut service = ExposureService::connect(&path, false).unwrap();
         let (data, begin) = (statistics(), Instant::now());
         for sequence in 0..20 {
             service.submit(sequence, 0, 0, &data).unwrap();

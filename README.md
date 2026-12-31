@@ -141,6 +141,7 @@ from their own phone into a `.tree` file. parfocal looks for it next to the sens
 `samsung,s5kgw1p.tree`, `samsung,s5kgw1p-video.tree` for recordings,
 `samsung,s5kgw1p-video4k.tree` for those in 4K if they have other settings,
 `samsung,s5kgw1p-video60.tree` for 60 frames per second, `samsung,s5kgw1p-slow.tree` for slow motion,
+`sony,imx616-videohdr.tree` for recordings with merged exposures,
 `samsung,s5kgw1p-photo.tree` for photos, and `samsung,s5kgw1p-photo-full.tree` for those with
 all pixels. The tool for the export is not published yet. Without the file, parfocal sets up the first processor (IFE) itself and
 leaves out the second (IPE).

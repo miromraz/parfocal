@@ -118,6 +118,8 @@ pub struct FrameControls {
     pub digital_gain: Option<i32>,
     pub vblank: Option<i32>,
     pub focus: Option<i32>,
+    /// For a sensor that merges exposures, see `set_readouts`. It takes nothing but this and `focus`.
+    pub merge: Option<[u16; 20]>,
 }
 
 /// How a backend applied [`FrameControls`].
@@ -284,8 +286,9 @@ pub trait HardwareIspBackend: PipelineBackend {
 
     /// Make processed pictures only from readouts of these sizes, if the sensor has one of them,
     /// and capture phase images beside them if it can. `fps` is the frame rate that the stream
-    /// will get. Call it before `configure_streams`.
-    fn set_readouts(&mut self, sizes: Vec<(u32, u32)>, fps: u32, phase: bool);
+    /// will get. With `merge`, the sensor merges several exposures to one picture. Call it before
+    /// `configure_streams`.
+    fn set_readouts(&mut self, sizes: Vec<(u32, u32)>, fps: u32, phase: bool, merge: bool);
 
     /// The phase image of this frame. It can come later than the statistics.
     fn take_phase(&mut self, sequence: u32) -> Result<Option<PhaseFrame>>;

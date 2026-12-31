@@ -116,6 +116,14 @@ makes the scene.
 In the states before the photo, the current counts from the frame of the answer on, like the exposure. parfocal
 lights the LED as a torch for it, as bright as that can be. A new request to begin ends the one before.
 
+With `hdr = true` in the profile, the sensor merges several exposures itself while a program asks for that
+with `PrepareVideo`. Then 20 × `u16` follow each decision, also the one in the greeting, and come before all
+other fields that were asked for: the numbers for the control of the sensor driver, `V4L2_CID_IMX616_HDR` for
+the only sensor that parfocal does this with. They count for the same frame as the decision, whose time and
+gain are those of the shortest exposure and only for the image processor. parfocal sends 0 for both in
+`A3Q1`. The driver can change its mode for a decision and then leaves out up to three frames. If this service
+fails, the stream starts over, and without the service it goes on with one exposure.
+
 ### Focus
 
 A socket for the focus sends the same greeting. If the service can use phase images, a file

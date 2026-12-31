@@ -139,6 +139,12 @@ impl Camera {
         self.description.flash.as_deref().is_some_and(usable)
     }
 
+    /// Whether the sensor can merge several exposures for recordings, see `PrepareVideo`.
+    #[zbus(property(emits_changed_signal = "const"))]
+    fn hdr_video(&self) -> bool {
+        self.description.hdr_video
+    }
+
     #[zbus(property)]
     fn active(&self) -> bool {
         self.status.is_some()
@@ -289,6 +295,16 @@ impl Camera {
         self.requests.send(Command::FocusOn(self.id().into(), self.incarnation, part))
     }
 
+    /// With `hdr`, the sensor merges several exposures in streams of 1920x1088, 1280x736 and 1536x1440 with 30
+    /// frames per second. A stream that runs starts over for that, with a short pause. Without `hdr`, or when
+    /// the stream was off for two seconds, it has one exposure again.
+    fn prepare_video(&self, hdr: bool) -> fdo::Result<()> {
+        if hdr && !self.description.hdr_video {
+            return Err(fdo::Error::NotSupported("this camera cannot merge exposures".into()));
+        }
+        self.requests.send(Command::PrepareVideo(self.id().into(), self.incarnation, hdr))
+    }
+
     /// The time of each of the newest pictures in the stream, which is the start of its readout,
     /// and its exposure time in microseconds. The first line was exposed until that start.
     async fn exposures(&self) -> fdo::Result<Vec<(i64, u32)>> {
@@ -344,6 +360,7 @@ mod tests {
         assert!(camera.set_manual_focus_position(-2).is_err());
         assert!(camera.set_manual_focus_position(65536).is_err());
         assert_eq!(camera.manual, Manual::default());
+        assert!(camera.prepare_video(true).is_err());
         assert!(rx.try_recv().is_err());
 
         camera.set_manual_exposure_time(PHOTO_US).unwrap();

@@ -42,6 +42,7 @@ enum Command {
     Show(String, u64, Option<Part>),
     FocusOn(String, u64, Option<Part>),
     Prepare(String, u64, Wish, u32),
+    PrepareVideo(String, u64, bool),
     Raws(String, u64, u32, RawReply),
     Expose(String, u64, Vec<(f64, f64)>),
     LeaveTones(String, u64, UnixStream),
@@ -240,6 +241,11 @@ impl Bus {
                 }
                 Command::Prepare(id, n, mode, lending) if daemon.incarnation(&id) == Some(n) => {
                     if let Err(e) = daemon.camera(&id).unwrap().prepare_photos(mode, lending) {
+                        eprintln!("{id}: {e}");
+                    }
+                }
+                Command::PrepareVideo(id, n, hdr) if daemon.incarnation(&id) == Some(n) => {
+                    if let Err(e) = daemon.camera(&id).unwrap().prepare_video(hdr) {
                         eprintln!("{id}: {e}");
                     }
                 }

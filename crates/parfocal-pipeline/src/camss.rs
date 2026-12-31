@@ -219,6 +219,8 @@ struct Active {
     /// the same as raw ones.
     readout_ns: i64,
     line_ns: f64,
+    /// The sensor merges exposures and has a control of its own for them.
+    merges: bool,
     /// Newest frame from the sensor that nobody asked for yet, and its start.
     captured: Option<(u32, i64)>,
     /// What the last frame showed.
@@ -250,6 +252,8 @@ pub struct CamssBackend {
     fps: u32,
     /// Capture phase images, too.
     phase: bool,
+    /// The sensor merges exposures.
+    merge: bool,
 }
 
 /// Frames for the image processor to fill, while a second one works on others. That one also makes
@@ -270,6 +274,7 @@ impl CamssBackend {
             readouts: vec![],
             fps: 30,
             phase: false,
+            merge: false,
         }
     }
 
@@ -333,6 +338,7 @@ impl CamssBackend {
                 whole: whole_readout,
                 readout_ns: 0,
                 line_ns: 0.0,
+                merges: false,
                 captured: None,
                 windows: None,
             });
@@ -393,6 +399,11 @@ impl CamssBackend {
         if self.fps > 30 && output == Output::Processed {
             speed_up(&sensor, format, self.fps)?;
         }
+        let merges = self.merge && output == Output::Processed;
+        if merges {
+            sensor.set_controls(&[(control::HDR_SENSOR_MODE, 1)], None)?;
+        }
+        active.merges = merges;
         let last = delivered(format);
         propagate(&stages, Which::Active, format, last)?;
 
@@ -620,18 +631,23 @@ impl PipelineBackend for CamssBackend {
             Some(vblank) => vblank < sensor.control(control::VBLANK)?.value,
             None => false,
         };
-        if !shorter {
+        if active.merges {
+            // Every frame has the same length and the numbers for all exposures come together.
+            controls.merge.map_or(Ok(()), |values| sensor.set_array(control::IMX616_HDR, &values))?;
+        } else if !shorter {
             set(sensor, &mut [(control::VBLANK, &mut taken.vblank)])?;
         }
-        set(
-            sensor,
-            &mut [
-                (control::EXPOSURE, &mut taken.exposure_lines),
-                (control::ANALOGUE_GAIN, &mut taken.analogue_gain),
-                (control::DIGITAL_GAIN, &mut taken.digital_gain),
-            ],
-        )?;
-        if shorter {
+        if !active.merges {
+            set(
+                sensor,
+                &mut [
+                    (control::EXPOSURE, &mut taken.exposure_lines),
+                    (control::ANALOGUE_GAIN, &mut taken.analogue_gain),
+                    (control::DIGITAL_GAIN, &mut taken.digital_gain),
+                ],
+            )?;
+        }
+        if shorter && !active.merges {
             set(sensor, &mut [(control::VBLANK, &mut taken.vblank)])?;
             // An exposure that does not fit into the shorter frame was cut again.
             if let Some(lines) = &mut taken.exposure_lines {
@@ -843,8 +859,8 @@ impl HardwareIspBackend for CamssBackend {
         self.active.as_mut()?.isp.as_mut()?.take_raw_statistics()
     }
 
-    fn set_readouts(&mut self, sizes: Vec<(u32, u32)>, fps: u32, phase: bool) {
-        (self.readouts, self.fps, self.phase) = (sizes, fps, phase);
+    fn set_readouts(&mut self, sizes: Vec<(u32, u32)>, fps: u32, phase: bool, merge: bool) {
+        (self.readouts, self.fps, self.phase, self.merge) = (sizes, fps, phase, merge);
     }
 
     fn take_phase(&mut self, sequence: u32) -> Result<Option<PhaseFrame>> {

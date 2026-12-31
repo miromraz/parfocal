@@ -121,6 +121,7 @@ fn main() -> io::Result<()> {
         max_gain: 32,
         mappable: true,
         flash: None,
+        hdr_video: false,
         modes: vec![
             mode(b"NV12", 128, 12288),
             mode(b"YUYV", 256, 16384),
