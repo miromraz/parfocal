@@ -188,6 +188,11 @@ pub fn sizes(graph: &MediaGraph, camera: &Camera) -> Result<Vec<(u32, u32)>> {
     Ok(modes.iter().map(|(format, _)| (format.width, format.height)).collect())
 }
 
+/// Whether the driver always delivers the whole readout. Then nothing behind it enlarges pictures.
+pub fn delivers_whole(graph: &MediaGraph) -> bool {
+    graph.bridge.compatible().iter().any(|c| c == "qcom,sm7150-camss")
+}
+
 /// Lowest and highest code of a sensor's analogue gain.
 pub fn gain_codes(graph: &MediaGraph, camera: &Camera) -> Result<(i32, i32)> {
     let gain = open_sensor(graph, camera)?.control(control::ANALOGUE_GAIN)?;
@@ -270,7 +275,7 @@ impl CamssBackend {
         let mut graph = graph.clone();
         let (mut stream, mut program) = (stream, None);
         // This driver delivers the whole readout. Others cut out the shape of the program.
-        let whole_readout = graph.bridge.compatible().iter().any(|c| c == "qcom,sm7150-camss");
+        let whole_readout = delivers_whole(&graph);
         // Slow motion does without the second processor. Samsung has other noise settings for that,
         // which nobody can export yet.
         let ready = self.tuning.is_some() && !self.ipe_failed && self.fps <= 60 && Ipe::exists();

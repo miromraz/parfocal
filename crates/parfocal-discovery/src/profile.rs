@@ -90,6 +90,8 @@ pub struct ControlService {
     pub readout: (u32, u32),
     /// Only for streams with this many frames per second. Without it, for those up to 30.
     pub fps: Option<u32>,
+    /// Picture size of slow motion, if it is not 1280x736.
+    pub size: Option<(u32, u32)>,
     /// Without it, our own control decides.
     #[serde(default)]
     pub exposure: PathBuf,

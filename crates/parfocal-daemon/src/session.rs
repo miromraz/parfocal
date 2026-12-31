@@ -440,6 +440,7 @@ mod tests {
         let service = |faces| ControlService {
             readout: (4624, 3468),
             fps: None,
+            size: None,
             exposure: exposure.clone(),
             exposure_video: None,
             exposure_uhd: None,

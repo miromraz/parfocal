@@ -123,7 +123,7 @@ fn find_cameras(profiles: &Profiles, mains_hz: Option<u32>, devices: &mut Device
                 }
             };
             let stock = resolved.tuning.map_or_else(StockTuning::default, |t| StockTuning::beside(&t.path));
-            let modes = [output_modes(&sizes), stock.output_modes(&sizes, &resolved.services)].concat();
+            let modes = [output_modes(&sizes), stock.output_modes(&sizes, &resolved.services, !camss::delivers_whole(&graph))].concat();
             let Some(area) = largest(&sizes).filter(|_| !modes.is_empty()) else {
                 scan.messages.push(format!("{}: no usable raw mode", camera.id));
                 continue;

@@ -33,6 +33,22 @@ readout = [2016, 1136]
 exposure = "/run/parfocal-3a/imx363-2016x1136.sock"
 focus = { socket = "/run/parfocal-3a/imx363-2016x1136-focus.sock" }
 
+[[module.service]]
+readout = [2016, 1136]
+fps = 60
+exposure = "/run/parfocal-3a/imx363-2016x1136-60.sock"
+focus = { socket = "/run/parfocal-3a/imx363-2016x1136-60-focus.sock" }
+
+# Slow motion.
+[[module.service]]
+readout = [2016, 1136]
+fps = 120
+size = [1920, 1088]
+
+[[module.service]]
+readout = [2016, 1136]
+fps = 240
+
 [[module]]
 board = "google,sunfish"
 sensor = "sony,imx355"

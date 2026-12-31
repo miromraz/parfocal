@@ -998,12 +998,13 @@ pub fn largest(raw: &[(u32, u32)]) -> Option<(u32, u32)> {
 
 impl StockTuning {
     /// Sizes that only the image processors can deliver at their rate, for a sensor with these
-    /// raw sizes and services.
-    pub fn output_modes(&self, raw: &[(u32, u32)], services: &[ControlService]) -> Vec<Mode> {
-        let uhd = self.video.is_some() && raw.iter().any(|r| r.0 >= UHD_COLUMNS);
+    /// raw sizes and services. `enlarge`: 4K can come from a smaller readout.
+    pub fn output_modes(&self, raw: &[(u32, u32)], services: &[ControlService], enlarge: bool) -> Vec<Mode> {
+        let least = if enlarge { (UHD_COLUMNS, 0) } else { UHD };
+        let uhd = self.video.is_some() && raw.iter().any(|r| r.0 >= least.0 && r.1 >= least.1);
         let fast = services.iter().filter(|s| raw.contains(&s.readout)).filter_map(|s| match s.fps? {
             60 => self.fast.as_ref().map(|_| (VIDEO, 60)),
-            fps => self.slow.as_ref().map(|_| (SLOW, fps)),
+            fps => self.slow.as_ref().map(|_| (s.size.unwrap_or(SLOW), fps)),
         });
         uhd.then_some((UHD, 30))
             .into_iter()
@@ -1438,6 +1439,33 @@ mod tests {
         assert_eq!(plan(&all, 4608, 3456), (Some(StreamUse::Photo { size }), all.photos.clone()));
         // Too large for the image processor, so the GPU has to do it.
         assert_eq!(plan(&StockTuning { photos: None, ..all }, 4608, 3456).0, None);
+    }
+
+    #[test]
+    fn fast_and_large_video_needs_a_readout() {
+        let tree = Some(Arc::from(&b"tree"[..]));
+        let stock = StockTuning { video: tree.clone(), fast: tree.clone(), slow: tree, ..Default::default() };
+        let service = |fps, size| ControlService {
+            readout: (2016, 1136),
+            fps,
+            size,
+            exposure: Default::default(),
+            exposure_video: None,
+            exposure_uhd: None,
+            focus: None,
+            shading: None,
+            faces: None,
+        };
+        let services =
+            [service(None, None), service(Some(60), None), service(Some(120), Some(VIDEO)), service(Some(240), None)];
+        let modes = |raw: &[(u32, u32)], enlarge| -> Vec<_> {
+            let modes = stock.output_modes(raw, &services, enlarge);
+            modes.iter().map(|m| ((m.format.width, m.format.height), m.fps.0)).collect()
+        };
+        let all = [(UHD, 30), (VIDEO, 60), (VIDEO, 120), (SLOW, 240)];
+        assert_eq!(modes(&[(4032, 2272), (2016, 1136)], false), all);
+        assert_eq!(modes(&[(3264, 2448)], true), all[..1]);
+        assert_eq!(modes(&[(3264, 2448)], false), []);
     }
 
     #[test]
