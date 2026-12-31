@@ -3,7 +3,12 @@
 
 use super::params::{invalid, Choice};
 use parfocal_v4l2::DmaBuf;
-use pipewire::{properties::PropertiesBox, spa::sys::*, stream::Stream, sys::pw_buffer};
+use pipewire::{
+    properties::PropertiesBox,
+    spa::sys::*,
+    stream::{Stream, StreamState},
+    sys::pw_buffer,
+};
 use std::{
     io,
     os::fd::{AsFd, AsRawFd},
@@ -17,6 +22,8 @@ use std::{
 /// sees only that. Slow motion has 4.2 ms from one to the next.
 const APART: Duration = Duration::from_micros(2500);
 const SUSPEND_AFTER: Duration = Duration::from_millis(500);
+/// The camera goes on for so long while its clients pause, like WirePlumber's own limit.
+const IDLE: Duration = Duration::from_secs(5);
 
 struct Slot {
     memory: DmaBuf,
@@ -33,6 +40,7 @@ pub(super) struct Pool {
     last_frame: Instant,
     stalled: Option<Instant>,
     suspending: bool,
+    idle: Option<Instant>,
 }
 
 impl Pool {
@@ -44,7 +52,7 @@ impl Pool {
             .into_iter()
             .map(|memory| Slot { memory, raw: ptr::null_mut(), dequeued: false, sent: None, busy: ptr::null_mut() })
             .collect();
-        Ok(Self { choice, slots, cycle: 0, last_frame: Instant::now(), stalled: None, suspending: false })
+        Ok(Self { choice, slots, cycle: 0, last_frame: Instant::now(), stalled: None, suspending: false, idle: None })
     }
 
     pub fn add(&mut self, raw: *mut pw_buffer) -> io::Result<()> {
@@ -100,6 +108,12 @@ impl Pool {
         core: &pipewire::core::CoreRc,
         mut release: impl FnMut(u32) -> io::Result<()>,
     ) -> io::Result<()> {
+        if stream.state() != StreamState::Paused {
+            self.idle = None;
+        } else if self.idle.get_or_insert_with(Instant::now).elapsed() > IDLE && !self.suspending {
+            suspend(core, stream.node_id())?;
+            self.suspending = true;
+        }
         // A busy buffer rotates to the back. Try the rest, at most one pass.
         for _ in 0..self.slots.len() {
             // SAFETY: store only a non-null result from this stream. remove_buffer
@@ -133,6 +147,19 @@ impl Pool {
                 return Err(io::Error::new(io::ErrorKind::TimedOut, "all camera buffers pinned"));
             }
             if !self.suspending && since.elapsed() > SUSPEND_AFTER {
+                // SAFETY: as above
+                let busy = |slot: &Slot| {
+                    unsafe { slot.busy.as_mut() }.map(|n| unsafe { AtomicU32::from_ptr(n) }.load(Ordering::Acquire))
+                };
+                let slots = self
+                    .slots
+                    .iter()
+                    .map(|s| format!("{}/{}", s.sent.map_or(0, |n| self.cycle - n), busy(s).unwrap_or(0)));
+                eprintln!(
+                    "parfocald: node {}: taking back all buffers, age/holders {}",
+                    stream.node_id(),
+                    slots.collect::<Vec<_>>().join(" ")
+                );
                 suspend(core, stream.node_id())?;
                 self.suspending = true;
             }
@@ -155,7 +182,7 @@ impl Pool {
         if slot.sent.is_some() {
             return Err(io::ErrorKind::ResourceBusy.into());
         }
-        if !slot.dequeued || stream.state() != pipewire::stream::StreamState::Streaming {
+        if !slot.dequeued || stream.state() != StreamState::Streaming {
             return Ok(false);
         }
         // A new pipewiresrc schedules every frame relative to the first PTS it

@@ -3,7 +3,7 @@
 
 use crate::{
     flash::{Flash, Led, Lighting},
-    photos::{self, Order, Photos, Raw, RawReply, Taken, NIGHT_RAWS, RAWS},
+    photos::{self, FrameReply, Order, Photos, Raw, RawReply, Taken, NIGHT_RAWS, RAWS},
     session::{self, Kept, Session},
     CameraStream, Controls, Mode, Part, Reply, SAME_APP,
 };
@@ -271,8 +271,8 @@ struct Running<C = CamssBackend, I = VulkanIsp> {
     /// Frames in the ISP, oldest first.
     processing: VecDeque<Submitted>,
     photos: Photos,
-    /// Somebody waits for a photo with all pixels.
-    all_pixels: Option<Reply>,
+    /// Somebody waits for all pixels.
+    all_pixels: Option<Whole>,
     /// Somebody waits for a photo with flash.
     flash: Option<Lighting>,
     led: Led,
@@ -534,7 +534,7 @@ impl SoftIspCamera {
             }
             if flash == Flash::Off {
                 // `process` goes on when it knows the light.
-                r.all_pixels = Some(reply);
+                r.all_pixels = Some(Whole::Photo(reply));
                 return;
             }
         }
@@ -549,6 +549,18 @@ impl SoftIspCamera {
         if let Err(e) = self.keep_raws() {
             eprintln!("{}: {e}", self.camera.id);
         }
+    }
+
+    /// Take a raw frame with all pixels, in any light. The stream pauses for two seconds.
+    pub fn take_raw(&mut self, reply: FrameReply) {
+        let no = |why: &str| Err(io::Error::new(io::ErrorKind::Unsupported, why));
+        // The tuning is only for sensors that have such a mode.
+        let r = self.running.as_mut().filter(|r| self.stock.all_pixels.is_some() && !fast(r.mode));
+        let Some(r) = r else { return reply(no("no stream with all pixels beside it")) };
+        if r.all_pixels.is_some() || r.flash.is_some() || r.photos.busy() {
+            return reply(Err(io::Error::new(io::ErrorKind::ResourceBusy, "another photo is not finished")));
+        }
+        r.all_pixels = Some(Whole::Raw(reply));
     }
 
     /// Wait for any of these to become readable, then call `process`.
@@ -607,27 +619,28 @@ impl SoftIspCamera {
         };
         let Some(reply) = r.all_pixels.take() else { return Ok(()) };
         let settings = isp_settings(self.tuning.as_ref(), used, started.line_ns, started.aim);
-        match enough_light(stock, &settings) {
-            Ok(true) => {
-                // This readout can have another shape. The same picture shows both.
-                let size = all_pixels_size(area);
-                let target = (aim(controls, area, size, r.mode).0, size);
-                let faces = r.faces().into_iter().filter_map(|f| moved(f, (started.aim.0, started.raw), target));
-                let photo =
-                    AllPixels { stock: stock.clone(), alone: r.photos.reserve(), faces: faces.collect(), reply };
-                // The next photo may be a normal one, and this restart gives it raw frames for free.
-                self.photos_wanted = true;
-                self.restart_after(Some(photo))
-            }
-            Ok(false) => {
-                r.photos.ask(reply, true, r.faces());
-                self.keep_raws()
-            }
-            Err(e) => {
-                reply(Err(io::Error::other(e)));
-                Ok(())
-            }
-        }
+        let reply = match reply {
+            Whole::Raw(_) => reply,
+            Whole::Photo(reply) => match enough_light(stock, &settings) {
+                Ok(true) => Whole::Photo(reply),
+                Ok(false) => {
+                    r.photos.ask(reply, true, r.faces());
+                    return self.keep_raws();
+                }
+                Err(e) => {
+                    reply(Err(io::Error::other(e)));
+                    return Ok(());
+                }
+            },
+        };
+        // This readout can have another shape. The same picture shows both.
+        let size = all_pixels_size(area);
+        let target = (aim(controls, area, size, r.mode).0, size);
+        let faces = r.faces().into_iter().filter_map(|f| moved(f, (started.aim.0, started.raw), target));
+        let photo = AllPixels { stock: stock.clone(), alone: r.photos.reserve(), faces: faces.collect(), reply };
+        // The next photo may be a normal one, and this restart gives it raw frames for free.
+        self.photos_wanted |= matches!(photo.reply, Whole::Photo(_));
+        self.restart_after(Some(photo))
     }
 
     /// Start capture over with powered-down hardware. Clients keep their buffers and see
@@ -813,13 +826,19 @@ impl Job {
     }
 }
 
+/// Who wants all pixels.
+enum Whole {
+    Photo(Reply),
+    Raw(FrameReply),
+}
+
 /// A photo with all pixels of the sensor, which needs the hardware of the stream.
 struct AllPixels {
     stock: Arc<[u8]>,
     alone: Arc<()>,
     /// As parts of the photo.
     faces: Vec<Part>,
-    reply: Reply,
+    reply: Whole,
 }
 
 impl AllPixels {
@@ -829,10 +848,16 @@ impl AllPixels {
         let raw = all_pixels(job, backend, faces);
         // The next start tries again and reports it.
         let _ = backend.teardown();
-        let develop = move || {
-            let photo = raw.and_then(|raw| raw.develop(&stock, None, false));
-            drop(alone);
-            reply(photo);
+        let develop = move || match reply {
+            Whole::Photo(reply) => {
+                let photo = raw.and_then(|raw| raw.develop(&stock, None, false));
+                drop(alone);
+                reply(photo);
+            }
+            Whole::Raw(reply) => {
+                drop(alone);
+                reply(raw.and_then(Raw::frame));
+            }
         };
         if let Err(e) = thread::Builder::new().name("parfocal-photo".into()).spawn(develop) {
             eprintln!("{}: {e}", job.camera.id);
@@ -1318,7 +1343,7 @@ impl<C: HardwareIspBackend, I: SoftIsp<Error = io::Error> + Send + 'static> Runn
                     }
                 }
                 match self.flash.take().and_then(Lighting::give_up) {
-                    Some((reply, true)) => self.all_pixels = Some(reply),
+                    Some((reply, true)) => self.all_pixels = Some(Whole::Photo(reply)),
                     Some((reply, false)) => self.photos.ask(reply, false, faces),
                     None => {}
                 }
@@ -1427,7 +1452,7 @@ impl<C: HardwareIspBackend, I: SoftIsp<Error = io::Error> + Send + 'static> Runn
     fn drain(&mut self) -> io::Result<()> {
         self.led.off();
         match self.flash.take_if(|flash| flash.began()).and_then(Lighting::give_up) {
-            Some((reply, true)) => self.all_pixels = Some(reply),
+            Some((reply, true)) => self.all_pixels = Some(Whole::Photo(reply)),
             Some((reply, false)) => self.photos.ask(reply, false, vec![]),
             None => {}
         }
