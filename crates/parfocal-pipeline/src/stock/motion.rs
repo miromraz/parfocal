@@ -107,7 +107,9 @@ impl Search {
     fn confidence(&self, movement: &Similarity<f32>, followers: &[Block]) -> u32 {
         let mut grid = [[false; 16]; 16];
         for block in followers {
-            grid[block.y as usize * 16 / self.height][block.x as usize * 16 / self.width] = true;
+            // The middle of a block that ends behind the picture can be there, too.
+            let column = (block.x as usize * 16 / self.width).min(15);
+            grid[block.y as usize * 16 / self.height][column] = true;
         }
 
         let (wide, high) = (self.width as f32 / 1920.0, self.height as f32 / 1080.0);
@@ -393,6 +395,10 @@ mod tests {
         for (got, expected) in moved.transform.iter().zip([1.0, 0.0, 8.0, 0.0, 1.0, -4.0, 0.0, 0.0, 1.0]) {
             assert!((got - expected).abs() < 0.01, "{:?}", moved.transform);
         }
+        // 126 columns, which end in the middle of the last block of 12.
+        let whole =
+            motion.step(Some(&[32, 0, 30].map(i16::to_le_bytes).as_flattened().repeat(11 * 9)), 3, (2016, 1136));
+        assert_eq!(whole.unwrap().confidence, 256);
         assert!(motion.step(Some(&[0; 540]), 3, PREVIEW).is_err());
         assert!(motion.step(Some(&[0; 540]), 3, FHD).is_ok());
     }
