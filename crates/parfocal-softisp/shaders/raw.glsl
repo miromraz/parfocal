@@ -20,15 +20,16 @@ uint byteAt(uint i) {
     return bitfieldExtract(packedRaw[i >> 2], int(i & 3u) * 8, 8);
 }
 
-bool mono() { return (src.w & 4u) != 0u; }
+#ifndef NV12_INPUT
+layout(constant_id = 1) const uint sensorFormat = 0u; // packing << 1 | mono
+const uint packing = sensorFormat >> 1;
+bool mono() { return (sensorFormat & 1u) != 0u; }
 
 uint white() {
-    uint packing = src.w >> 3;
     return packing == 1u ? 255u : (packing == 2u || packing == 4u ? 4095u : 1023u);
 }
 
 uint sampleAt(uvec2 xy) {
-    uint packing = src.w >> 3;
     uint row = xy.y * src.z;
     if (packing == 1u) return byteAt(row + xy.x);
     if (packing == 2u) {
@@ -44,3 +45,4 @@ uint sampleAt(uvec2 xy) {
     uint lane = xy.x & 3u;
     return (byteAt(group + lane) << 2) | ((byteAt(group + 4u) >> (2u * lane)) & 3u);
 }
+#endif

@@ -443,7 +443,7 @@ impl SoftIsp for VulkanIsp {
             processed: src.code == PROCESSED,
         };
         let slot = self.pending.front().map_or(0, |p| 1 - p.slot);
-        let sync = self.slots[slot].submit(&self.gpu, frame)?;
+        let sync = self.slots[slot].submit(&mut self.gpu, frame)?;
         self.pending.push_back(Pending { slot, sequence, raw, output, sync });
         Ok(())
     }

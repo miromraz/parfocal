@@ -1,5 +1,6 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
+#define NV12_INPUT
 #include "raw.glsl"
 
 // Crop, scale and convert NV12 from a hardware image processor. src.w is not used.

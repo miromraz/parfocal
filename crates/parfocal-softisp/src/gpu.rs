@@ -43,9 +43,8 @@ pub struct Gpu {
     pub descriptors: vk::DescriptorPool,
     pub bindings: vk::DescriptorSetLayout,
     pub layout: vk::PipelineLayout,
-    pub stats: vk::Pipeline,
-    pub bilinear: vk::Pipeline,
-    pub malvar: vk::Pipeline,
+    // Five packings, Bayer or mono. Compile only the formats used.
+    raw: [[vk::Pipeline; 3]; 10],
     pub fast: [vk::Pipeline; 3],
     pub convert: vk::Pipeline,
 }
@@ -159,9 +158,7 @@ impl Gpu {
                 descriptors: Default::default(),
                 bindings: Default::default(),
                 layout: Default::default(),
-                stats: Default::default(),
-                bilinear: Default::default(),
-                malvar: Default::default(),
+                raw: Default::default(),
                 fast: Default::default(),
                 convert: Default::default(),
             };
@@ -202,30 +199,39 @@ impl Gpu {
                 None,
             )?;
         }
-        let isp = include_bytes!("../shaders/isp.spv");
-        self.stats = self.pipeline(include_bytes!("../shaders/stats.spv"), None)?;
-        self.convert = self.pipeline(include_bytes!("../shaders/convert.spv"), None)?;
-        self.bilinear = self.pipeline(isp, Some(0))?;
-        self.malvar = self.pipeline(isp, Some(1))?;
+        self.raw_pipelines(0)?;
+        self.convert = self.pipeline(include_bytes!("../shaders/convert.spv"), 0, 0)?;
         for i in 0..3 {
-            self.fast[i] = self.pipeline(isp, Some(2 + i as u32))?;
+            self.fast[i] = self.pipeline(include_bytes!("../shaders/isp.spv"), 2 + i as u32, 0)?;
         }
         Ok(())
     }
 
-    fn pipeline(&self, bytes: &[u8], mode: Option<u32>) -> std::result::Result<vk::Pipeline, vk::Result> {
+    pub fn raw_pipelines(&mut self, format: u32) -> std::result::Result<[vk::Pipeline; 3], vk::Result> {
+        let i = format as usize;
+        let stats = include_bytes!("../shaders/stats.spv").as_slice();
+        let isp = include_bytes!("../shaders/isp.spv").as_slice();
+        for (j, (shader, mode)) in [(stats, 0), (isp, 0), (isp, 1)].into_iter().enumerate() {
+            if self.raw[i][j] == vk::Pipeline::null() {
+                self.raw[i][j] = self.pipeline(shader, mode, format)?;
+            }
+        }
+        Ok(self.raw[i])
+    }
+
+    fn pipeline(&self, bytes: &[u8], mode: u32, format: u32) -> std::result::Result<vk::Pipeline, vk::Result> {
         let code = ash::util::read_spv(&mut Cursor::new(bytes)).map_err(|_| vk::Result::ERROR_INITIALIZATION_FAILED)?;
-        let entry = [vk::SpecializationMapEntry::default().constant_id(0).size(4)];
-        let data = mode.unwrap_or(0).to_ne_bytes();
-        let spec = vk::SpecializationInfo::default().map_entries(&entry).data(&data);
-        // SAFETY: checked-in modules match layout. The single integer specialization
-        // is supplied only for isp.comp. Modules can be freed after pipeline creation.
+        let entries = [0, 1].map(|i| vk::SpecializationMapEntry::default().constant_id(i).offset(i * 4).size(4));
+        let data = [mode.to_ne_bytes(), format.to_ne_bytes()];
+        let spec = vk::SpecializationInfo::default().map_entries(&entries).data(data.as_flattened());
+        // SAFETY: checked-in modules match layout. Vulkan ignores unused specialization IDs.
         unsafe {
             let shader = self.dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)?;
-            let mut stage = vk::PipelineShaderStageCreateInfo::default().module(shader).name(c"main").stage(COMPUTE);
-            if mode.is_some() {
-                stage = stage.specialization_info(&spec);
-            }
+            let stage = vk::PipelineShaderStageCreateInfo::default()
+                .module(shader)
+                .name(c"main")
+                .stage(COMPUTE)
+                .specialization_info(&spec);
             let info = vk::ComputePipelineCreateInfo::default().layout(self.layout).stage(stage);
             let result = self.dev.create_compute_pipelines(vk::PipelineCache::null(), &[info], None);
             self.dev.destroy_shader_module(shader, None);
@@ -242,7 +248,7 @@ impl Drop for Gpu {
             let d = &self.dev;
             d.destroy_command_pool(self.commands, None);
             d.destroy_descriptor_pool(self.descriptors, None);
-            for p in [self.stats, self.convert, self.bilinear, self.malvar].into_iter().chain(self.fast) {
+            for p in self.raw.into_iter().flatten().chain([self.convert]).chain(self.fast) {
                 d.destroy_pipeline(p, None);
             }
             d.destroy_pipeline_layout(self.layout, None);

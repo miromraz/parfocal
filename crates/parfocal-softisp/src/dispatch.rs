@@ -77,7 +77,7 @@ impl Slot {
         Ok(slot)
     }
 
-    pub fn submit(&mut self, gpu: &Gpu, frame: Dispatch<'_>) -> Result<Sync> {
+    pub fn submit(&mut self, gpu: &mut Gpu, frame: Dispatch<'_>) -> Result<Sync> {
         let mut sync = Sync::acquire(gpu, frame.images)?;
         let d = &self.dev;
         let cmd = self.command;
@@ -92,6 +92,8 @@ impl Slot {
                 .buffer_info(&descriptors[i..=i])
         });
         let [src, dst, crop, black, ..] = frame.params;
+        let format = if frame.processed { 0 } else { src[3] >> 2 };
+        let [stats, bilinear, malvar] = gpu.raw_pipelines(format).map_err(vk_err)?;
         let [width, height, stride, code] = dst;
         let [_, _, crop_w, crop_h] = crop;
         let window = frame.meter.and_then(|r| meter_window(crop, r));
@@ -113,8 +115,8 @@ impl Slot {
                 gpu.fast[usize::from(!native)]
             }
             Demosaic::Malvar if aligned && unshaded && native => gpu.fast[2],
-            Demosaic::Bilinear => gpu.bilinear,
-            Demosaic::Malvar => gpu.malvar,
+            Demosaic::Bilinear => bilinear,
+            Demosaic::Malvar => malvar,
         };
         // SAFETY: only idle slots are reused. All referenced handles belong to gpu
         // and remain live through the slot fence. Each descriptor covers a checked
@@ -185,7 +187,7 @@ impl Slot {
                 d.cmd_dispatch(cmd, width.div_ceil(4 * 8), height.div_ceil(2 * 8), 1);
             } else {
                 push(&meter);
-                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, gpu.stats);
+                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, stats);
                 d.cmd_dispatch(cmd, w.div_ceil(16 * step), h.div_ceil(8 * step), 1);
                 push(&frame.params);
                 d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
