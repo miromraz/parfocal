@@ -1,16 +1,13 @@
-//! What Android's camera software on Titan 170 phones calculates for each frame: the settings
-//! of the image processor (IFE), of the noise and sharpening processor (IPE) and of the one that
-//! develops photos (BPS), from the manufacturer's tuning and the measured light.
+//! What Android's camera software on Titan 170 phones calculates for each frame from the
+//! manufacturer's tuning and the measured light: the settings of IFE, IPE and BPS.
 //!
-//! The tuning is not part of parfocal. Its owner can export it from their own phone. Without
-//! it, none of this runs.
+//! The tuning is not part of parfocal. Its owner can export it from their own phone.
 //!
 //! The arithmetic has to match bit for bit, down to where a value is rounded to `f32`. It was
 //! ported from a libcamera fork for the Galaxy A52 (LGPL-2.1-or-later): its `ipe` and
-//! `a52q-bps` directories and `camss_bps.cpp`. What counts is the original: the tests named
-//! `matches_the_original` compare with what it gave the hardware for the same light, block by
-//! block. The others compare many more inputs with the fork. All of them need recordings and
-//! tuning, which are not free, so they do not run by default.
+//! `a52q-bps` directories and `camss_bps.cpp`. The tests named `matches_the_original` compare
+//! with what the original gave the hardware for the same light, the others with the fork. They
+//! need recordings and tuning, which are not free, so they do not run by default.
 //!
 //! One part of the original is missing here: it corrects the lens shading of red and blue by the
 //! colours of the scene. A service can do it, see `shading_gains` in `IspSettings`.
@@ -35,13 +32,12 @@ pub mod video;
 
 pub use tree::Tree;
 
-/// The tuning lacks something, or a value is outside what the original accepts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refused(pub String);
 
 pub type Result<T> = std::result::Result<T, Refused>;
 
-/// What a program works on: the picture, and how many of its sizes (1/1 to 1/64).
+/// `passes` counts the sizes that a program works on (1/1 to 1/64).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Picture {
     pub width: u32,
@@ -49,10 +45,9 @@ pub struct Picture {
     pub passes: usize,
 }
 
-/// The light and what automatic control made of it, for one frame.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Shot {
-    /// The sensor's gain.
+    /// Of the sensor.
     pub gain: f64,
     /// Qualcomm's light index: high in the dark, and 23.4 less for twice the light.
     pub lux: f64,
@@ -62,15 +57,14 @@ pub struct Shot {
     pub digital_gain: f64,
     /// R, G, B
     pub white_balance: [f64; 3],
-    /// The colour matrix, row by row, and the first tone curve, if not those of the tuning.
+    /// Row by row, and the first tone curve, if not those of the tuning.
     pub matrix: Option<[f32; 9]>,
     pub tones: Option<[u32; 128]>,
     /// How many times brighter the phone's lamp makes the scene, or 0 without it.
     pub led: f64,
 }
 
-/// The gains against the lens's darker edges at the points where the hardware wants them. All
-/// lengths are in pixels of the readout.
+/// In pixels of the readout.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ShadingMesh {
     /// From one point to the next there are `cells` of these.
@@ -82,7 +76,7 @@ pub struct ShadingMesh {
     pub gains: Vec<f32>,
 }
 
-/// Colour temperature in kelvin of light that needs this white balance, for a usual sensor.
+/// In kelvin, of light that needs this white balance, for a usual sensor.
 pub fn temperature(white_balance: [f64; 3]) -> f64 {
     // To CIE XYZ, then McCamy's formula. libcamera estimates it like this too.
     const XYZ: [[f64; 3]; 3] =
@@ -91,7 +85,6 @@ pub fn temperature(white_balance: [f64; 3]) -> f64 {
     let (x, y) = (x / (x + y + z), y / (x + y + z));
     let n = (x - 0.3320) / (0.1858 - y);
     let kelvin = 449.0 * n.powi(3) + 3525.0 * n.powi(2) + 6823.3 * n + 5520.33;
-    // Every change makes all settings new, so small ones do not count.
     const STEP: f64 = 50.0;
     if kelvin.is_finite() {
         (kelvin.clamp(2000.0, 10000.0) / STEP).round() * STEP
@@ -105,8 +98,7 @@ pub(crate) mod recorded {
     use super::{Picture, Result, Tree};
     use std::collections::BTreeMap;
 
-    /// Compare `run` with every recorded case of `name.bin`, for each tuning. `start` makes a
-    /// new one for each tuning, so it can keep a state from case to case.
+    /// `start` makes a new `run` for each tuning, so it can keep a state from case to case.
     pub fn check<F: FnMut(&Tree, &[f64]) -> Result<Vec<u32>>>(name: &str, start: impl Fn() -> F) {
         each(name, |camera, tree, cases| {
             let mut run = start();
@@ -117,15 +109,12 @@ pub(crate) mod recorded {
         });
     }
 
-    /// Compare the blocks of settings that `run` makes with those that the original software gave
-    /// the hardware in the same light. Each has a number. The recording has some parts of them:
-    /// the block's number, the first byte, how many bytes, and the bytes. No bytes from the start
-    /// stand for a block that has to be missing.
+    /// The recording has parts of the blocks: number, first byte, how many bytes, and the bytes.
+    /// No bytes from the start stand for a block that has to be missing.
     pub fn stock<F: FnMut(&Tree, &[f64]) -> Result<Vec<(u32, Vec<u8>)>>>(name: &str, start: impl Fn() -> F) {
         let mut wrong = false;
         each(&format!("stock-{name}"), |camera, tree, cases| {
             let mut run = start();
-            // For each block: frames, frames with a difference, and the first difference.
             let mut blocks = BTreeMap::<u32, (u32, u32, String)>::new();
             for (i, (input, expected)) in cases.into_iter().enumerate() {
                 let made = run(tree, &input).unwrap_or_else(|why| panic!("{camera} {name} case {i}: {}", why.0));
@@ -171,8 +160,6 @@ pub(crate) mod recorded {
 
     type Case = (Vec<f64>, Option<Vec<u32>>);
 
-    /// Read `name.bin` of each camera that has one, beside its tuning.
-    ///
     /// A case is a count and that many `f64` inputs, then a count and that many `u32`
     /// results. The count `u32::MAX` stands for a refusal.
     pub fn each(name: &str, mut test: impl FnMut(&str, &Tree, Vec<Case>)) {
@@ -235,7 +222,6 @@ mod tests {
 
     #[test]
     fn temperatures_follow_the_white_balance() {
-        // The main camera of the Galaxy A52 under a warm lamp.
         assert_eq!(temperature([1.06, 1.0, 2.57]), 3050.0);
         assert!(temperature([1.9, 1.0, 1.5]) > 4500.0);
         assert_eq!(temperature([0.0, 1.0, 0.0]), 5000.0);

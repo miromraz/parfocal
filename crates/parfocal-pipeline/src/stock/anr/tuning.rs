@@ -1,5 +1,4 @@
-//! The noise reduction's tuning for the measured light, as the 597 numbers for each pass that
-//! the registers are calculated from.
+//! The noise reduction's tuning for the measured light, 597 numbers for each pass.
 
 use super::super::maths::{blend, region_pair, require};
 use super::super::{Refused, Result, Tree};
@@ -9,10 +8,8 @@ pub const WORDS: usize = 597;
 pub type Words = [u32; WORDS];
 
 // Where the numbers are. A name with a comment stands for the first of several.
-/// Whether any pass cleans brightness, or colour.
 pub const ANY_LUMA: usize = 0;
 pub const ANY_CHROMA: usize = 1;
-/// Whether this one does.
 pub const LUMA: usize = 2;
 pub const CHROMA: usize = 3;
 pub const WIDE_CHROMA: usize = 4;
@@ -22,8 +19,7 @@ pub const ALL_THRESHOLDS_BY_COLOUR: usize = 7;
 pub const COLOUR_THRESHOLDS_BY_ALL: usize = 8;
 pub const LUMA_COLOUR_THRESHOLDS: usize = 9;
 pub const THRESHOLD_BLOCK: usize = 10;
-/// Which directions count as derivatives: manual or not, smallest size, external ones, flags.
-/// First for the filter, then for the flatness that is handed to the next size.
+/// Manual or not, smallest size, external ones, flags. For the filter, then for the flatness.
 pub const LUMA_DERIVATIVES: [usize; 2] = [11, 15];
 pub const SECOND_DERIVATIVE: usize = 19;
 /// For the filter and for the flatness.
@@ -125,7 +121,7 @@ pub const LENS_FROM_FULL: usize = 254;
 pub const LENS_LUMA_SHARE: usize = 255;
 pub const LENS_CHROMA_SHARE: usize = 256;
 pub const LENS_STRENGTH_SHARE: usize = 257;
-/// The cleaning by colour. From `COLOUR_START` on, most have a number for each of 5 colours.
+/// From `COLOUR_START` on, most have a number for each of 5 colours.
 pub const BY_COLOUR: usize = 258;
 pub const COLOUR_INPUT: usize = 259;
 pub const COLOURS: usize = 260;
@@ -137,7 +133,7 @@ pub const SATURATION_END: usize = 281;
 pub const COLOUR_LUMA_START: usize = 286;
 pub const COLOUR_LUMA_END: usize = 291;
 pub const SKIN_MODE: usize = 296;
-/// Least and most saturation for the darkest skin, then the same for the brightest.
+/// Least and most saturation for the darkest skin, then for the brightest.
 pub const SKIN_SATURATION: usize = 297;
 pub const SKIN_EXTERNAL: usize = 301;
 pub const COLOUR_BOUNDARY: usize = 302;
@@ -152,8 +148,7 @@ pub const COLOUR_LUMA_BLEND: usize = 374;
 pub const COLOUR_CHROMA_BLEND: usize = 379;
 pub const COLOUR_FLAT_WEIGHT: usize = 384;
 pub const LUMA_THRESHOLD_LIMIT: usize = 389;
-/// Thresholds have 17 numbers by brightness, 8 by colour and 2 limits, then pairs of a scale and
-/// an offset for other distances.
+/// 17 numbers by brightness, 8 by colour, 2 limits, then pairs of scale and offset.
 pub const LUMA_THRESHOLDS: [usize; 3] = [390, 427, 458];
 pub const CHROMA_THRESHOLD_LIMIT: usize = 489;
 pub const CHROMA_THRESHOLDS: [usize; 3] = [490, 519, 550];
@@ -164,7 +159,7 @@ pub const BLEND_CHROMA: usize = 583;
 pub const LUMA_BLEND: usize = 584;
 pub const CHROMA_BLEND: usize = 589;
 
-/// The numbers that are the same in any light: where they are, how many, their name in the tuning.
+/// The same in any light: where they are, how many, their name in the tuning.
 #[rustfmt::skip]
 pub const FIXED: [(usize, usize, &str); 48] = [
     (LUMA, 1, "top/enable_luma_noise_reduction_pass"),
@@ -217,12 +212,11 @@ pub const FIXED: [(usize, usize, &str); 48] = [
     (596, 1, "dithering/dithering_c_en"),
 ];
 
-/// How many numbers of a pass depend on the light. They fill the places that `FIXED` leaves.
+/// How many numbers of a pass depend on the light.
 const VARIABLE: usize = 539;
-/// Of those, the choices: they are taken from the nearer region, not mixed.
+/// Of those, the ones that are taken from the nearer region, not mixed.
 const NEAREST: [usize; 13] = [0, 2, 4, 8, 10, 47, 57, 71, 72, 75, 85, 92, 95];
 
-/// The numbers of each pass.
 pub fn words(entry: &Tree, gain: f64, lux: f64, drc: f64, passes: usize) -> Result<Vec<Words>> {
     let variable = select(entry, gain, lux, drc)?;
     let fixed = entry.get("reserve")?;
@@ -273,7 +267,6 @@ fn whole(index: usize, value: f32) -> u32 {
 type Passes = Vec<Vec<f64>>;
 
 struct Region<'a> {
-    /// Where the region is valid: by the range of the scene, and by gain or light.
     drc: Vec<f64>,
     light: Vec<f64>,
     passes: &'a Tree,
@@ -316,11 +309,8 @@ fn select(entry: &Tree, gain: f64, lux: f64, drc: f64) -> Result<Passes> {
     Ok(passes)
 }
 
-/// What the regions differ in.
 const MEASURED: [&str; 3] = ["drc_gain", "lux_index", "aec_gain"];
 
-/// Everything else they depend on, which has to be the same for all. The colour temperature may
-/// differ, as there is only one region for each light.
 fn others(selection: &Tree) -> impl Iterator<Item = &(String, Tree)> {
     let members = match selection {
         Tree::Members(members) => &members[..],
@@ -329,7 +319,6 @@ fn others(selection: &Tree) -> impl Iterator<Item = &(String, Tree)> {
     members.iter().filter(|(name, _)| name != "cct" && !MEASURED.contains(&name.as_str()))
 }
 
-/// The values for one trigger, mixed from the two regions around it.
 fn mix<T>(
     regions: &[T],
     interval: impl Fn(&T) -> &Vec<f64>,

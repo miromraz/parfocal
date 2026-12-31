@@ -1,5 +1,5 @@
-//! The image processor (IFE) in Qualcomm's Titan 170 camera block, used through the settings
-//! and statistics nodes of an extended CAMSS driver. Mainline has no such nodes yet.
+//! The image processor (IFE) in Qualcomm's Titan 170 camera block, through the settings and
+//! statistics nodes of an extended CAMSS driver, not in mainline yet.
 //!
 //! Both nodes carry the generic container of `linux/v4l2-isp.h`. The blocks and their units
 //! are those of the driver's `qcom-camss-config.h`, version 1.
@@ -23,13 +23,11 @@ const VERSION: u32 = 1;
 const WHITE: f32 = 16383.0;
 /// Pixels in a line that the scaler can send on.
 const LONGEST_LINE: u32 = 4096;
-/// Focus windows in each direction.
 const FOCUS_GRID: u32 = 5;
 /// Nodes of the lens shading mesh.
 const MESH: (u32, u32) = (17, 13);
 
-/// Whether the driver can measure this readout. It has settings for these alone, and says
-/// so only when the stream starts.
+/// The driver has settings for these readouts alone, and says so only when the stream starts.
 pub(crate) fn accepts(readout: MbusFormat) -> bool {
     let sizes: &[(u32, u32)] = match BayerOrder::from_mbus(readout.code) {
         Some(BayerOrder::GRBG) => {
@@ -43,46 +41,33 @@ pub(crate) fn accepts(readout: MbusFormat) -> bool {
     sizes.contains(&(readout.width, readout.height))
 }
 
-/// The parts of the readout that the processor shows and measures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Windows {
-    /// It fills the delivered picture.
     crop: Rect,
-    /// For exposure and white balance.
     meter: Rect,
     focus: Rect,
 }
 
-/// The processor's two queues, and what it was told.
 pub(crate) struct Titan170 {
     settings: MetaQueue,
     statistics: MetaQueue,
-    /// Sizes of the readout and of the delivered picture.
     readout: (u32, u32),
     output: (u32, u32),
-    /// Size of the final picture. A second processor may cut out its shape and enlarge it.
     picture: (u32, u32),
-    /// The driver is that of the SM7150. It always delivers the whole readout, measures the
-    /// focus in one window, and has other numbers for some blocks.
+    /// The SM7150's driver: always the whole readout, one focus window, other numbers for some blocks.
     whole: bool,
     /// The part of the sensor's whole view that the readout shows: left, top, width, height.
     view: [f32; 4],
-    /// The last content of each block. The driver keeps what an update leaves out.
     sent: Vec<Vec<u8>>,
-    /// On the way to the driver, which takes one update at a time.
     pending: Option<(Windows, Shot)>,
     wanted: Option<Windows>,
-    /// Updates with the first frame that has them, oldest first.
     applied: VecDeque<(u32, (Windows, Shot))>,
     stock: Option<Stock>,
-    /// Statistics as they came, oldest first.
     raw: VecDeque<RawStatistics>,
 }
 
-/// The manufacturer's tuning, and who applies the colours in it.
 pub(crate) struct Stock {
     pub tree: Arc<Tree>,
-    /// There is no second processor behind this one.
     pub alone: bool,
 }
 
@@ -125,8 +110,7 @@ impl Titan170 {
         Ok(self.settings.stop().and(stopped)?)
     }
 
-    /// Send what changed. While the driver still works on an update this does nothing, so
-    /// call it for every frame with the newest settings.
+    /// Does nothing while the driver still works on an update, so call it for every frame.
     pub fn apply(&mut self, settings: &IspSettings) -> Result<()> {
         let mut windows = windows(settings, self.readout, self.output);
         if self.whole {
@@ -172,13 +156,11 @@ impl Titan170 {
         shading_mesh(tree, lux.into(), temperature_k.into(), self.readout).ok()?
     }
 
-    /// Find out which updates took effect.
     fn reap(&mut self) -> Result<()> {
         while let Some(first) = self.settings.receive(|sequence, _| sequence)? {
             if let Some(update) = self.pending.take() {
                 self.applied.push_back((first, update));
             }
-            // More than frames can wait for their turn.
             if self.applied.len() > 8 {
                 self.applied.pop_front();
             }
@@ -186,14 +168,12 @@ impl Titan170 {
         Ok(())
     }
 
-    /// The windows and the light that a frame was processed for.
     pub fn update_of(&mut self, sequence: u32) -> Result<Option<(Windows, Shot)>> {
         self.reap()?;
         let known = self.applied.iter().rev().find(|(first, _)| *first <= sequence).or(self.applied.front());
         Ok(known.map(|(_, update)| *update))
     }
 
-    /// Where the final picture of a frame shows `part` of the readout.
     pub fn locate(&mut self, sequence: u32, part: Rect) -> Result<Rect> {
         let whole = Rect { left: 0, top: 0, width: self.picture.0, height: self.picture.1 };
         Ok(self.update_of(sequence)?.map_or(whole, |(w, _)| {
@@ -202,24 +182,20 @@ impl Titan170 {
         }))
     }
 
-    /// The part of the readout that fills the delivered picture of a frame.
     pub fn shown(&mut self, sequence: u32) -> Result<Rect> {
         let whole = Rect { left: 0, top: 0, width: self.readout.0, height: self.readout.1 };
         Ok(self.update_of(sequence)?.map_or(whole, |(w, _)| w.crop))
     }
 
-    /// Measurements of a frame, or `None` when there are none yet. Frames that were
-    /// measured in another place than the last settings ask for are left out.
+    /// Leaves out frames that were measured in another place than the last settings ask for.
     pub fn take_statistics(&mut self) -> Result<Option<FrameStats>> {
         let read = |sequence, data: &[u8]| RawStatistics { sequence, data: data.to_vec() };
         while let Some(raw) = self.statistics.receive(read)? {
             let sequence = raw.sequence;
             self.statistics.offer()?;
-            // The driver marks a frame without measurements as damaged.
             if raw.data.is_empty() {
                 continue;
             }
-            // Nobody may want them.
             self.raw.truncate(1);
             self.raw.push_front(raw);
             let Some((windows, _)) = self.update_of(sequence)? else { continue };
@@ -244,8 +220,7 @@ fn cut(r: Rect, picture: (u32, u32)) -> Rect {
     Rect { top: r.top + (r.height.saturating_sub(height) / 2) as i32, height, ..r }
 }
 
-/// `part` of the readout in pixels of a picture that shows `crop`. If it does not fit there,
-/// its middle in the same shape.
+/// If `part` does not fit there, its middle in the same shape.
 fn project(part: Rect, crop: Rect, output: (u32, u32)) -> Rect {
     let room = |all: u32, own: u32| f64::from(all) / f64::from(own);
     let share = room(crop.width, part.width).min(room(crop.height, part.height));
@@ -289,7 +264,6 @@ fn windows(settings: &IspSettings, readout: (u32, u32), output: (u32, u32)) -> W
     Windows { crop, meter: settings.meter.unwrap_or(shown), focus }
 }
 
-/// `shown` with enough around it for the shape of the output.
 fn shaped(shown: Rect, readout: (u32, u32), output: (u32, u32)) -> Rect {
     let side = |own: u32, other: u32, shape: (u32, u32), all: u32| own.max((other * shape.0 / shape.1) & !1).min(all);
     let mut width = side(shown.width, shown.height, output, readout.0);
@@ -300,7 +274,6 @@ fn shaped(shown: Rect, readout: (u32, u32), output: (u32, u32)) -> Rect {
     around(shown, (width, height), readout)
 }
 
-/// A part of the readout with this size and the middle of `shown`, if there is room for it.
 fn around(shown: Rect, (width, height): (u32, u32), readout: (u32, u32)) -> Rect {
     let start = |at: i32, length: u32, own: u32, all: u32| {
         (at + (length / 2) as i32 - (own / 2) as i32).clamp(0, all.saturating_sub(own) as i32) & !1
@@ -310,8 +283,7 @@ fn around(shown: Rect, (width, height): (u32, u32), readout: (u32, u32)) -> Rect
     Rect { left, top, width, height }
 }
 
-/// The part of the readout that the processor can deliver for `shown`. It only makes
-/// pictures smaller, so a deep zoom gets more than was asked for.
+/// The processor only makes pictures smaller, so a deep zoom gets more than was asked for.
 fn magnified(shown: Rect, readout: (u32, u32), output: (u32, u32)) -> Rect {
     let least = output.0.max((readout.0 * output.0).div_ceil(LONGEST_LINE)).next_multiple_of(2);
     if shown.width >= least && shown.height >= output.1 {
@@ -328,7 +300,6 @@ fn container(blocks: &[&Vec<u8>]) -> Vec<u8> {
     data
 }
 
-/// The light that these settings are for.
 pub(crate) fn shot(s: &IspSettings) -> Shot {
     let white_balance = s.white_balance.map(f64::from);
     if let Some(light) = s.light {
@@ -358,7 +329,6 @@ pub(crate) fn shot(s: &IspSettings) -> Shot {
     }
 }
 
-/// What to show and to measure.
 fn common(windows: &Windows, focus: Option<&FocusWindows>, readout: (u32, u32)) -> Vec<Vec<u8>> {
     let rect = |r: Rect| [r.left as u16, r.top as u16, r.width as u16, r.height as u16];
     let cell = (windows.focus.width / FOCUS_GRID, windows.focus.height / FOCUS_GRID);
@@ -391,8 +361,7 @@ fn renumber(block: &mut [u8]) {
     }
 }
 
-/// The block of a service for the focus, if the driver will take it. It refuses a window outside of
-/// this part of the readout, and with it all other settings.
+/// The driver refuses a window outside of this part of the readout, and all other settings with it.
 fn chosen(focus: &FocusWindows, readout: (u32, u32)) -> Option<Vec<u8>> {
     let FocusWindows::Block(block) = focus else { return None };
     let word = |at: usize| u32::from(u16::from_le_bytes([block[at], block[at + 1]]));
@@ -403,9 +372,8 @@ fn chosen(focus: &FocusWindows, readout: (u32, u32)) -> Option<Vec<u8>> {
     (header && inside && small).then(|| block.to_vec())
 }
 
-/// One focus window with a filter for each direction, as the SM7150's driver takes it.
+/// One window with a filter for each direction, as the SM7150's driver takes it.
 fn focus(filters: &Tree, window: Rect, readout: (u32, u32)) -> Result<Vec<u8>> {
-    // The filters need this distance from the edges and at most half of the readout.
     let side = |start: i32, length: u32, least: u32, all: u32, end: u32| {
         let length = length.clamp(16, all / 2) & !1;
         let start = (start.max(0) as u32).clamp(least, all - end - length);
@@ -435,11 +403,9 @@ fn focus(filters: &Tree, window: Rect, readout: (u32, u32)) -> Result<Vec<u8>> {
     Ok(block.finish(FOCUS_BLOCK))
 }
 
-/// The blocks that make the picture without the manufacturer's tuning. The hardware counts
-/// green, blue, red.
+/// Without the manufacturer's tuning. The hardware counts green, blue, red.
 fn encode(s: &IspSettings) -> Vec<Vec<u8>> {
     const GBR: [usize; 3] = [1, 2, 0];
-    // One black level for all colours, and white stays white after it.
     let black = (s.black_level.iter().sum::<f32>() / 4.0).clamp(0.0, 0.5);
     let scale = (2048.0 / (1.0 - black)).round() as u32;
     let mut blocks = vec![Block::new(0x8002).words([(black * WHITE).round() as u16, 0]).longs([scale]).finish(32)];
@@ -472,7 +438,6 @@ fn srgb(linear: f32) -> f32 {
     }
 }
 
-/// The shading gains on the hardware's mesh, which is laid over the readout.
 fn mesh(shading: &LensShading, readout: (u32, u32), view: [f32; 4]) -> Vec<u8> {
     // Each cell has 8x8 parts, and all of this counts in 2x2 pixels.
     const FACTOR: u32 = 3;
@@ -499,7 +464,6 @@ fn mesh(shading: &LensShading, readout: (u32, u32), view: [f32; 4]) -> Vec<u8> {
     Block::new(LENS_SHADING).words(geometry).words([FACTOR as u16, 0, 0, 0]).words(gains).finish(1792)
 }
 
-/// A value between the points of a grid, for a position from 0 to 1 in both directions.
 fn interpolated(plane: &[f32], (columns, rows): (usize, usize), x: f32, y: f32) -> f32 {
     let split = |at: f32, points: usize| {
         let at = at.clamp(0.0, 1.0) * (points - 1) as f32;
@@ -549,11 +513,9 @@ fn long(data: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?))
 }
 
-/// Brightness steps for the means of the grid's cells. Finer than for single pixels,
-/// because the mean of a dark cell is not rounded.
+/// Finer than for single pixels, because the mean of a dark cell is not rounded.
 const STEPS: usize = 1024;
 
-/// Histogram and mean colour of the cells that touch `area`.
 fn grid(block: &[u8], area: Rect) -> Option<(Vec<u32>, [f32; 3])> {
     let field = |i: usize| Some(i64::from(word(block, 16 + 2 * i)?));
     let [left, top, columns, rows, width, height] = [field(0)?, field(1)?, field(2)?, field(3)?, field(4)?, field(5)?];
@@ -593,7 +555,6 @@ fn grid(block: &[u8], area: Rect) -> Option<(Vec<u32>, [f32; 3])> {
     Some((histogram, sum.map(|s| s / f32::max(usable, 1.0))))
 }
 
-/// Contrast in the focus windows, relative to their brightness.
 fn contrast(block: &[u8]) -> Option<f32> {
     let windows = long(block, 8)? as usize;
     let wide = |at: usize| Some(u64::from(long(block, at)?) | (u64::from(long(block, at + 4)?) << 32));
@@ -656,7 +617,6 @@ mod tests {
 
     #[test]
     fn a_wider_picture_shows_the_middle() {
-        // The Galaxy A52's front camera in 4K.
         let shown = cut(rect(0, 144, 3264, 2160), (3840, 2176));
         assert_eq!(shown, rect(0, 299, 3264, 1849));
         assert_eq!(project(shown, shown, (3840, 2176)), rect(0, 0, 3840, 2176));
@@ -672,7 +632,6 @@ mod tests {
         let bls = block(&all, 0x8002);
         assert_eq!((bls.len(), word(&bls, 8), long(&bls, 12)), (32, Some(1025), Some(2185)));
         assert_eq!(words(&block(&all, 1), 8, 4), [1024, 1536, 2048, 0]);
-        // The green column first, each with its share for green, blue and red.
         let ccm = words(&block(&all, 3), 8, 9);
         assert_eq!(ccm, [256, 0x1000 - 128, 0x1000 - 32, 0x1000 - 64, 256, 0x1000 - 32, 0x1000 - 64, 0, 192]);
         let gamma = block(&all, 9);
@@ -720,7 +679,6 @@ mod tests {
                         assert!(c.left as u32 + c.width <= w && c.top as u32 + c.height <= h, "{c:?}");
                         assert!(shape <= 2 * output.0, "{c:?} for {output:?}");
                         assert!(w * output.0 / c.width <= 4096, "{c:?}");
-                        // The picture still contains what was asked for.
                         assert!(c.left <= shown.left && c.top <= shown.top, "{c:?} {shown:?}");
                         let f = found.focus;
                         assert!((f.left as u32 | (f.width / 5)) & 1 == 0 && f.width >= 10 && f.height >= 10);
@@ -733,12 +691,10 @@ mod tests {
 
     #[test]
     fn a_picture_with_more_around_it() {
-        // 16:9 from a program that only makes 4:3.
         let shown = rect(0, 433, 4624, 2601);
         let crop = windows(&settings(shown), (4624, 3468), (1440, 1080)).crop;
         assert_eq!(crop, rect(0, 0, 4624, 3468));
         assert_eq!(project(shown, crop, (1440, 1080)), rect(0, 135, 1440, 810));
-        // 1080 lines from a program with 1088, for which the readouts have too few lines.
         for (w, h) in [WIDE, (3328, 1872), (3264, 1836)] {
             let shown = rect(0, 0, w, w * 9 / 16);
             let c = windows(&settings(shown), (w, h), (1920, 1088)).crop;
@@ -751,20 +707,17 @@ mod tests {
 
     #[test]
     fn a_deep_zoom_is_finished_later() {
-        // The processor delivers 2170 columns at least, twice as many as were asked for.
         let shown = rect(1770, 996, 1084, 610);
         let crop = magnified(shown, WIDE, HD);
         assert_eq!((crop.width, crop.height), (2168, 1220));
         let part = project(shown, crop, HD);
         assert!(part.width.abs_diff(960) <= 1 && part.height.abs_diff(540) <= 1, "{part:?}");
         assert!((part.left + 480 - 960).abs() <= 2 && (part.top + 270 - 540).abs() <= 2, "{part:?}");
-        // While the processor still shows less than asked for, that is all there is.
         assert_eq!(project(rect(0, 0, 4624, 2602), crop, HD), rect(0, 0, 1920, 1080));
     }
 
     #[test]
     fn the_shading_mesh_covers_the_readout() {
-        // Gains rise from left to right over the whole sensor.
         let plane: Vec<f32> = (0..4).flat_map(|_| [1.0, 2.0, 3.0]).collect();
         let shading =
             LensShading { columns: 3, rows: 4, r: plane.clone(), gr: plane.clone(), gb: plane.clone(), b: plane };
@@ -776,7 +729,6 @@ mod tests {
             assert!(part_x >= 9 && part_y >= 9 && cell_x <= 2048 && cell_y <= 1024);
             assert!(u32::from(x) < cell_x && u32::from(y) < cell_y);
             assert!(2 * (16 * cell_x - u32::from(x)) >= readout.0 && 2 * (12 * cell_y - u32::from(y)) >= readout.1);
-            // The middle column is in the middle of the readout.
             let gain = |column: usize| f32::from(word(&data, 24 + 2 * (6 * 17 + column)).unwrap()) / 1024.0;
             assert!((gain(8) - 2.0).abs() < 0.02, "{}", gain(8));
             assert!((gain(0) - (1.0 + 2.0 * view[0])).abs() < 0.01);
@@ -798,7 +750,6 @@ mod tests {
         assert_eq!(chosen(&FocusWindows::Block([0; FOCUS_BLOCK]), (2016, 1136)), None);
     }
 
-    /// Statistics as the driver packs them: a grid of 2x2 cells of 4x4 pixels, one window.
     fn statistics(cells: [([u32; 4], [u16; 4]); 4]) -> Vec<u8> {
         let mut light = Block::new(0x8001).longs([0, 0]).words([0, 0, 2, 2, 4, 4]);
         light = light.words([0; 10]);
@@ -829,11 +780,9 @@ mod tests {
             assert!(left + width <= w - 24 && top + height <= h - 4, "{window:?}");
         }
         let data = focus(&known, rect(504, 284, 1008, 568), (w, h)).unwrap();
-        // Not the second green, and no tone curve. Then the coefficients and their shift.
         assert_eq!((data[24], data[25], data[26]), (0, 0, 0));
         assert_eq!((words(&data, 40, 2), data[60]), (vec![0xfffb, 0xfffc], 5));
         assert_eq!((words(&data, 64, 1), data[84]), (vec![3], 13));
-        // The threshold, the table and the gain of both.
         assert_eq!((long(&data, 88), data[92], data[108], word(&data, 110)), (Some(6), 8, 24, Some(7)));
         assert_eq!((long(&data, 120), data[124]), (Some(14), 16));
         assert!(focus(&filters(list(vec![1.0; 29])), rect(0, 0, w, h), (w, h)).is_err());
@@ -842,7 +791,6 @@ mod tests {
     #[test]
     fn statistics_of_the_whole_readout() {
         let mut data = statistics([([16383, 8192, 4 * 4096, 4 * 4096], [4; 4]); 4]);
-        // Header, one other block, then the grid.
         data[24..26].copy_from_slice(&0x8007u16.to_le_bytes());
         let sharpness = [1000, 0, 100, 0, 3000, 0, 300, 0];
         let focus = Block::new(0x8006).longs([0; 10]).longs(sharpness).finish(80);

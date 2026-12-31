@@ -1,4 +1,4 @@
-//! Runs on a phone with free cameras: `hardware --ignored --nocapture`. For photos,
+//! Runs on a phone with free cameras: `hardware --ignored --nocapture`.
 //! PARFOCAL_TUNING is the directory with the manufacturer's tuning.
 
 use parfocal_discovery::{Camera, MediaGraph, Roots};
@@ -36,8 +36,6 @@ fn camss() -> (PathBuf, MediaDevice, MediaGraph) {
         .expect("no CAMSS device")
 }
 
-/// Starts every camera that can run next to the others, checks that no frame is lost,
-/// and that everything is back as before afterwards. Then the rest get their turn.
 #[test]
 #[ignore = "needs a phone with Qualcomm CAMSS"]
 fn cameras_stream_at_the_same_time() {
@@ -72,7 +70,6 @@ fn cameras_stream_at_the_same_time() {
             }
         }
         assert!(!running.is_empty());
-        // About 30 frames per second. The limit only stops a hang.
         for _ in 0..800 {
             for (_, backend, frames) in &mut running {
                 while let Some(frame) = backend.handle_frame_done().unwrap() {
@@ -97,8 +94,7 @@ fn cameras_stream_at_the_same_time() {
     }
 }
 
-/// Raw frames come beside the pictures on every camera, each with the number of its picture,
-/// and the pictures lose nothing. Also after a restart.
+/// Each raw frame has the number of its picture. Also after a restart.
 #[test]
 #[ignore = "needs a phone with an extended Qualcomm CAMSS driver"]
 fn raw_frames_beside_the_pictures() {
@@ -157,17 +153,14 @@ fn raw_frames_beside_the_pictures() {
     }
 }
 
-/// The A52's cameras by the size of their photos, with the name of their tuning.
 const TUNING: [((u32, u32), &str); 4] = [
     ((4624, 3468), "samsung,s5kgw1p"),
     ((4000, 3000), "samsung,s5k3l6xx"),
     ((3264, 2448), "sony,imx616"),
     ((2576, 1932), "galaxycore,gc5035-macro"),
 ];
-/// Parts of a picture in each direction.
 const PARTS: usize = 24;
 
-/// The mean of each part of a plane. The first `width` bytes of a line count.
 fn brightness(buffer: &DmaBuf, format: &PixelFormat, width: usize) -> Vec<f64> {
     // SAFETY: nobody writes to the buffer any more.
     let data = unsafe { buffer.map().unwrap() };
@@ -189,8 +182,7 @@ fn correlation(a: &[f64], b: &[f64]) -> f64 {
     sum(&|x, y| x * y) / (sum(&|x, _| x * x) * sum(&|_, y| y * y)).sqrt()
 }
 
-/// How much neighbouring pixels differ in the smoothest tenth of the picture's parts, where
-/// that is only noise.
+/// How much neighbouring pixels differ in the smoothest tenth of the picture's parts.
 fn noise(buffer: &DmaBuf, format: &PixelFormat) -> f64 {
     // SAFETY: as above.
     let data = unsafe { buffer.map().unwrap() };
@@ -209,7 +201,6 @@ fn noise(buffer: &DmaBuf, format: &PixelFormat) -> f64 {
     smoothest.iter().sum::<f64>() / smoothest.len() as f64
 }
 
-/// How many percent of the picture are white.
 fn clipped(buffer: &DmaBuf, format: &PixelFormat) -> f64 {
     // SAFETY: as above.
     let data = unsafe { buffer.map().unwrap() };
@@ -218,9 +209,7 @@ fn clipped(buffer: &DmaBuf, format: &PixelFormat) -> f64 {
     100.0 * white as f64 / f64::from(format.width * format.height)
 }
 
-/// Photos from raw frames show the same as these, and more frames leave less noise. A single
-/// photo can have still less, because its filters are stronger. High dynamic range leaves
-/// less of the picture white.
+/// A single photo can have less noise than merged ones, because its filters are stronger.
 #[test]
 #[ignore = "needs a phone with the photo processors of Titan 170"]
 fn photos_from_raw_frames() {
@@ -245,8 +234,7 @@ fn photos_from_raw_frames() {
         let buffers: Vec<DmaBuf> =
             backend.allocate_dmabufs(18).unwrap().iter().map(|b| b.try_clone().unwrap()).collect();
         let state = backend.sensor_state().unwrap();
-        // Dark enough for noise. Later frames have the exposure of the darker and brighter
-        // pictures for high dynamic range.
+        // Dark enough for noise. Later frames have the exposures for high dynamic range.
         let lines = state.exposure_lines.max / 4;
         let phases = [(0.0, 12), (-2.0, 1), (1.0, 1), (-3.0, 1)];
         let lines_for = |stops: f32| (lines as f32 * stops.exp2()) as i32;
@@ -261,7 +249,6 @@ fn photos_from_raw_frames() {
         backend.start().unwrap();
         let mut frames = vec![];
         for (stops, count) in phases {
-            // The first ones have other settings.
             let mut skip = 8;
             let mut wanted = count;
             for _ in 0..400 {
@@ -286,7 +273,6 @@ fn photos_from_raw_frames() {
         let settings = |stops: f32| IspSettings {
             black_level: [0.0625; 4],
             exposure_ns: f64::from(lines_for(stops)) * mode.line_ns,
-            // About right for the highest gain of these sensors.
             gain: 8.0,
             digital_gain: 1.0,
             white_balance: [1.9, 1.0, 1.9],
@@ -309,14 +295,12 @@ fn photos_from_raw_frames() {
             |lux, wish| choice.frame(&Scene { lux, gain: 8.0, contrast: 1.0, bright: Some((0, 0)), zoom: 1.0 }, wish);
         let mut plans = vec![Plan::single(), Plan::equal(Kind::Merged, 3), Plan::equal(Kind::Merged, 5)];
         for (lux, wish) in [(200.0, Wish::HighDynamicRange), (500.0, Wish::HighDynamicRange), (500.0, Wish::Night)] {
-            // Not every camera has all of them.
             let plan = plan(lux, wish);
             if plan.kind != Kind::Merged && !plans.contains(&plan) {
                 plans.push(plan);
             }
         }
         let (mut fewer, mut white) = (f64::INFINITY, 0.0);
-        // The camera goes on in the meantime.
         for plan in plans {
             let mut left = raws.clone();
             let chosen: Vec<_> = plan

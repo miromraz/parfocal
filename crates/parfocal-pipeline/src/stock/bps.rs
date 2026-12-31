@@ -1,5 +1,4 @@
-//! All settings of the raw processor (BPS) for one photo. It takes the sensor's pixels, evens
-//! out black, lens shading and broken pixels, removes noise and makes a colour picture.
+//! All settings of the raw processor (BPS) for one photo.
 
 use super::{
     colour::{exactly, lamp_ratio},
@@ -29,7 +28,7 @@ const GIC_SCALE: u32 = BLOCKS + 15;
 const GIC_RADIUS: u32 = BLOCKS + 16;
 const MODULES_OFF: u32 = BLOCKS + 17;
 
-/// In `BLOCKS` a bit stands for the control with the next number. Every driver has these:
+/// In `BLOCKS` a bit stands for the control with the next number. Every driver has these.
 const COMMON_BLOCKS: u32 = 0x3fff;
 const GIC_SCALE_BLOCK: u32 = 1 << 14;
 const GIC_RADIUS_BLOCK: u32 = 1 << 15;
@@ -49,7 +48,6 @@ fn shading_light(shot: &Shot) -> ShadingLight {
     (shot.lux, shot.temperature_k, shot.led)
 }
 
-/// The lens shading that `bps` uses for this light.
 pub fn shading_mesh(tree: &Tree, shot: &Shot) -> Result<ShadingMesh> {
     let tree = tree.get("bps")?;
     let size: [f64; 2] = exactly(tree.get("size")?.numbers()?, "size of the picture")?;
@@ -59,20 +57,17 @@ pub fn shading_mesh(tree: &Tree, shot: &Shot) -> Result<ShadingMesh> {
     Ok(grid.with(gains))
 }
 
-/// Put other gains in the place of the lens shading of `bps`.
 pub fn change_shading(controls: &mut Controls, gains: &[f32]) {
     for (_, data) in controls.iter_mut().filter(|(id, _)| *id == LSC) {
         *data = words(gains.iter().map(|gain| shading_gain(*gain)));
     }
 }
 
-/// The controls in the order in which they have to be set.
 pub fn bps(tree: &Tree, shot: &Shot) -> Result<Controls> {
     bps_of(tree, shot, shot.contrast)
 }
 
-/// `exposures`: how much more light the longest exposure gets than the shortest. The contrast is
-/// close to it, but not the same.
+/// `exposures`: the ratio of the longest to the shortest. The contrast is close, but not the same.
 pub(super) fn bps_of(tree: &Tree, shot: &Shot, exposures: f64) -> Result<Controls> {
     let tree = tree.get("bps")?;
     let [red, green, blue] = shot.white_balance;
@@ -110,7 +105,6 @@ pub(super) fn bps_of(tree: &Tree, shot: &Shot, exposures: f64) -> Result<Control
     })?;
     // Older drivers have no control for these two and use what the original has.
     let scale: Option<[f64; 4]> = tree.member("gic_scale").map(|scale| find(scale, &by_gain, mixed)).transpose()?;
-    // Switches stay as they are until the next region starts.
     let switched = |a: &[f64; 1], b: &[f64; 1], ratio| Ok(if ratio == 1.0 { *b } else { *a });
     let noise_on = tree.member("gic_noise").map(|on| find(on, &by_gain, switched)).transpose()?;
     let dots = tree.get("pdpc")?;
@@ -160,12 +154,10 @@ fn longs(values: impl IntoIterator<Item = u32>) -> Vec<u8> {
     values.into_iter().flat_map(u32::to_le_bytes).collect()
 }
 
-/// A fraction as a whole number of steps, from 0 to `high`.
 fn scaled(value: f64, steps: f64, high: i64) -> i64 {
     rounded(((value * steps) as f32).into(), high)
 }
 
-/// Numbers in a range where no calculation here overflows.
 fn exact<const N: usize>(node: &Tree) -> Result<[f64; N]> {
     let values = node.numbers()?;
     require(values.iter().all(|v| v.abs() <= 65536.0), "a number in the tuning is too large")?;
@@ -177,13 +169,10 @@ fn numbers<const N: usize>(tree: &Tree, name: &str) -> Result<[f64; N]> {
     exact(tree.get(name)?)
 }
 
-/// A control that does not depend on the light.
 fn fixed_bytes<const N: usize>(tree: &Tree, name: &str) -> Result<Vec<u8>> {
     Ok(numbers::<N>(tree, name)?.map(|v| v as u8).to_vec())
 }
 
-/// The values for this light: each of `triggers` chooses from one level of regions, and `mix`
-/// makes the values between two of them.
 fn find<const N: usize>(
     regions: &Tree,
     triggers: &[(&str, f64)],
@@ -225,7 +214,7 @@ fn stretch(digital_gain: f32, curves: &[f64; 4 * CURVE], reserve: &[f64; 4], bla
     Ok(words([i64::from(black.min(4095))].into_iter().chain(gains).chain([0])))
 }
 
-/// Makes the sensor's response straight: inputs, outputs and slopes of a curve for each colour.
+/// Inputs, outputs and slopes of a curve for each colour.
 fn linearize(curves: &[f64; 4 * CURVE]) -> Vec<u8> {
     let (mut knees, mut bases, mut slopes) = (vec![], vec![], vec![]);
     for curve in curves.chunks(CURVE) {
@@ -243,7 +232,6 @@ fn linearize(curves: &[f64; 4 * CURVE]) -> Vec<u8> {
     words(knees.into_iter().chain(bases).chain(slopes.into_iter().map(|v| scaled(v, 4096.0, 16383))))
 }
 
-/// Tone curves for green, blue and red.
 fn gamma(knots: &[f64; 3 * 65]) -> Vec<u8> {
     let curves = knots.chunks(65).flat_map(|curve| {
         let knot = |i: usize, high: i64| ((curve[i] + 0.5) as i64).min(high);
@@ -254,9 +242,7 @@ fn gamma(knots: &[f64; 3 * 65]) -> Vec<u8> {
     words(curves.chain([0]))
 }
 
-/// The hardware's points of the lens shading. Their distance is a multiple of a power of two,
-/// so they reach beyond the picture and are not where the tuning has its points.
-///
+/// The distance of the points is a multiple of a power of two, so they reach beyond the picture.
 /// All distances are in pixels of one colour, half as many as the sensor has.
 pub(super) struct Grid {
     size: [i64; 2],
@@ -267,23 +253,18 @@ pub(super) struct Grid {
     pub start: [i64; 2],
 }
 
-/// A picture that shows a part of the sensor, or all of it with fewer pixels.
 struct View {
-    /// Pixels of the sensor for each one of the picture.
     scale: i64,
     offset: [i64; 2],
-    /// Distance of the tuning's points.
     cell: [f32; 2],
 }
 
 impl Grid {
-    /// The gains of `mesh` for the hardware.
     pub fn shading(&self, tree: &Tree, light: ShadingLight, whole: [i64; 2], scale: i64) -> Result<Vec<i64>> {
         Ok(self.mesh(tree, light, whole, scale)?.into_iter().map(shading_gain).collect())
     }
 
-    /// How much brighter each point has to be, because the lens darkens the edges. The gains are
-    /// those of R, Gr, Gb and B. `whole` is the size of the picture that the tuning is for.
+    /// For R, Gr, Gb and B. `whole` is the size of the picture that the tuning is for.
     pub fn mesh(&self, tree: &Tree, light: ShadingLight, whole: [i64; 2], scale: i64) -> Result<Vec<f32>> {
         let offset = [0, 1].map(|i| (whole[i] - self.size[i] * scale) / 2);
         require(scale > 0 && offset.iter().all(|v| *v >= 0), "the picture is larger than the lens shading")?;
@@ -292,9 +273,7 @@ impl Grid {
         Ok(mesh(tree, light)?.iter().flat_map(|mesh| self.resample(mesh, &view)).collect())
     }
 
-    /// These gains at the points of this grid.
     pub fn with(&self, gains: Vec<f32>) -> ShadingMesh {
-        // The hardware counts pixels of one colour.
         let pixels = |lengths: [i64; 2]| lengths.map(|v| 2 * v as u32);
         ShadingMesh { cell: pixels(self.part), cells: 1 << self.level, outside: pixels(self.start), gains }
     }
@@ -320,7 +299,6 @@ impl Grid {
         fitting.ok_or_else(|| Refused("lens shading for this size".into()))
     }
 
-    /// The tuning's point before point `i` of the hardware, and the way to the next one.
     fn position(&self, view: &View, axis: usize, i: usize) -> (usize, f32) {
         let cell = view.cell[axis];
         let at = (i as i64 * (self.part[axis] << self.level) - self.start[axis]) * view.scale + view.offset[axis] / 2;
@@ -358,13 +336,12 @@ pub(super) fn shading_gain(gain: f32) -> i64 {
     rounded((gain * 1024.0).into(), 8191).max(1024)
 }
 
-/// The gains of the lens shading at the tuning's points, for R, Gr, Gb and B.
+/// At the tuning's points, for R, Gr, Gb and B.
 fn mesh(tree: &Tree, (lux, cct, led): ShadingLight) -> Result<[Vec<f32>; 4]> {
     let mut mesh: [f64; 4 * MESH] = find(tree.get("lsc")?, &[("lux", lux), ("cct", cct)], mixed)?;
     if let Some(flash) = tree.member("lsc_flash") {
         mesh = mixed(&mesh, &numbers(flash, "v")?, lamp_ratio(flash, led)?)?;
     }
-    // How this camera module differs from the one that the tuning was made with.
     if tree.member("lsc_module").is_some() {
         let module: [f64; 4 * MESH] = numbers(tree, "lsc_module")?;
         mesh.iter_mut().zip(module).for_each(|(gain, ratio)| *gain = (*gain as f32 * ratio as f32).into());
@@ -375,7 +352,6 @@ fn mesh(tree: &Tree, (lux, cct, led): ShadingLight) -> Result<[Vec<f32>; 4]> {
     Ok([mesh[..MESH].to_vec(), green.clone(), green, mesh[3 * MESH..].to_vec()])
 }
 
-/// One more point on each side, as far from the edge's as the one inside.
 fn extend(mesh: &[f32]) -> [[f32; COLUMNS + 2]; ROWS + 2] {
     let beyond = |edge: f32, inside: f32| edge + edge - inside;
     let mut wide = [[0.0; COLUMNS + 2]; ROWS + 2];
@@ -404,13 +380,11 @@ fn cubic(t: f32, points: [f32; 4]) -> f32 {
     weights[1] * points[1] + weights[0] * points[0] + weights[2] * points[2] + weights[3] * points[3]
 }
 
-/// The middle of the picture as the noise filters measure distance from it.
 struct Middle {
     x: i64,
     y: i64,
     /// Squared distance of the first pixel.
     first: i64,
-    /// The same in the filters' scale: a shift to the right, then a factor.
     shift: i64,
     factor: i64,
 }
@@ -424,8 +398,7 @@ impl Middle {
     }
 }
 
-/// `rise / gap` as a whole number and how far that is shifted to the left: as far as it stays
-/// below `limit`.
+/// `rise / gap` as a whole number, shifted to the left as far as it stays below `limit`.
 fn slope(gap: i64, rise: i64, limit: i64) -> (i64, i64) {
     let log = |v: i64| (v as f64).ln();
     let size = rise.abs();
@@ -450,12 +423,10 @@ const ACTIVITY: usize = 126;
 /// Two factors, two thresholds, two thresholds for smooth parts, and one for dark ones.
 const ACTIVITY_LIMITS: usize = 158;
 const DARK: usize = 165;
-/// Threshold, least count, scale and strength.
 const EDGES: usize = 207;
 const EDGE_SCALES: usize = 211;
 
-/// The noise filter for the sensor's raw pixels. It is stronger towards the corners, where
-/// lens shading makes noise brighter.
+/// Stronger towards the corners, where lens shading makes noise brighter.
 fn noise(region: &[f64; 215], radii: &[f64; 5], white_balance: [f64; 3], size: [i64; 2]) -> Vec<u8> {
     let [max_shift, min_shift, offset, black, ..] = *region;
     let several = |from: usize, count: usize, steps: f64, high: i64| {
@@ -463,7 +434,6 @@ fn noise(region: &[f64; 215], radii: &[f64; 5], white_balance: [f64; 3], size: [
     };
     let middle = Middle::of(size);
 
-    // Over the distance from the middle, squared.
     let anchors = radii.map(|r| {
         let r = (r / radii[4]) as f32;
         (r * r * 4095.0) as i64
@@ -474,7 +444,7 @@ fn noise(region: &[f64; 215], radii: &[f64; 5], white_balance: [f64; 3], size: [
     let edge_slopes: [_; 4] = std::array::from_fn(|i| slope(gap(i), (edges[i + 1] - edges[i]).clamp(0, 4095), 4095));
     let kept_slopes: [_; 4] = std::array::from_fn(|i| slope(gap(i), (kept[i + 1] - kept[i]).clamp(-256, 256), 255));
 
-    // Over the brightness: how much of a small difference stays, for green and for the others.
+    // How much of a small difference stays, for green and for the others.
     let mut levels: Vec<i64> = several(KEPT_LEVELS, 5, 4095.0, 4095).collect();
     (levels[0], levels[4]) = (0, 4095);
     let shares: Vec<i64> = several(KEPT, 10, 256.0, 256).collect();
@@ -528,7 +498,6 @@ fn noise(region: &[f64; 215], radii: &[f64; 5], white_balance: [f64; 3], size: [
     [longs([middle.first as u32]), words(out)].concat()
 }
 
-/// Finds pixels that are far brighter or darker than their neighbours.
 fn broken_pixels(region: &[f64; 12], [r, g, b]: [f64; 3], exposures: f64) -> Vec<u8> {
     let ratio = [rounded(exposures * 1024.0, 65535), rounded(256.0 / exposures, 65535)];
     let limits = [(0, 255), (1, 255), (4, 16383), (5, 16383), (6, 16383), (7, 16383), (8, 16383), (11, 16383)];
@@ -548,9 +517,8 @@ fn green_balance(region: &[f64; 69]) -> Vec<u8> {
     words(first.into_iter().chain(noise).chain([0]))
 }
 
-/// The noise filter for brightness and colour, which spares skin and is stronger in the corners.
 fn colour_noise(tree: &Tree, light: &[(&str, f64)], size: [i64; 2]) -> Result<Vec<u8>> {
-    /// How much noise the filter leaves smooth: "high quality", as in every photo of the original.
+    /// "High quality", as in every photo of the original.
     const SMOOTHING: u8 = 2;
     let registers = colour_noise_registers(
         &find(tree.get("hnr_par")?, light, mixed)?,
@@ -576,7 +544,6 @@ fn colour_noise(tree: &Tree, light: &[(&str, f64)], size: [i64; 2]) -> Result<Ve
     Ok(out)
 }
 
-/// One register from numbers and the bit where each starts.
 fn register<const N: usize>(fields: [(u32, u32); N]) -> u32 {
     fields.iter().fold(0, |all, (value, bit)| all | (value << bit))
 }
@@ -690,8 +657,6 @@ mod tests {
         });
     }
 
-    /// The original gives this mesh to the program that takes the tint out, which only scales the
-    /// greens.
     #[test]
     #[ignore = "needs recordings, see the module stock"]
     fn flash_shading_matches_the_original() {
@@ -721,7 +686,6 @@ mod tests {
 
     #[test]
     fn even_shading_stays_even() {
-        // The sizes of the A52's cameras, then others, as the size comes from a file.
         let known = [
             [4624, 3468],
             [4624, 2604],

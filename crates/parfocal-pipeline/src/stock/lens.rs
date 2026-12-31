@@ -1,6 +1,4 @@
-//! Straightens the lines that the ultra-wide lens bends. The original does this to photos only,
-//! on the finished picture, with a table of its own: neither its photos nor its streams use the
-//! warp unit of the noise and sharpening processor for the lens.
+//! Straightens the lines that the ultra-wide lens bends. The original does this to photos only.
 
 use super::{maths::require, Result, Tree};
 use std::{ops::Range, sync::Mutex, thread};
@@ -12,14 +10,12 @@ const CELLS: f32 = (NODES - 1) as f32;
 const SIZE: [f32; 2] = [4032.0, 3024.0];
 /// The original reads nothing closer to the edge, in pixels.
 const MARGIN: f32 = 2.00001;
-/// Lines of a part of the work. The parts are small, because a phone has slow and fast processor cores.
 const PART: usize = 32;
 
 /// Where to read each point of the picture: all columns, then all rows.
 pub struct Lens(Vec<f32>);
 
 impl Lens {
-    /// `None` for a camera whose pictures stay as they are.
     pub fn new(tree: &Tree) -> Result<Option<Self>> {
         let Some(table) = tree.member("lens") else { return Ok(None) };
         let table: Vec<f32> = table.numbers()?.into_iter().map(|v| v as f32).collect();
@@ -28,7 +24,7 @@ impl Lens {
         Ok(Some(Self(table)))
     }
 
-    /// `from` and `to` are NV12 pictures whose lines have `stride` bytes.
+    /// NV12 pictures whose lines have `stride` bytes.
     pub fn straighten(&self, size: (u32, u32), stride: usize, from: &[u8], to: &mut [u8]) -> Result<()> {
         let (width, height) = (size.0 as usize, size.1 as usize);
         // The original has other tables for other shapes.
@@ -63,8 +59,7 @@ impl Lens {
         Ok(())
     }
 
-    /// Where to read the points of a line, in 1/256 of the distance between two samples. There
-    /// is a sample for every `step` pixels, and `rows` lines of them.
+    /// In 1/256 of the distance between two samples.
     fn places(&self, columns: &Columns, rows: usize, row: usize, step: usize, places: &mut [Vec<u32>; 2]) {
         let v = row as f32 * CELLS / rows as f32;
         let step = step as f32;
@@ -73,7 +68,6 @@ impl Lens {
             let line: [f32; NODES] = std::array::from_fn(|i| table[i] + (table[NODES + i] - table[i]) * v.fract());
             let pixels = size as f32 * step;
             let (scale, low, high) = (pixels / SIZE[axis] / step, MARGIN / step, (pixels - MARGIN) / step);
-            // There has to be a next sample.
             let last = (size as u32 - 1) * 256 - 1;
             for (ends, cell) in line.windows(2).zip(&columns.cells) {
                 let (near, way) = (ends[0], ends[1] - ends[0]);
@@ -86,10 +80,8 @@ impl Lens {
     }
 }
 
-/// The columns of a picture between the points of the table.
 struct Columns {
     cells: Vec<Range<usize>>,
-    /// The way of each to the next point, from 0 to 1.
     right: Vec<f32>,
 }
 
@@ -106,13 +98,11 @@ impl Columns {
     }
 }
 
-/// Mix the four samples around each place. One has `BYTES`.
 fn read_all<const BYTES: usize>(from: &[u8], stride: usize, places: [&[u32]; 2], to: &mut [u8]) {
     let done = read_quickly::<BYTES>(from, stride, places, to);
     read::<BYTES>(from, stride, places.map(|axis| &axis[done..]), &mut to[done * BYTES..]);
 }
 
-/// The plain way to do that.
 fn read<const BYTES: usize>(from: &[u8], stride: usize, [x, y]: [&[u32]; 2], to: &mut [u8]) {
     for ((x, y), to) in x.iter().zip(y).zip(to.chunks_exact_mut(BYTES)) {
         let (x, y) = (*x as usize, *y as usize);
@@ -126,12 +116,10 @@ fn read<const BYTES: usize>(from: &[u8], stride: usize, [x, y]: [&[u32]; 2], to:
     }
 }
 
-/// The same for as many groups of eight places as possible, 2.5 times as fast on a phone. Returns how
-/// many places are done.
+/// Eight places at a time, 2.5 times as fast on a phone. Returns how many are done.
 #[cfg(target_arch = "aarch64")]
 fn read_quickly<const BYTES: usize>(from: &[u8], stride: usize, [x, y]: [&[u32]; 2], to: &mut [u8]) -> usize {
     use std::arch::aarch64::*;
-    /// Samples of a line that one step looks at.
     const REACH: usize = 16;
     let groups = x.chunks_exact(8).zip(y.chunks_exact(8)).zip(to.chunks_exact_mut(8 * BYTES));
     let done = 8 * groups.len();
@@ -156,7 +144,6 @@ fn read_quickly<const BYTES: usize>(from: &[u8], stride: usize, [x, y]: [&[u32];
             }
             let near = vmovn_u16(vsubq_u16(columns, vdupq_n_u16(left)));
             let (right, down) = (part(load(x)), vmovl_u8(part(load(y))));
-            // All first bytes of the samples, and all second ones.
             let line = |row: usize| {
                 let line = &from[start + row * stride..][..REACH * BYTES];
                 match BYTES {
@@ -199,7 +186,6 @@ fn read_quickly<const BYTES: usize>(_: &[u8], _: usize, _: [&[u32]; 2], _: &mut 
 mod tests {
     use super::{super::recorded::each, *};
 
-    /// Places along a line of a photo, for the table of the original and by its arithmetic.
     #[test]
     #[ignore = "needs recordings, see the module stock"]
     fn matches_the_original() {
@@ -210,7 +196,6 @@ mod tests {
                 let mut places = [vec![0; width], vec![0; width]];
                 lens.places(&Columns::new(width), height, y, 1, &mut places);
                 let place = places.map(|axis| axis[x]);
-                // It has them in `f32`, and we in steps of 1/256 pixel.
                 let near = expected.unwrap().iter().zip(place).all(|(v, own)| own.abs_diff(*v) <= 1);
                 assert!(near, "{camera} {x} {y}: {place:?}");
             }
@@ -231,7 +216,6 @@ mod tests {
         }
     }
 
-    /// A lens that shows straight lines as a barrel: 6 % shorter in the corners.
     fn barrel() -> Lens {
         let node = |i: usize| {
             let (x, y) = ((i % NODES) as f32 * 126.0 - 2016.0, (i / NODES % NODES) as f32 * 94.5 - 1512.0);
@@ -244,7 +228,6 @@ mod tests {
     #[test]
     fn a_pixel_comes_from_where_the_table_says() {
         let (lens, size, stride) = (barrel(), (240, 180), 256);
-        // The value of a pixel is its column, or its row.
         for axis in [0, 1] {
             let picture: Vec<u8> = (0..stride * 270)
                 .map(|i| match (i / stride, i % stride) {
@@ -280,7 +263,6 @@ mod tests {
             random >> 8
         };
         let picture: Vec<u8> = (0..512 * 64).map(|_| next() as u8).collect();
-        // Along a row, across some, back, and with holes. The last ones end at the last sample.
         for (step_x, step_y) in [(256, 0), (243, 9), (270, -14), (-256, 40), (280, 256), (700, 3), (0, 600)] {
             for _ in 0..50 {
                 let place = |step: i32, limit: u32, start: u32| -> Vec<u32> {

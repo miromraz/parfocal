@@ -1,4 +1,4 @@
-//! Routing and mode choice with the graphs and sensor modes of the two reference phones.
+//! Routing and mode choice with the graphs and sensor modes of two phones.
 
 #[path = "../../parfocal-discovery/tests/phone/mod.rs"]
 mod phone;
@@ -42,7 +42,6 @@ fn every_camera_has_a_processed_path() {
         for camera in phone.graph.cameras() {
             let route = route(&phone.graph, camera.sensor, Output::Processed, &HashSet::new()).expect(&camera.id);
             let names = names(&phone.graph, &route);
-            // Not the statistics node, which is linked to the pixel path as well.
             assert!(names.ends_with(&["msm_csid0", "msm_vfe0_pix", "msm_vfe0_video3"].map(String::from)), "{names:?}");
         }
     }
@@ -58,7 +57,6 @@ fn cameras_stream_together_unless_they_share_hardware() {
         assert!(names(&phone.graph, &route).contains(&csid.into()), "{of_node}");
         occupy(&mut busy, sensor(of_node), &route);
     }
-    // Every receiver is taken.
     assert!(phone.graph.cameras().iter().all(|c| route(&phone.graph, c.sensor, Output::Raw, &busy).is_none()));
 
     // The ultrawide camera shares a switch with the macro camera.
@@ -93,7 +91,6 @@ fn conflicting_links_are_the_enabled_ones_that_touch_the_route() {
     }
 }
 
-/// Size and the crop it reads, as the drivers report them.
 fn chosen(modes: &[[u32; 4]], stream: StreamUse) -> (u32, u32) {
     let code = BayerOrder::RGGB.mbus();
     let modes = modes.iter().map(|&[width, height, crop_width, crop_height]| {
@@ -117,14 +114,11 @@ fn mode_choice() {
     assert_eq!(chosen(&s5kgw1p, hd), (2000, 1128));
     assert_eq!(chosen(&s5kgw1p, StreamUse::Still { max_pixels: 20_000_000 }), (4624, 3468));
     assert_eq!(chosen(&s5kgw1p, StreamUse::Still { max_pixels: u32::MAX }), (9248, 6936));
-    // Nothing is this small, so take the fewest pixels.
     assert_eq!(chosen(&s5kgw1p, StreamUse::Still { max_pixels: 1 }), (2000, 1128));
     // Cut to 4:3, the binned mode would only show 65% of the width.
     assert_eq!(chosen(&s5kgw1p, StreamUse::Preview { min_size: (1440, 1080) }), (4000, 3000));
-    // Larger than the binned mode, so a full readout is needed.
     assert_eq!(chosen(&s5kgw1p, StreamUse::Preview { min_size: (2560, 1440) }), (4000, 3000));
 
-    // An image processor shrinks a readout that shows everything, in the shape of the picture.
     for (size, readout) in [((1920, 1080), (4624, 2604)), ((1920, 1088), (4624, 2604)), ((1280, 960), (4624, 3468))] {
         assert_eq!(chosen(&s5kgw1p, StreamUse::Processed { size }), readout);
     }
@@ -144,6 +138,5 @@ fn mode_choice() {
     ];
     assert_eq!(chosen(&imx355, hd), (1640, 922));
     assert_eq!(chosen(&imx355, StreamUse::Preview { min_size: (1280, 960) }), (1640, 1232));
-    // Nothing covers this, so take the most pixels.
     assert_eq!(chosen(&imx355, StreamUse::Preview { min_size: (8000, 6000) }), (3280, 2464));
 }

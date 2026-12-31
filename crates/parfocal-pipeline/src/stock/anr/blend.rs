@@ -3,12 +3,11 @@
 use super::tuning::*;
 use super::{byte, field, scale_rounded, On, Registers};
 
-/// No change, in 128ths.
+/// In 128ths.
 const SAME: u32 = 128;
 /// Bits of the configuration for luma: the strength, or the flat weight, is the same everywhere.
 const EVEN: u32 = 0x40;
 const EVEN_FLAT: u32 = 0x20;
-/// The same for chroma.
 const EVEN_CHROMA: u32 = 0x800;
 
 pub fn with_smaller(c: &Words, next: On, w: &mut Registers) {
@@ -41,7 +40,6 @@ pub fn with_smaller(c: &Words, next: On, w: &mut Registers) {
     w[51] = if even { EVEN_CHROMA } else { 0 } | (9 << 3) | if c[GREY_BLEND] != 0 { 7 } else { 0 };
 }
 
-/// Whether the filter for wide coloured blotches runs.
 pub fn wide_chroma(c: &Words) -> bool {
     c[ANY_CHROMA] != 0 && c[CHROMA] != 0 && c[WIDE_CHROMA] != 0
 }
@@ -105,7 +103,6 @@ fn blend_luma(c: &Words, w: &mut Registers) {
     w[50] = config;
 }
 
-/// Returns whether the strength is the same everywhere.
 fn blend_chroma(c: &Words, w: &mut Registers) -> bool {
     let even = c[LENS_CHROMA_BLEND] == SAME || c[LENS] == 0 && c[BY_COLOUR] == 0;
     let target = if even { SAME } else { c[LENS_CHROMA_BLEND] };
@@ -128,7 +125,6 @@ fn repeated(byte: u32) -> u32 {
     byte * 0x0101_0101
 }
 
-/// How far each of the five colours is from the largest scale to none.
 fn colour_factors(w: &mut Registers, word: usize, most: u32, scales: &[u32]) {
     for (i, scale) in scales.iter().enumerate() {
         let factor = (most.saturating_sub(*scale) << 7).checked_div(most.wrapping_sub(SAME)).unwrap_or(SAME);

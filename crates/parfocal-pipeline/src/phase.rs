@@ -1,5 +1,4 @@
-//! Images from the focus pixels of a sensor. The sensor sends them beside the picture, on a
-//! virtual channel of its own, and the VFE stores them through its second raw interface.
+//! Images from the sensor's focus pixels, through the VFE's second raw interface.
 
 use crate::{raws::Numbers, Error, PhaseFrame, Result};
 use parfocal_discovery::MediaGraph;
@@ -21,11 +20,10 @@ pub(crate) struct Phase {
     size: usize,
     /// Only where the driver does not count both outputs alike.
     numbers: Option<Numbers>,
-    /// Images that nobody has asked for, oldest first.
     ready: Vec<Frame>,
 }
 
-/// The size of the phase image for a readout. Only the S5KGW1P's is known.
+/// Only the S5KGW1P's is known.
 fn size(readout: (u32, u32)) -> Option<(u32, u32)> {
     match readout {
         (4624, 3468) => Some((472, 3456)),
@@ -34,7 +32,6 @@ fn size(readout: (u32, u32)) -> Option<(u32, u32)> {
     }
 }
 
-/// The way for phase images beside `route`, which goes through the pixel path.
 pub(crate) fn links(graph: &MediaGraph, route: &[Link], busy: &HashSet<u32>) -> Option<Vec<Link>> {
     let name = |id: u32| graph.entities.get(&id).map(|e| e.name.as_str());
     let (csid, vfe) = route.iter().find_map(|l| {
@@ -50,10 +47,7 @@ pub(crate) fn links(graph: &MediaGraph, route: &[Link], busy: &HashSet<u32>) -> 
 }
 
 impl Phase {
-    /// Call it after the formats of the route are set, because its receiver decides the
-    /// channel.
-    /// `readout_ns` is the time that the sensor takes for a frame. Only the SM7150's driver
-    /// (`whole`) needs it.
+    /// After the formats of the route: its receiver decides the channel. `whole` is the readout time.
     pub fn open(graph: &MediaGraph, links: &[Link], readout: MbusFormat, whole: Option<i64>) -> Result<Self> {
         let refused = || Error::Unsupported("the driver refuses phase images".into());
         let node = |id: u32| graph.entities.get(&id).and_then(|e| e.devnode.as_deref()).ok_or_else(refused);
@@ -81,7 +75,6 @@ impl Phase {
         Ok(Self { pool: video.into_pool(BUFFERS)?, stride, size: stride * lines as usize, numbers, ready: vec![] })
     }
 
-    /// Call it before the pictures start.
     pub fn start(&mut self) -> Result<()> {
         (0..self.pool.buffers().len() as u32).try_for_each(|index| self.pool.queue(index, None))?;
         Ok(self.pool.start()?)
@@ -95,7 +88,6 @@ impl Phase {
         self.pool.as_fd()
     }
 
-    /// Take finished images from the driver.
     pub fn advance(&mut self) -> Result<()> {
         while let Some(frame) = self.pool.dequeue()? {
             if frame.corrupt {
@@ -118,14 +110,12 @@ impl Phase {
         Ok(())
     }
 
-    /// A processed frame came.
     pub fn saw(&mut self, frame: &Frame) {
         self.numbers.iter_mut().for_each(|numbers| numbers.saw(frame.sequence, frame.timestamp_ns));
     }
 
-    /// The image of the frame with this number. The Galaxy A52's driver counts both alike. It takes the time
-    /// of a phase image at the end of the frame and that of statistics at the start, so the
-    /// nearest time would be that of the frame before.
+    /// The driver of the Galaxy A52 times phase images at the end of a frame and statistics at the
+    /// start, so numbers are compared, not times.
     pub fn take(&mut self, sequence: u32) -> Result<Option<PhaseFrame>> {
         let Some(found) = self.ready.iter().position(|f| f.sequence == sequence) else { return Ok(None) };
         let frame = self.ready[found];

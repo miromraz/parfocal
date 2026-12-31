@@ -1,5 +1,4 @@
-//! Finds how the camera moved since the last frame, so that the noise filter can lay the last
-//! picture over the new one, and writes that movement as the table of the warp unit.
+//! Finds how the camera moved since the last frame, for the noise filter.
 
 use super::maths::require;
 use super::{Picture, Result};
@@ -9,12 +8,10 @@ pub(super) const IDENTITY: [f64; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1
 
 /// How far off a block may be, in squared pixels of the reduced picture.
 const TOLERANCE: f32 = 0.4;
-/// The random search ends when the chance that it missed the movement is below this.
 const MISSED: f64 = 1e-4;
 /// Enough tries for that when half of the blocks follow the camera.
 const TRIES: u32 = 143;
 
-/// The movement of one frame.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Moved {
     /// How much the noise filter may trust the movement, 100 to 256.
@@ -23,7 +20,6 @@ pub struct Moved {
     pub transform: [f64; 9],
 }
 
-/// The motion of one stream, frame by frame.
 #[derive(Debug, Default)]
 pub struct Motion {
     /// The last movement was not used. The next one has to be clearer then.
@@ -31,8 +27,7 @@ pub struct Motion {
 }
 
 impl Motion {
-    /// `vectors` is what the motion search wrote, nothing for the first frame. Frames count
-    /// from 1. `picture` is the size of the full picture.
+    /// `vectors` is what the motion search wrote, nothing for the first frame. Frames count from 1.
     pub fn step(&mut self, vectors: Option<&[u8]>, frame: u32, picture: (u32, u32)) -> Result<Moved> {
         let search = Search::of(picture);
         let mut moved = (0, IDENTITY);
@@ -58,13 +53,10 @@ pub const fn smaller((width, height): (u32, u32)) -> (u32, u32) {
     (width.div_ceil(4).next_multiple_of(2), height.div_ceil(4).next_multiple_of(2))
 }
 
-/// The reduced picture in which the hardware looks for motion.
 struct Search {
     width: usize,
     height: usize,
-    /// How much smaller than the full picture.
     scale: f32,
-    /// Of the full picture.
     middle: [f32; 2],
 }
 
@@ -78,8 +70,7 @@ struct Block {
 }
 
 impl Search {
-    /// The Galaxy A52's preview is searched in a quarter of its size, and all others in a
-    /// sixteenth.
+    /// Only the Galaxy A52's preview is searched in a quarter of its size.
     fn of(picture: (u32, u32)) -> Self {
         let quarter = smaller(picture);
         let (size, scale) = if picture == (1440, 1080) { (quarter, 4.0) } else { (smaller(quarter), 16.0) };
@@ -87,8 +78,7 @@ impl Search {
         Self { width: size.0 as usize, height: size.1 as usize, scale, middle }
     }
 
-    /// The hardware writes three `i16` for each block of 12x8: the motion in 1/16 pixels and
-    /// how much texture there is. Blocks without texture are left out.
+    /// Three `i16` for each block of 12x8: the motion in 1/16 pixels, and how much texture there is.
     fn blocks(&self, vectors: &[u8]) -> Result<Vec<Block>> {
         let columns = self.width.div_ceil(12);
         require(vectors.len() == 6 * columns * self.height.div_ceil(8), "the motion vectors have a wrong size")?;
@@ -102,12 +92,9 @@ impl Search {
         Ok(blocks.collect())
     }
 
-    /// 0 to 256: high when the blocks that follow the movement are many and spread over the
-    /// picture. A strong movement needs more of them.
     fn confidence(&self, movement: &Similarity<f32>, followers: &[Block]) -> u32 {
         let mut grid = [[false; 16]; 16];
         for block in followers {
-            // The middle of a block that ends behind the picture can be there, too.
             let column = (block.x as usize * 16 / self.width).min(15);
             grid[block.y as usize * 16 / self.height][column] = true;
         }
@@ -125,7 +112,7 @@ impl Search {
         by_coverage.min(by_number as u32)
     }
 
-    /// The movement for the full picture, with its middle as the origin.
+    /// With the middle of the full picture as the origin.
     fn full_size(&self, movement: &Similarity<f32>) -> [f64; 9] {
         // The original never gives a negative zero.
         let (a, b, minus_b) = (movement.a + 0.0, movement.b + 0.0, 0.0 - movement.b);
@@ -161,10 +148,7 @@ struct Similarity<T> {
     y: T,
 }
 
-/// Least squares over all `blocks`, by elimination in the order of the original.
-///
-/// The original looks for pivots near zero and checks its reciprocals. Neither can fail: the
-/// blocks are at least 6 pixels apart, within a small picture.
+/// Least squares in the order of the original, without its checks for pivots near zero.
 fn fit<T>(blocks: &[Block]) -> Similarity<T>
 where
     T: Copy + From<f32> + Add<Output = T> + Sub<Output = T> + Mul<Output = T> + Div<Output = T>,
@@ -199,8 +183,7 @@ where
     }
 }
 
-/// The movement that most blocks follow, and these blocks. Other blocks can show things that
-/// move by themselves, or be wrong. It tries four random blocks at a time (RANSAC).
+/// The movement that most blocks follow (RANSAC with four blocks), and these blocks.
 fn find_movement(blocks: &[Block]) -> Result<Option<(Similarity<f32>, Vec<Block>)>> {
     let count = blocks.len();
     if count < 4 {
@@ -249,17 +232,14 @@ fn find_movement(blocks: &[Block]) -> Result<Option<(Similarity<f32>, Vec<Block>
     }))
 }
 
-/// How many tries find four good blocks when `good` of `all` are.
 fn tries_for(good: usize, all: usize) -> u32 {
     let share = (good as f64 / all as f64).max(0.5);
     (MISSED.ln() / (1.0 - share.powf(4.0)).ln()).ceil() as u32
 }
 
-/// The blocks that follow `movement`, and the squared error of all, limited for the others.
 fn followers(blocks: &[Block], movement: &Similarity<f32>) -> (Vec<Block>, f32) {
     let Similarity { a, b, x, y } = *movement;
-    // The original takes four blocks at a time with vector instructions, which round very
-    // small numbers to zero, and adds in another order for the rest.
+    // The original adds in fours, with vector instructions that round very small numbers to zero.
     let in_fours = blocks.len() / 4 * 4;
     let mut cost = 0.0;
     let mut following = Vec::new();
@@ -291,8 +271,7 @@ fn flush(v: f32) -> f32 {
     }
 }
 
-/// The table of the warp unit (ICA) for a transform. Only the first 8 words are used, one for
-/// each coefficient: a mantissa of 16 bits and an exponent of 6.
+/// For the warp unit (ICA). Each coefficient has a mantissa of 16 bits and an exponent of 6.
 pub fn ica2_lut(transform: &[f64; 9], picture: Picture) -> Result<[u32; 72]> {
     let t = transform.map(|v| v as f32);
     require(t.iter().all(|v| v.is_finite()), "the transform is not finite")?;
@@ -381,7 +360,6 @@ mod tests {
         });
     }
 
-    /// Every block moved by (`dx`, `dy`) sixteenths.
     fn shifted(dx: i16, dy: i16) -> Vec<u8> {
         [dx, dy, 30].map(i16::to_le_bytes).as_flattened().repeat(30 * 34)
     }
@@ -395,7 +373,6 @@ mod tests {
         for (got, expected) in moved.transform.iter().zip([1.0, 0.0, 8.0, 0.0, 1.0, -4.0, 0.0, 0.0, 1.0]) {
             assert!((got - expected).abs() < 0.01, "{:?}", moved.transform);
         }
-        // 126 columns, which end in the middle of the last block of 12.
         let whole =
             motion.step(Some(&[32, 0, 30].map(i16::to_le_bytes).as_flattened().repeat(11 * 9)), 3, (2016, 1136));
         assert_eq!(whole.unwrap().confidence, 256);

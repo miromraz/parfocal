@@ -1,6 +1,6 @@
 use super::{Refused, Result};
 
-/// Tuning as a tree of lists and named members, read from the file that the exporter writes.
+/// Tuning as a tree of lists and named members.
 ///
 /// Each node starts with a type byte: `f` f64, `i` i64, `s` u32 length and text, `l` u32
 /// count and nodes, `d` u32 count and pairs of text and node, `n` nothing.
@@ -47,7 +47,6 @@ impl Tree {
         self.member(name).ok_or_else(|| Refused(format!("the tuning lacks {name}")))
     }
 
-    /// The nodes of a list, none for anything else.
     pub fn items(&self) -> &[Self] {
         match self {
             Self::List(items) => items,

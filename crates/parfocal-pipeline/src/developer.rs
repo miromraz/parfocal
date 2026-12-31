@@ -1,6 +1,4 @@
-//! Photos from raw frames that the caller has: from a stream for photos, or from beside a
-//! preview or a recording. The processors take jobs of several programs in turn, so this runs
-//! beside a stream.
+//! Photos from raw frames that the caller has, beside a stream.
 
 use crate::{
     choice::Plan,
@@ -25,34 +23,29 @@ use std::{
     time::Duration,
 };
 
-/// How to make a photo.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
-    /// From the last of the raw frames.
     Single,
-    /// From 3 to 5 raw frames with the same exposure, which has less noise. The first of them
-    /// decides what the photo shows, or the last one if they are from before the shutter.
+    /// From 3 to 5 raw frames with the same exposure. The first decides what the photo shows,
+    /// or the last one if they are from before the shutter.
     Merged,
-    /// High dynamic range, from pictures with several exposures.
     Hdr,
-    /// The same with another library, for dark scenes.
+    /// `Hdr` with another library, for dark scenes.
     LowLightHdr,
-    /// From 6 to 12 raw frames with the same exposure, for the night.
     Night,
 }
 
-/// The longest time for a job, which takes 0.1 s. The driver itself gives up earlier.
+/// A job takes 0.1 s, and the driver itself gives up earlier.
 const PATIENCE: Duration = Duration::from_secs(3);
 /// Free memory that merging needs, in kB. Its buffers take about half of it.
 const MEMORY: u64 = 380_000;
-/// The same for the manufacturer's libraries, which do not say what they need: for high
-/// dynamic range, and for the night with this for each frame. Their peaks were measured on a PC.
+/// The same for the manufacturer's libraries, the night's with this for each frame. Their peaks
+/// were measured on a PC.
 const HDR_MEMORY: u64 = 580_000;
 const NIGHT_MEMORY: (u64, u64) = (450_000, 34_000);
 /// The library for the night never ends with fewer than 5 frames.
 const NIGHT_FRAMES: std::ops::RangeInclusive<usize> = 6..=12;
 
-/// Node for the jobs that mix two pictures.
 const MERGER: &str = "qcom-icp-ipe-mfnr";
 const fn code(name: &[u8; 4]) -> FourCc {
     FourCc(u32::from_le_bytes(*name))
@@ -65,45 +58,34 @@ const AVERAGE: FourCc = code(b"QMAV");
 const QUARTER: FourCc = code(b"QMD4");
 /// The same with a sixteenth and a 64th of the width.
 const SMALLER: FourCc = code(b"QMDS");
-/// All sizes of the average, then those of a new frame.
 const PAIR: FourCc = code(b"QMPA");
-/// The finished average.
 const MERGED: FourCc = code(b"QMMG");
 
 pub struct Developer {
     tree: Tree,
     merged: Option<Tree>,
-    /// Straightens the lines that the lens bends.
     lens: Option<Lens>,
     raw: PixelFormat,
-    /// So many lines of the sensor are missing above the raw frames, and below them.
     missing: usize,
     picture: Picture,
     format: PixelFormat,
-    /// How many times wider the photos are than the raw frames.
     scale: u32,
-    /// Left, top, width and height of faces, as fractions of the photo. High dynamic range gets
-    /// light for them.
+    /// Left, top, width and height as fractions of the photo. High dynamic range gets light for them.
     pub faces: Vec<[f64; 4]>,
 }
 
-/// A finished photo, and what became of the plan for it.
 pub struct Made {
     pub picture: DmaBuf,
     pub kind: Kind,
-    /// Raw frames in it.
     pub frames: usize,
 }
 
-/// A raw frame and how it was taken.
 #[derive(Clone, Copy)]
 struct Raw<'a> {
     buffer: &'a DmaBuf,
     shot: Shot,
     exposure_ns: f64,
-    /// Of the sensor.
     gain: f32,
-    /// Gains to use instead of the tuning's lens shading.
     shading: Option<&'a [f32]>,
 }
 
@@ -116,22 +98,17 @@ impl Raw<'_> {
     }
 }
 
-/// Whether the light is enough for a raw frame with all pixels of a sensor that has four of
-/// them for each colour filter. The original takes a normal photo in less light and enlarges
-/// it. `tuning` is the content of `NAME-photo-full.tree`.
+/// For a sensor with four pixels per colour filter. `tuning` is `NAME-photo-full.tree`.
 pub fn enough_light(tuning: &[u8], settings: &IspSettings) -> Result<bool> {
     let tree = Tree::parse(tuning)?;
     let limit = |name: &str| tree.member(name).map(Tree::number).transpose();
     let shot = shot(settings);
-    // The gains that `shot` moved into the white balance count, too.
     let gain = shot.gain * f64::from(settings.digital_gain);
     Ok(limit("below_lux")?.is_none_or(|v| shot.lux < v) && limit("below_gain")?.is_none_or(|v| gain < v))
 }
 
 impl Developer {
-    /// `tuning` is the content of `NAME-photo.tree`, and `merged` that of
-    /// `NAME-photo-merged.tree`, without which all photos are single ones. `raw` describes the
-    /// frames. Returns the format of the photos, too.
+    /// `tuning` is `NAME-photo.tree`, and `merged` is `NAME-photo-merged.tree`.
     pub fn open(tuning: &[u8], merged: Option<&[u8]>, raw: PixelFormat) -> Result<(Self, PixelFormat)> {
         let tree = Tree::parse(tuning)?;
         let merged = merged.map(Tree::parse).transpose()?;
@@ -149,40 +126,32 @@ impl Developer {
         Ok((developer, format))
     }
 
-    /// Make photos of twice the width and height from now on. Returns their format.
     pub fn enlarge(&mut self) -> Result<PixelFormat> {
         (.., self.format) = processors(self.raw, 2)?;
         self.scale = 2;
         Ok(self.photo())
     }
 
-    /// The format of the photos, without the missing lines.
     fn photo(&self) -> PixelFormat {
         let height = self.format.height - 2 * self.scale * self.missing as u32;
         PixelFormat { height, size: self.format.stride * height * 3 / 2, ..self.format }
     }
 
-    /// The tuning's lens shading for a photo with these settings. Others can come back in
-    /// [`IspSettings::shading_gains`].
+    /// Other gains can come back in [`IspSettings::shading_gains`].
     pub fn shading_mesh(&self, settings: &IspSettings) -> Result<ShadingMesh> {
         Ok(shading_mesh(&self.tree, &shot(settings))?)
     }
 
-    /// Of the picture that the lens shading is for, with the missing ones.
     pub fn lines(&self) -> u32 {
         self.raw.height
     }
 
-    /// Make a photo from raw frames in the order of `plan`, each with the settings that it was
-    /// taken with. If anything fails, the photo is made from fewer of them. The result and the
-    /// log say so.
-    /// This blocks until the photo is finished. All other memory is free again then.
+    /// If anything fails, the photo is made from fewer frames. Blocks until it is finished.
     pub fn make(&mut self, frames: &[(&DmaBuf, IspSettings)], plan: &Plan) -> Result<Made> {
         if self.missing == 0 {
             return self.straight(frames, plan);
         }
         let (stride, lines) = (self.raw.stride as usize, self.raw.height as usize - 2 * self.missing);
-        // The buffer can be longer than the frame.
         let taller = frames.iter().map(|(raw, _)| change(raw, |all| pad(&all[..stride * lines], stride, self.missing)));
         let taller = taller.collect::<Result<Vec<_>>>()?;
         let frames: Vec<_> = taller.iter().zip(frames).map(|(raw, (_, settings))| (raw, *settings)).collect();
@@ -192,7 +161,6 @@ impl Developer {
         Ok(Made { picture: change(&made.picture, |all| cut(all, stride, height, missing))?, ..made })
     }
 
-    /// The same with all lines of the sensor.
     fn straight(&self, frames: &[(&DmaBuf, IspSettings)], plan: &Plan) -> Result<Made> {
         let made = self.develop(frames, plan)?;
         let Some(lens) = &self.lens else { return Ok(made) };
@@ -257,20 +225,17 @@ impl Developer {
         self.merged.as_ref().ok_or_else(|| Error::Unsupported("no tuning for merged photos".into()))
     }
 
-    /// What the libraries want to know about the first frame.
     fn light(&self, raw: &Raw) -> Result<Light> {
         let helper = self.tuning()?.get("helper")?;
         Ok(Light {
             camera: helper.get("camera")?.number()? as u32,
             seconds: (raw.exposure_ns / 1e9) as f32,
             iso: raw.gain * helper.get("iso")?.number()? as f32,
-            // Without the digital gain, which is the same for all colours.
             white_balance: [0, 2].map(|i| (raw.shot.white_balance[i] / raw.shot.white_balance[1]) as f32),
             lux: raw.shot.lux as u32,
         })
     }
 
-    /// Merge the raw frames, and make a single photo of the result.
     fn night(&self, raws: &[Raw]) -> Result<Made> {
         let light = self.light(&raws[0])?;
         let room = available().saturating_sub(NIGHT_MEMORY.0) / NIGHT_MEMORY.1;
@@ -289,7 +254,6 @@ impl Developer {
         Ok(Made { picture, kind: Kind::Night, frames: count })
     }
 
-    /// Make a picture for each exposure, one of them from several frames, and merge those.
     fn hdr(&self, raws: &[Raw], plan: &Plan) -> Result<Made> {
         let mut groups = vec![&raws[..0]; plan.pictures.len()];
         let mut rest = raws;
@@ -297,7 +261,6 @@ impl Developer {
             let missing = || Error::Unsupported("there are too few frames".into());
             (groups[i], rest) = rest.split_at_checked(plan.pictures[i].1).ok_or_else(missing)?;
         }
-        // Without the others this is a good photo already.
         let main = groups.iter().position(|group| group.len() > 1);
         let main = main.ok_or_else(|| Error::Unsupported("a plan without equal frames".into()))?;
         let merged = self.merge(groups[main])?;
@@ -320,7 +283,6 @@ impl Developer {
         let first = &groups[0][0];
         let mut pictures = vec![];
         for group in groups {
-            // The scene is as dark as before, however long the exposure is.
             let shot = Shot { lux: first.shot.lux, ..group[0].shot };
             pictures.push(if group.len() > 1 { None } else { Some(self.single(&Raw { shot, ..group[0] })?) });
         }
@@ -339,7 +301,6 @@ impl Developer {
         Ok(photo)
     }
 
-    /// A raw frame, with the bytes that count.
     fn whole<'a>(&self, raw: &'a DmaBuf) -> (&'a DmaBuf, u32) {
         (raw, self.raw.stride * self.raw.height)
     }
@@ -356,7 +317,6 @@ impl Developer {
         let mut helper = Helper::connect()?;
         let small = merged::registration(picture);
         let raws: Vec<_> = frames.iter().map(|raw| raw.buffer).collect();
-        // Each frame has its own settings, and the merged picture gets those of the last one.
         let (first, last) = (&frames[0].shot, &frames[frames.len() - 1].shot);
         let settings = |job: Job| {
             Ok(match job {
@@ -370,7 +330,6 @@ impl Developer {
         self.jobs(&raws, settings, |first, next| helper.align([first, next], small))
     }
 
-    /// Merge the frames. The first one decides what the photo shows.
     fn jobs(
         &self,
         raws: &[&DmaBuf],
@@ -380,7 +339,6 @@ impl Developer {
         let size = (self.raw.width, self.raw.height);
         let large = (self.scale * size.0, self.scale * size.1);
         let step = |node, name, input, output| Step::open(node, name, (size, input), (size, output));
-        // The node that only newer drivers have goes first.
         let (mut prefilter, pyramid, average) = step(MERGER, "prefilter", PYRAMID, AVERAGE)?;
         let (mut shrink, quarter, smaller) = step(MERGER, "shrink", QUARTER, SMALLER)?;
         let (mut mix, pair, mixed) = step(MERGER, "mix", PAIR, AVERAGE)?;
@@ -389,7 +347,6 @@ impl Developer {
         let (mut clean, to_clean, cleaned) = step(DEVELOPER, "clean", MERGED, PYRAMID)?;
         let (mut finish, to_finish, photo) = Step::open(FINISHER, "finish", (size, PYRAMID), (large, NV12))?;
 
-        // What one job writes, the next has to read the same way.
         let small = merged::registration(self.picture);
         let fits = raw == [self.raw.stride * self.raw.height]
             && compared == [&pyramid[..], &[small.0 * small.1 * 3 / 2]].concat()
@@ -403,9 +360,7 @@ impl Developer {
         }
 
         let pyramid = allocate(&pyramid)?;
-        // Of the first frame and of the one that is added.
         let small_copies = allocate(&[compared[4]; 2])?;
-        // Each step reads one of them and writes the other.
         let averages = [allocate(&average)?, allocate(&average)?];
         let (smaller, merged, photo) = (allocate(&smaller)?, allocate(&merged)?, allocate(&photo)?);
         let developed = |copy: usize| [parts(&pyramid), parts(&small_copies[copy..=copy])].concat();
@@ -414,7 +369,6 @@ impl Developer {
         prefilter.run(&settings(Job::Prefilter)?, &parts(&pyramid), &parts(&averages[0]))?;
         for (i, raw) in raws.iter().enumerate().skip(1) {
             let (old, new) = (&averages[(i - 1) % 2], &averages[i % 2]);
-            // These two do not depend on each other, and different processors do them.
             shrink.start(&vec![], &parts(&old[1..]), &parts(&smaller))?;
             develop.run(&settings(Job::Develop(i))?, &[self.whole(raw)], &developed(1))?;
             shrink.wait()?;
@@ -433,8 +387,7 @@ impl Developer {
     }
 }
 
-/// What needs settings in a merged photo. The numbers are those of the frames, and the matrix
-/// says where one shows a point of the first.
+/// The numbers are those of the frames, and the matrix says where one shows a point of the first.
 #[derive(Debug, Clone, Copy)]
 enum Job {
     Develop(usize),
@@ -444,7 +397,6 @@ enum Job {
     Finish,
 }
 
-/// New memory with what `work` makes of this.
 fn change(from: &DmaBuf, work: impl FnOnce(&[u8]) -> Vec<u8>) -> Result<DmaBuf> {
     // SAFETY: the callers have finished frames, and nobody else knows the new memory.
     unsafe {
@@ -455,26 +407,23 @@ fn change(from: &DmaBuf, work: impl FnOnce(&[u8]) -> Vec<u8>) -> Result<DmaBuf> 
     }
 }
 
-/// Repeat the first and the last two lines, which have all colours of a raw frame, `missing` times.
+/// Repeat the first and the last two lines, which have all colours of a raw frame.
 fn pad(raw: &[u8], stride: usize, missing: usize) -> Vec<u8> {
     [raw[..2 * stride].repeat(missing / 2), raw.to_vec(), raw[raw.len() - 2 * stride..].repeat(missing / 2)].concat()
 }
 
-/// Leave out the first and last `missing` lines of an NV12 picture.
 fn cut(picture: &[u8], stride: usize, height: usize, missing: usize) -> Vec<u8> {
     let (luma, chroma) = picture.split_at(stride * height);
     let part = |plane: &[u8], height, missing| plane[stride * missing..stride * (height - missing)].to_vec();
     [part(luma, height, missing), part(chroma, height / 2, missing / 2)].concat()
 }
 
-/// Memory that programs can still get, in kB. Unknown is none.
 fn available() -> u64 {
     let info = fs::read_to_string("/proc/meminfo").unwrap_or_default();
     let line = info.lines().find_map(|line| line.strip_prefix("MemAvailable:"));
     line.and_then(|v| v.trim().trim_end_matches(" kB").parse().ok()).unwrap_or(0)
 }
 
-/// Memory with the bytes that count of it.
 type Memory = Vec<(DmaBuf, u32)>;
 
 fn allocate(sizes: &[u32]) -> Result<Memory> {
@@ -490,7 +439,6 @@ fn only(memory: Memory) -> Result<DmaBuf> {
     photo.ok_or_else(|| Error::Unsupported("a photo without a memory plane".into()))
 }
 
-/// A processor that does one kind of job.
 struct Step {
     converter: Converter,
     name: &'static str,
@@ -502,7 +450,6 @@ impl Step {
         Ok(Self { converter, name })
     }
 
-    /// Returns the bytes of each memory plane of the input and of the output, too.
     fn open(
         node: &str,
         name: &'static str,
@@ -519,7 +466,6 @@ impl Step {
         Ok((Self::new(converter, name)?, input, output))
     }
 
-    /// Do a job and wait for its end.
     fn run(&mut self, controls: &Controls, from: &[(&DmaBuf, u32)], to: &[(&DmaBuf, u32)]) -> Result<()> {
         self.start(controls, from, to)?;
         self.wait()
@@ -540,7 +486,6 @@ impl Step {
             if let Some(good) = self.converter.finish()? {
                 return check(good, self.name);
             }
-            // A signal can end the wait early.
             if ready == 0 {
                 return Err(Error::Unsupported(format!("{} does not finish", self.name)));
             }
@@ -560,9 +505,7 @@ mod tests {
         assert_eq!(cut(&picture, 2, 8, 2), [4, 5, 6, 7, 8, 9, 10, 11, 18, 19, 20, 21]);
     }
 
-    /// The original's raw frames through our settings, for the check in `replay.sh` of the
-    /// private tools. The lens shading is the recorded one, because the original changes it
-    /// from frame to frame, by statistics that the recording lacks.
+    /// The original's raw frames through our settings, for `replay.sh` of the private tools.
     #[test]
     #[ignore = "needs a phone with the photo processors of Titan 170, and a recorded photo"]
     fn develops_a_recorded_photo() {

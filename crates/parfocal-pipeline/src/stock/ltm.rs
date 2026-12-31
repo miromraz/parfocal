@@ -1,20 +1,16 @@
-//! Local tone mapping: brightens the dark parts of the picture and keeps detail in the bright
-//! ones. This calculates its curves for the light of the scene.
+//! Local tone mapping: brightens the dark parts and keeps detail in the bright ones.
 
 use super::colour::{exactly, round_i32};
 use super::maths::{blend, region_pair, require};
 use super::{Result, Tree};
 use std::ops::Range;
 
-/// Where the values of a region are.
 mod at {
     use std::ops::Range;
 
     /// A curve over the brightness, which the firmware calls LA.
     pub const ADAPTATION: Range<usize> = 0..65;
-    /// How much to brighten or darken for each brightness of the surroundings.
     pub const SCALE: Range<usize> = 65..130;
-    /// How much local contrast to add, for detail brighter and darker than its surroundings.
     pub const CONTRAST: [Range<usize>; 2] = [130..147, 147..164];
     pub const CONTRAST_MINIMUM: usize = 164;
     pub const STRENGTH: usize = 165;
@@ -27,9 +23,7 @@ mod at {
 }
 
 pub struct Tables {
-    /// For the table selectors 1 to 13.
     pub tables: [Vec<u32>; 13],
-    /// What the firmware gets.
     pub iq: [u32; 23],
 }
 
@@ -40,8 +34,7 @@ pub struct Ltm13 {
 }
 
 impl Ltm13 {
-    /// `gamma` are the 65 knots of the gamma curve that follows. `previous_lux` is the light
-    /// index of the last frame: the effect is weaker while the light changes.
+    /// `gamma` has 65 knots. `previous_lux`: the effect is weaker while the light changes.
     pub fn calculate(&mut self, entry: &Tree, gamma: &[f64], lux: f64, drc: f64, previous_lux: f64) -> Result<Tables> {
         let reserve = entry.get("reserve")?;
         let on = |switch| Ok(reserve.get(switch)?.number()? == 1.0);
@@ -85,7 +78,6 @@ impl Ltm13 {
         })
     }
 
-    /// The curve that undoes `gamma`, because the tone mapping works on linear light.
     fn inverse_gamma(&mut self, gamma: &[f64]) -> Result<[u32; 64]> {
         require(gamma.len() == 65, "LTM: the gamma curve needs 65 knots")?;
         require(gamma.iter().all(|v| (0.0..=1024.0).contains(v)), "LTM: a gamma knot is outside 0 to 1024")?;
@@ -103,8 +95,7 @@ impl Ltm13 {
     }
 }
 
-/// The values for this light. The regions are sorted by the DRC gain. Those with the same gain
-/// follow each other, one for each range of the light index, equally many for each gain.
+/// Sorted by the DRC gain, then by the light index, with equally many regions for each gain.
 fn select_region(regions: &[Tree], lux: f64, drc: f64) -> Result<[f32; at::COUNT]> {
     let interval = |region: &Tree, key| region.get("selection")?.get(key)?.numbers();
     let gains: Vec<_> = regions.iter().map(|r| interval(r, "drc_gain")).collect::<Result<_>>()?;
@@ -130,8 +121,7 @@ fn select_region(regions: &[Tree], lux: f64, drc: f64) -> Result<[f32; at::COUNT
     exactly(values.iter().map(|v| *v as f32).collect(), "LTM: a region is incomplete")
 }
 
-/// Scales the curves by how strong the effect has to be. `change` is how much the light
-/// changed since the last frame.
+/// `change` is how much the light changed since the last frame.
 fn apply_strength(region: &mut [f32; at::COUNT], change: f32) {
     let [start, end] = at::FADE.map(|i| region[i]);
     let change = change.min(end).max(start);
@@ -159,15 +149,13 @@ fn apply_strength(region: &mut [f32; at::COUNT], change: f32) {
     }
 }
 
-/// The table of weights, two in each word.
 fn weights(reserve: &Tree) -> Result<Vec<u32>> {
     let weights: [f64; 24] = exactly(reserve.get("wt")?.numbers()?, "LTM: the weight table has a wrong size")?;
     let word = |high: f64, low: f64| ((high as i32 as u32 & 0xffff) << 8) | (low as i32 as u32 & 0xffff);
     Ok(weights.chunks(4).flat_map(|w| [word(w[3], w[1]), word(w[2], w[0])]).collect())
 }
 
-/// Where a packed curve sets the sign bit by itself. Without it, values that do not fit lose
-/// their sign.
+/// Without a sign bit from `pack`, values that do not fit lose their sign.
 #[derive(Clone, Copy, PartialEq)]
 enum Sign {
     Base,
@@ -175,7 +163,6 @@ enum Sign {
     Both,
 }
 
-/// One word for each value but the last: the value and the step to the next one.
 fn pack(values: &[i32], bits: u32, sign: Sign) -> Vec<u32> {
     let mask = (1 << bits) - 1;
     let sign_bit = 1 << (bits - 1);
@@ -195,8 +182,7 @@ fn pack(values: &[i32], bits: u32, sign: Sign) -> Vec<u32> {
     values.windows(2).map(word).collect()
 }
 
-/// Looks for the first place where the curve comes closest to each of 65 levels, on the curve
-/// as the hardware interpolates it.
+/// The first place where the curve comes closest to each of 65 levels.
 fn invert(knots: &[i32; 64]) -> Vec<u32> {
     let curve: Vec<_> = knots.iter().map(|v| (v * 16).min(16380)).chain([16383]).collect();
     let samples: Vec<_> = pack(&curve, 14, Sign::Delta)

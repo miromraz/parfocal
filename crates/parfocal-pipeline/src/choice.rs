@@ -1,5 +1,4 @@
 //! Which photo the original camera app would take, decided for each frame of the viewfinder.
-//! A photo gets the decision of the last frame before it.
 
 use crate::{
     developer::Kind,
@@ -7,49 +6,37 @@ use crate::{
     Result,
 };
 
-/// What the user asked for.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Wish {
-    /// High dynamic range where the scene needs it, and several frames where it is dark.
     #[default]
     Automatic,
     HighDynamicRange,
-    /// Never high dynamic range.
     Plain,
     Night,
 }
 
-/// A frame of the viewfinder.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Scene {
-    /// See [`light_index`](parfocal_3a::light_index).
     pub lux: f32,
-    /// The gain that noise filters should count with.
     pub gain: f32,
-    /// How many times longer the shadows are exposed than the highlights.
     pub contrast: f32,
-    /// How many cells of a grid of 16 by 16 are brighter than 120 of 255, and their mean
-    /// brightness. `None` while the exposure changes: then the last decision about high
-    /// dynamic range stays.
+    /// See `Decision::bright`. `None` keeps the last decision about high dynamic range.
     pub bright: Option<(u32, u32)>,
-    /// 1 shows all that the camera sees.
     pub zoom: f32,
 }
 
 /// For each picture a brightness correction and the number of equal raw frames.
 type Pictures = Vec<(Option<f32>, usize)>;
 
-/// The raw frames that a photo needs.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Plan {
     pub kind: Kind,
-    /// Take the newest frames from before the shutter. Without it, take new ones.
+    /// Take the newest frames from before the shutter.
     pub before: bool,
     /// The scene has more range than one exposure, also when nobody wants more of them.
     pub wide: bool,
-    /// What the user corrected, in stops. The libraries want to know it for each picture, too.
     pub correction: f32,
-    /// The pictures to merge, in the order that the libraries expect.
+    /// In the order that the libraries expect.
     pub(crate) pictures: Pictures,
 }
 
@@ -58,14 +45,12 @@ impl Plan {
         Self::equal(Kind::Single, 1)
     }
 
-    /// Several raw frames with the same exposure.
     pub fn equal(kind: Kind, count: usize) -> Self {
         Self { kind, before: false, wide: false, correction: 0.0, pictures: vec![(None, count)] }
     }
 
-    /// How to expose each raw frame, in the order to take them. A number is a correction in
-    /// stops of the exposure for photos, with that of the user. `None` stands for the exposure
-    /// of the viewfinder. The time and gain for both come from the exposure control.
+    /// For each raw frame, in the order to take them: a correction in stops of the exposure for photos,
+    /// or `None` for the exposure of the viewfinder.
     pub fn exposures(&self) -> Vec<Option<f32>> {
         let frames = |i: usize| std::iter::repeat_n(self.stops(i), self.pictures[i].1);
         self.order().into_iter().flat_map(frames).collect()
@@ -75,8 +60,6 @@ impl Plan {
         self.pictures[picture].0.map(|stops| stops + self.correction)
     }
 
-    /// The numbers of the pictures in the order to take them: equal ones follow each other,
-    /// because the sensor needs some frames for each change.
     pub(crate) fn order(&self) -> Vec<usize> {
         let mut order: Vec<_> = (0..self.pictures.len()).collect();
         order.sort_by_key(|i| self.pictures[*i].0.unwrap_or(0.0) != 0.0);
@@ -84,12 +67,10 @@ impl Plan {
     }
 }
 
-/// Follows the viewfinder of one camera.
 #[derive(Debug)]
 pub struct Choice {
     frames: Vec<Row>,
     hdr: Vec<Row>,
-    /// Without looking at the scene.
     always_hdr: bool,
     night: Vec<Row>,
     /// Limits of the light, and for each range of it the contrast, and the number of bright
@@ -99,14 +80,11 @@ pub struct Choice {
     /// What the original calls the zoom when it shows all that the camera sees. It counts that
     /// of an ultra-wide camera from 0.5.
     whole: f32,
-    /// The scene has more range than one exposure.
     wide: bool,
-    /// The same without what the user asked for.
     seen_wide: bool,
     night_mode: bool,
 }
 
-/// A photo type for a range of the light, or of the gain, and of the zoom in hundredths.
 #[derive(Debug)]
 struct Row {
     by_gain: bool,
@@ -116,7 +94,6 @@ struct Row {
 }
 
 impl Choice {
-    /// `merged` is the content of `NAME-photo-merged.tree`.
     pub fn new(merged: &[u8]) -> Result<Self> {
         let tree = Tree::parse(merged)?;
         let tree = tree.get("choice")?;
@@ -148,8 +125,6 @@ impl Choice {
         })
     }
 
-    /// The photo that the original would take after this frame. The same frame again with
-    /// another wish does no harm.
     pub fn frame(&mut self, scene: &Scene, wish: Wish) -> Plan {
         let scene = Scene { zoom: scene.zoom * self.whole, ..*scene };
         let kind = self.kind(&scene, wish).unwrap_or(0);
@@ -158,7 +133,7 @@ impl Choice {
 }
 
 impl Choice {
-    /// Its number in the original: what it is, times 16, and the number of raw frames.
+    /// The original's number: what it is, times 16, and the number of raw frames.
     fn kind(&mut self, scene: &Scene, wish: Wish) -> Option<u32> {
         let night_mode = wish == Wish::Night;
         if night_mode != self.night_mode {
@@ -186,7 +161,6 @@ impl Choice {
         let limits = self.limits.iter().find(|row| scene.lux < row[0]).unwrap_or(&self.limits[self.limits.len() - 1]);
         let [_, contrast, at_120, at_150] = *limits;
         let mut cells = (at_120 + (mean as f32 - 120.0) * ((at_150 - at_120) / 30.0)).max(5.0);
-        // Not back and forth at the limit.
         if !self.wide {
             cells += 5.0;
         }
@@ -197,8 +171,7 @@ impl Choice {
         let equal = |kind: u32| {
             let count = (kind & 15) as usize;
             match kind >> 4 {
-                // The original asks for new frames with the exposure of a photo, which can be longer than that of the
-                // viewfinder and then needs less gain.
+                // The original asks for new frames, which can have a longer exposure.
                 5 => Plan { pictures: vec![(Some(0.0), count)], ..Plan::equal(Kind::Merged, count) },
                 8 => Plan { before: true, ..Plan::equal(Kind::Merged, count) },
                 11 => Plan::equal(Kind::Night, count),
@@ -210,8 +183,7 @@ impl Choice {
             10 => Kind::LowLightHdr,
             _ => return equal(kind),
         };
-        // ponytail: the front camera in the dark has no list, so it merges equal frames. The
-        // original has one, but nobody has seen how it takes the pictures.
+        // The original has a list for the front camera in the dark, but nobody has seen how it is used.
         match self.pictures.iter().find(|(k, _)| *k == kind) {
             Some((_, pictures)) => Plan { pictures: pictures.clone(), ..Plan::equal(hdr, 0) },
             None => equal(find(&self.frames, scene).unwrap_or(0)),
@@ -279,7 +251,6 @@ mod tests {
         assert_eq!(plan(400.0, 1.0, Wish::Automatic), Plan { before: true, ..Plan::equal(Kind::Merged, 5) });
         assert_eq!(plan(400.0, 1.0, Wish::Night), Plan::equal(Kind::Night, 12));
         assert_eq!(plan(200.0, 1.0, Wish::Night), Plan::single());
-        // There is no list for high dynamic range in this light.
         assert_eq!(plan(400.0, 1.0, Wish::HighDynamicRange).kind, Kind::Merged);
         let hdr = plan(200.0, 1.0, Wish::HighDynamicRange);
         assert_eq!((hdr.kind, hdr.order()), (Kind::Hdr, vec![0, 2, 1]));
@@ -308,7 +279,6 @@ mod tests {
             |contrast, bright, wish| choice.frame(&Scene { contrast, bright, ..scene }, wish).kind == Kind::Hdr;
         assert!(!hdr(1.0, Some((65, 120)), Wish::Automatic));
         assert!(hdr(1.0, Some((66, 120)), Wish::Automatic));
-        // It stays until there are clearly fewer, and while nobody knows.
         assert!(hdr(1.0, Some((61, 120)), Wish::Automatic) && hdr(1.0, None, Wish::Automatic));
         assert!(!hdr(1.0, Some((60, 120)), Wish::Automatic));
         assert!(hdr(1.0, Some((26, 150)), Wish::Automatic));
@@ -320,8 +290,7 @@ mod tests {
         assert!(!hdr(1.5, Some((0, 0)), Wish::Automatic) && hdr(1.6, Some((0, 0)), Wish::Automatic));
     }
 
-    /// The lines are written by `choice_check.py` of the private tools: the light, the wish and
-    /// the number of the photo type that the original chose.
+    /// Written by `choice_check.py` of the private tools: light, wish and number of the photo type.
     #[test]
     #[ignore = "needs the tuning, and decisions of the original"]
     fn chooses_like_the_original() {

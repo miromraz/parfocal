@@ -6,7 +6,6 @@ pub fn require(ok: bool, what: &str) -> Result<()> {
     ok.then_some(()).ok_or_else(|| Refused(what.into()))
 }
 
-/// Two neighbouring regions and the share of the second one.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Pair {
     pub a: usize,
@@ -14,8 +13,7 @@ pub struct Pair {
     pub ratio: f32,
 }
 
-/// Each region is valid from the first to the second number of its interval. Between two
-/// regions both count.
+/// A region is valid from the first to the second number. In between, both neighbours count.
 pub fn region_pair(regions: &[impl AsRef<[f64]>], trigger: f64) -> Result<Pair> {
     let value = trigger as f32;
     require(value.is_finite(), "a trigger is not a number")?;
@@ -36,7 +34,6 @@ pub fn region_pair(regions: &[impl AsRef<[f64]>], trigger: f64) -> Result<Pair> 
     Err(Refused("the tuning has no regions".into()))
 }
 
-/// The same for rows that have their interval in the member `key`.
 pub fn pair_of(rows: &Tree, key: &str, trigger: f64) -> Result<Pair> {
     let intervals: Vec<_> = rows.items().iter().map(|row| row.get(key)?.numbers()).collect::<Result<_>>()?;
     region_pair(&intervals, trigger)
@@ -63,7 +60,6 @@ pub fn blend(a: &[f64], b: &[f64], ratio: f32) -> Result<Vec<f64>> {
     Ok(mixed.collect())
 }
 
-/// The values `v` of `rows`, mixed for one trigger.
 pub fn blend_rows(rows: &Tree, key: &str, trigger: f64) -> Result<Vec<f64>> {
     let pair = pair_of(rows, key, trigger)?;
     let values = |row: usize| rows.item(row)?.get("v")?.numbers();

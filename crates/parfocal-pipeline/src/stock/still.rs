@@ -8,10 +8,8 @@ use super::{
     Picture, Refused, Result, Shot, Tree,
 };
 
-/// The original varies the noise that it adds with the number of the request. The photos of
-/// Samsung's app always have the same.
+/// The original varies the noise with the number of the request. Samsung's photos have this one.
 const REQUEST: u32 = 1;
-/// In `STAGES`.
 const TF_STAGE: u32 = 1 << 7;
 
 /// `picture` is the processor's input: all four sizes, or only the full one for the Pixel 4a.
@@ -24,8 +22,7 @@ fn still_of(tree: &Tree, shot: &Shot, picture: Picture, request: u32) -> Result<
     let tree = tree.get("still")?;
     let Shot { gain, lux, contrast, .. } = *shot;
 
-    // There is no frame to compare with, so this filter only mixes the full size with its
-    // denoised copy.
+    // Nothing to compare with, so this only mixes the full size with its denoised copy.
     let job = TfJob { photo: true, ..TfJob::default() };
     let full_size = Picture { passes: 1, ..picture };
     let time = tf10(tree.get("tf10")?, gain, lux, contrast, 256, false, full_size, job)?;
@@ -41,18 +38,15 @@ fn still_of(tree: &Tree, shot: &Shot, picture: Picture, request: u32) -> Result<
         controls.retain(|(id, _)| ![TF_PARAMS, TF_REGS, TF_REFINEMENT].contains(id));
         stages &= !TF_STAGE;
     }
-    // The switches come last, when everything that they turn on is there.
     controls.push((STAGES, bytes(&[stages])));
     Ok(controls)
 }
 
-/// Fine grain: how much for each brightness of Y, Cb and Cr, then the switches for the noise
-/// that hides steps (colour, brightness), the strength, and three seeds.
+/// 32 values each for Y, Cb and Cr, then switches (colour, brightness), strength, three seeds.
 pub(super) fn grain(tuning: &Tree, gain: f64, request: u32) -> Result<Vec<u8>> {
     const VALUES: usize = 1 + 3 * 32;
     let mut values = vec![];
-    // The end of the last region that starts at a lower gain. Unlike elsewhere, the original
-    // mixes these in `f64`.
+    // The end of the last region that starts at a lower gain. The original mixes these in `f64`.
     let mut before = None;
     for region in tuning.get("regions")?.items() {
         let next = region.get("v")?.numbers()?;
@@ -81,8 +75,7 @@ pub(super) fn grain(tuning: &Tree, gain: f64, request: u32) -> Result<Vec<u8>> {
     Ok(bytes(&[tables, &pair("dither")?, &[*strength, request], &pair("seeds")?].concat()))
 }
 
-/// How the processor reads its input: no margin, 8 bits, and the weights of the Catmull-Rom
-/// filter between two pixels, in 1/4096 for each 1/32 of the way.
+/// No margin, 8 bits, and the Catmull-Rom weights in 1/4096 for each 1/32 of a pixel.
 pub(super) fn input_filter() -> Vec<u32> {
     const OUTER: fn(f64) -> f64 = |t| -0.5 * t.powi(3) + t.powi(2) - 0.5 * t;
     const NEAR: fn(f64) -> f64 = |t| 1.5 * t.powi(3) - 2.5 * t.powi(2) + 1.0;
@@ -90,7 +83,6 @@ pub(super) fn input_filter() -> Vec<u32> {
     let weights = |weight: fn(f64) -> f64, first: f64| -> [i32; 16] {
         std::array::from_fn(|i| ((if i == 0 { first } else { weight(i as f64 / 32.0) }) * 4096.0).round() as i32)
     };
-    // The first place of two rows has the weight for half way instead.
     let rows = [weights(OUTER, 0.0), weights(NEAR, NEAR(0.5)), weights(FAR, OUTER(0.5))];
     let words = rows.as_flattened().chunks_exact(2).map(|two| (two[0] as u32 & 0xffff) | ((two[1] as u32) << 16));
     [0, 1, 0, 512, 512, 1].into_iter().chain(words).collect()
@@ -160,7 +152,6 @@ mod tests {
         });
     }
 
-    /// What a photo with flash has different here.
     #[test]
     #[ignore = "needs recordings, see the module stock"]
     fn flash_matches_the_original() {
@@ -230,7 +221,6 @@ mod tests {
         let words = input_filter();
         let weight = |i: usize| (words[6 + i / 2] >> (16 * (i % 2))) as u16 as i16;
         assert_eq!((words.len(), weight(0), weight(16), weight(32)), (30, 0, 2304, -256));
-        // A quarter of the way; the fourth weight is the first one from the other side.
         let far_side = (4096.0 * (-0.5 * 0.75f64.powi(3) + 0.75f64.powi(2) - 0.375)) as i16;
         assert_eq!(weight(8) + weight(24) + weight(40) + far_side, 4096);
     }

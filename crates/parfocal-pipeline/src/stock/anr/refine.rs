@@ -1,5 +1,4 @@
-//! Removes what the main filter leaves: single wrong pixels, ragged edges, and hard transitions
-//! between flat areas and edges.
+//! Removes what the main filter leaves: single wrong pixels, ragged edges, hard transitions.
 
 use super::tuning::*;
 use super::{field, pack, scale, scale_rounded, On, Registers};
@@ -64,7 +63,6 @@ pub fn refine(c: &Words, first: bool, w: &mut Registers) {
     }
 }
 
-/// When a pixel is an outlier, and what happens to it.
 struct Peak {
     /// Certainly one: activity around it, and distance from the average.
     hard: [u32; 2],
@@ -90,7 +88,6 @@ impl Peak {
         }
     }
 
-    /// Whether any pixel can be one.
     fn wanted(&self) -> bool {
         self.extreme != 255
             || self.hard[0] != 0 && self.hard[1] != 255
@@ -142,7 +139,6 @@ fn chroma_peaks(peak: &Peak, w: &mut Registers) {
     w[21] = field(peak.flat_activity, 0, 8) | field(peak.flat_activity, 8, 8);
 }
 
-/// Flat neighbours in the next smaller size make a pixel flat too.
 fn luma_neighbours(c: &Words, w: &mut Registers) {
     let (along, across) = (c[LUMA_NEIGHBOUR_ALONG], c[LUMA_NEIGHBOUR_ACROSS]);
     w[4] |= field(!along, 0, 1) | field(across, 1, 1) | field(c[LUMA_NEIGHBOUR_FLAT], 2, 3) | 0x120;
@@ -176,20 +172,16 @@ fn chroma_edges(c: &Words) -> u32 {
     near | field(agree, 14, 2) | (further << 17)
 }
 
-/// What a pixel needs to become flat: this many neighbours that are edges, and that are flat.
 #[derive(Clone, Copy)]
 struct Votes {
     edges: u32,
     others: u32,
-    /// From which value on a neighbour is flat.
     flat: u32,
     flats: u32,
 }
 
-/// For each flatness that the pixel can have, from 0 (an edge) up. `rule` has the smallest flat
-/// value, from and to which flatness the rule is for, the share of the neighbours that have to
-/// agree, and the share of those that have to be flat. A count of one more than there are
-/// neighbours switches a level off.
+/// `rule`: smallest flat value, range of flatness, shares of the neighbours that have to agree and
+/// that have to be flat. `all + 1` switches a level off.
 fn votes<const LEVELS: usize>(all: u32, rule: &[u32], wanted: bool) -> [Votes; LEVELS] {
     let never = all + 1;
     if !wanted {

@@ -5,23 +5,18 @@ use super::{Picture, Refused, Result, Tree};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TfKind {
-    /// Each frame is mixed with the result of the one before.
     Video,
     /// First step of a photo from several frames: only looks for what moved.
     #[allow(dead_code, reason = "photos do not run through the second processor yet")]
     Prefilter,
-    /// Later steps of such a photo: add one more frame.
     Temporal,
 }
 
-/// A frame of a stream, or a job of a photo merged from several frames.
 #[derive(Debug, Clone, Copy)]
 pub struct TfJob {
     pub kind: TfKind,
     pub photo: bool,
-    /// Counts from 0 within the photo.
     pub frame: u32,
-    /// How many frames the photo has.
     pub frames: u32,
     /// For which sizes the spatial noise filter runs. The firmware needs both for a size.
     pub anr: [bool; 4],
@@ -33,11 +28,8 @@ impl Default for TfJob {
     }
 }
 
-/// Sizes that the picture does not use are off.
 pub struct Tf10 {
-    /// For each size from 1/1 to 1/64.
     pub regs: [[u32; REGISTERS]; 4],
-    /// The same settings as the firmware takes them, 86 words for each size.
     pub iq: [u32; 4 * WORDS],
     /// How the firmware refines the motion: nine words for each size from 1/4, then a 1.
     pub refinement: [u32; 28],
@@ -87,13 +79,11 @@ pub fn tf10(
     Ok(out)
 }
 
-/// The numbers of the tuning for one size, in the order that `Settings::new` reads.
 const VALUES: usize = 280;
 
 /// Modes and counts among them. Halfway between two is no mode, so the nearer one counts.
 const NEAREST: [std::ops::Range<usize>; 5] = [125..128, 244..248, 250..255, 257..258, 259..260];
 
-/// The values of each of the four sizes, for the measured light.
 fn select(entry: &Tree, gain: f64, lux: f64, drc: f64) -> Result<Vec<Vec<f64>>> {
     let regions = entry.get("regions")?.items();
     let (key, exposure) = match entry.get("aec_exp_control")? {
@@ -126,8 +116,7 @@ fn select(entry: &Tree, gain: f64, lux: f64, drc: f64) -> Result<Vec<Vec<f64>>> 
     blend_all(&for_exposure(starts[pair.a], true)?, &for_exposure(starts[pair.b], true)?, pair.ratio)
 }
 
-/// The tuning can also depend on the lens, the scale and the colour temperature. The known
-/// ones do not, and this does not choose by them.
+/// The known tunings do not depend on the lens, the scale and the colour temperature.
 fn only_light_differs(regions: &[Tree]) -> Result<()> {
     let selection = |row: &Tree, keys: &[&str]| {
         let mut flat = Vec::new();
@@ -142,7 +131,6 @@ fn only_light_differs(regions: &[Tree]) -> Result<()> {
         let keys = ["lens_position", "lens_zoom", "post_scale_ratio", "pre_scale_ratio", "hdr_triggers"];
         others.push(selection(row, &keys)?);
         let light = (selection(row, &["drc_gain", "lux_index", "aec_gain"])?, selection(row, &["cct"])?);
-        // One of the tunings has the same region twice.
         let coloured = |(old, cct): &(Vec<f64>, Vec<f64>)| *old == light.0 && *cct != light.1;
         require(!lights.iter().any(coloured), "TF depends on the colour temperature")?;
         lights.push(light);
@@ -160,8 +148,7 @@ fn flatten(node: &Tree, out: &mut Vec<f64>) -> Result<()> {
     items.iter().try_for_each(|item| flatten(item, out))
 }
 
-/// The values of a row for each size. The original sorts them by their trigger only before it
-/// mixes two rows. Otherwise it takes them as they come.
+/// The original sorts the values by their trigger only before it mixes two rows.
 fn load(row: &Tree, by_trigger: bool) -> Result<Vec<Vec<f64>>> {
     let mut passes = Vec::new();
     for pass in row.get("passes")?.items() {
@@ -196,7 +183,6 @@ fn word(node: &Tree) -> Result<i32> {
     Ok(node.number()? as i64 as i32)
 }
 
-/// Reads the values of one size one after another.
 struct Reader<'a>(std::slice::Iter<'a, f32>);
 
 impl Reader<'_> {
@@ -217,7 +203,6 @@ impl Reader<'_> {
     }
 }
 
-/// How much noise to expect, for one of Y, Cb and Cr.
 struct Noise {
     by_luma: [i32; 17],
     by_chroma: [i32; 8],
@@ -231,7 +216,7 @@ struct Decision {
     outside: [i32; 4],
 }
 
-/// The tuning for one size. Pairs are for luma and chroma, or for the two directions.
+/// Pairs are for luma and chroma, or for the two directions.
 struct Settings {
     on: bool,
     noise: [Noise; 3],
@@ -267,7 +252,6 @@ struct Settings {
     reserve: Reserve,
 }
 
-/// Settings that the original does not vary with the light.
 struct Reserve {
     photo_blender: bool,
     blending_mode: i32,
@@ -288,7 +272,6 @@ impl Settings {
         require(values.iter().all(|v| v.is_finite()), "TF has values that are too large")?;
         let reserve = Reserve::new(reserve, photo)?;
         let mut r = Reader(values.iter());
-        // The order of the fields is the order of the values.
         let settings = Self {
             on: r.truncated() != 0,
             noise: std::array::from_fn(|_| Noise {
@@ -356,9 +339,8 @@ impl Reserve {
     }
 }
 
-// Where the firmware has each setting among its words for one size. Settings for luma and
-// chroma, or for the two directions, follow each other. "Indications" are marks of motion
-// that a smaller size hands to the next larger one.
+// Word offsets of the firmware's settings for one size. Pairs are luma and chroma, or the two
+// directions. "Indications" are marks of motion that a smaller size hands to the next larger one.
 const WORDS: usize = 86;
 pub(super) const ON: usize = 0;
 const NO_REFERENCE: usize = 1;
@@ -396,7 +378,6 @@ const A2_MIN: usize = 80;
 const A2_MAX: usize = 82;
 const A2_SLOPE: usize = 84;
 
-/// Where the registers have the same settings: word, register, shift, width.
 const FIELDS: [(usize, usize, u32, u32); 44] = [
     (NO_REFERENCE, 0, 0, 1),
     (NO_INDICATIONS_OUT, 0, 1, 1),
@@ -449,7 +430,6 @@ fn insert(word: u32, value: i32, shift: u32, width: u32) -> u32 {
     (word & !mask) | (((value as u32) << shift) & mask)
 }
 
-/// Fields of a value, its shift and its width.
 fn pack<const N: usize>(fields: [(i32, u32, u32); N]) -> u32 {
     fields.into_iter().fold(0, |word, (value, shift, width)| insert(word, value, shift, width))
 }
@@ -507,11 +487,9 @@ struct Frame {
     has_reference: bool,
 }
 
-/// The program for one size while it is worked out.
 struct Pass {
     words: [i32; WORDS],
     regs: [u32; REGISTERS],
-    /// On, threshold, dead zone, then start, count and size of the blocks across and down.
     refinement: [i32; 9],
 }
 
@@ -596,8 +574,7 @@ impl Pass {
         }
     }
 
-    /// In the largest size of a photo, TF mixes the picture with its own denoised copy. False:
-    /// that would change nothing.
+    /// The picture with its own denoised copy. False: that would change nothing.
     fn fill_photo_blender(&mut self, s: &Settings) -> bool {
         let [[luma_high, luma_low], [chroma_high, chroma_low]] = s.photo_strengths;
         let strengths = [luma_high, chroma_high, luma_low, chroma_low];
@@ -625,7 +602,6 @@ impl Pass {
         true
     }
 
-    /// What the job changes.
     fn adapt(&mut self, s: &Settings, frame: &Frame) {
         let w = &mut self.words;
         let job = frame.job;
@@ -645,7 +621,6 @@ impl Pass {
                 w[SAD] = 3;
             }
             TfKind::Temporal => {
-                // Each of the frames so far has the same weight.
                 for map in MAPS {
                     for k in 0..9 {
                         w[map + k] = (2048 * k as u64 / (63 * (u64::from(job.frame) + 1))) as i32;
@@ -673,7 +648,6 @@ impl Pass {
         }
     }
 
-    /// Settings that depend on each other.
     fn resolve(&mut self, s: &Settings, frame: &Frame, level: usize) {
         let w = &mut self.words;
         let no_reference = !frame.has_reference && w[INPUT_AS_REFERENCE] == 0;
@@ -714,7 +688,6 @@ impl Pass {
         }
     }
 
-    /// The less the motion is known, the less of the earlier picture is used.
     fn trust(&mut self, confidence: i32) {
         let scale = |v: i32| v.wrapping_mul(confidence).wrapping_add(128) >> 8;
         let mix = |from: i32, to: i32| from.wrapping_add(scale(to.wrapping_sub(from)));
@@ -731,8 +704,7 @@ impl Pass {
         }
     }
 
-    /// Where the motion is refined: a grid of blocks in the middle of the picture. The largest
-    /// size has none.
+    /// A grid of blocks in the middle of the picture. The largest size has none.
     fn place_refinement_blocks(&mut self, s: &Settings, picture: Picture, level: usize) {
         const MOST_COLUMNS: [i32; 4] = [0, 10, 4, 2];
         const MOST_ROWS: [i32; 4] = [0, 8, 4, 2];

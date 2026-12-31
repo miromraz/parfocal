@@ -1,6 +1,4 @@
-//! Capture on Qualcomm CAMSS: sensor, optional bridge, CSIPHY, CSID, VFE, video node. The
-//! VFE stores raw frames through its raw dump interface (RDI). With an extended driver it
-//! can also process them on its pixel path (PIX).
+//! Capture on Qualcomm CAMSS, raw (RDI) or through the VFE's pixel path (PIX).
 
 use crate::{
     ipe::{Ipe, Program},
@@ -25,14 +23,11 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
-/// The media device, shared by every camera on it so that two can stream at once.
-/// It stays reserved against other programs, including libcamera, until dropped.
+/// Shared by every camera on the device. Reserved against other programs, including libcamera.
 #[derive(Debug)]
 pub struct CamssDevice {
     media: MediaDevice,
-    /// The links as they were found.
     original: Vec<Link>,
-    /// Entities that a configured stream owns.
     in_use: Mutex<HashSet<u32>>,
 }
 
@@ -47,8 +42,7 @@ impl CamssDevice {
         Ok(Arc::new(Self { media, original, in_use: Mutex::default() }))
     }
 
-    /// Give up a stream's entities. The last stream puts the links back, because an
-    /// earlier one could pull a link out from under a camera that still runs.
+    /// The last stream puts the links back. An earlier one could break a camera that still runs.
     fn release(&self, entities: &[u32]) -> Result<()> {
         let mut in_use = self.in_use();
         in_use.retain(|entity| !entities.contains(entity));
@@ -63,7 +57,6 @@ impl CamssDevice {
                 old.enabled() == enable && same.is_some_and(|l| l.enabled() != enable)
             })
         };
-        // Free the inputs first, since most of them take only one link.
         for (link, enable) in changed(false).map(|l| (l, false)).chain(changed(true).map(|l| (l, true))) {
             self.media.setup_link(link, enable)?;
         }
@@ -71,19 +64,16 @@ impl CamssDevice {
     }
 
     fn in_use(&self) -> MutexGuard<'_, HashSet<u32>> {
-        // The set stays valid when a holder panics: every change is a single call.
         self.in_use.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
-/// What the VFE makes of the sensor's data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Output {
     Raw,
     Processed,
 }
 
-/// Links from a sensor to a video node, avoiding the entities in `busy`.
 pub fn route(graph: &MediaGraph, sensor: u32, output: Output, busy: &HashSet<u32>) -> Option<Vec<Link>> {
     walk(graph, sensor, output, busy, 8)
 }
@@ -97,7 +87,6 @@ fn walk(graph: &MediaGraph, entity: u32, output: Output, busy: &HashSet<u32>, de
             // Source pad 1 of CSID n carries virtual channel 0 to the first RDI of VFE n.
             (Some(n), Output::Raw) => link.source.index == 1 && sink.name == format!("msm_vfe{n}_rdi0"),
             (Some(n), Output::Processed) => sink.name == format!("msm_vfe{n}_pix"),
-            // The statistics node hangs on the pixel path too.
             (None, _) => !name.starts_with("msm_vfe") || sink.name.contains("_video"),
         };
         if busy.contains(&sink.id) || !fits {
@@ -111,8 +100,7 @@ fn walk(graph: &MediaGraph, entity: u32, output: Output, busy: &HashSet<u32>, de
     })
 }
 
-/// Enabled links that touch the route but are not part of it. A CSID starts every
-/// output that is linked, and most inputs accept only one link.
+/// A CSID starts every output that is linked, and most inputs accept only one link.
 pub fn conflicts<'a>(graph: &'a MediaGraph, route: &'a [Link]) -> impl Iterator<Item = &'a Link> {
     let on_route = |entity| route.iter().any(|l| l.source.entity == entity || l.sink.entity == entity);
     graph.links.iter().filter(move |l| {
@@ -123,20 +111,16 @@ pub fn conflicts<'a>(graph: &'a MediaGraph, route: &'a [Link]) -> impl Iterator<
     })
 }
 
-/// Sensor modes, best first.
 pub fn rank_modes(mut modes: Vec<(MbusFormat, Rect)>, stream: StreamUse) -> Vec<(MbusFormat, Rect)> {
     let area = |m: &(MbusFormat, Rect)| u64::from(m.0.width) * u64::from(m.0.height);
     modes.sort_by_key(area);
-    // A preview may lose a fifth of the width. The binned mode of the S5KGW1P reads 4000 of
-    // 4624 columns, and its full view has eight times as many pixels. For an image
-    // processor they are no burden, and shrinking them keeps more detail. 1088 lines
-    // instead of 1080 cost it half a percent of the width.
+    // A preview may lose a fifth of the width: the binned mode of the S5KGW1P reads 4000 of 4624
+    // columns. For an image processor, 1088 lines instead of 1080 cost half a percent.
     let kept = if matches!(stream, StreamUse::Processed { .. }) { 98 } else { 80 };
     let (mut good, mut rest): (Vec<_>, Vec<_>) = match stream {
         StreamUse::Preview { min_size }
         | StreamUse::Processed { size: min_size }
         | StreamUse::Photo { size: min_size } => {
-            // Sensor columns that remain when the image is cut to the wanted shape.
             let visible = |(format, crop): &(MbusFormat, Rect)| {
                 let shape = u64::from(format.height) * u64::from(min_size.0) / u64::from(min_size.1.max(1));
                 shape.min(format.width.into()) * u64::from(crop.width) / u64::from(format.width.max(1))
@@ -165,7 +149,6 @@ fn sensor_modes(sensor: &Subdev) -> Result<Vec<(MbusFormat, Rect)>> {
     for code in sensor.bus_codes(0)?.into_iter().filter(|&c| BayerOrder::from_mbus(c).is_some()) {
         for (width, height) in sensor.frame_sizes(0, code)? {
             let mode = sensor.set_format(0, Which::Try, MbusFormat { width, height, code })?;
-            // The driver may answer with something else than it listed.
             if mode.code != code || mode.width == 0 || mode.height == 0 {
                 continue;
             }
@@ -182,7 +165,6 @@ fn open_sensor(graph: &MediaGraph, camera: &Camera) -> Result<Subdev> {
     Ok(Subdev::open(devnode.ok_or_else(|| Error::Unsupported("the sensor has no device node".into()))?)?)
 }
 
-/// Every raw image size that a sensor offers. It does not disturb a running stream.
 pub fn sizes(graph: &MediaGraph, camera: &Camera) -> Result<Vec<(u32, u32)>> {
     let modes = sensor_modes(&open_sensor(graph, camera)?)?;
     Ok(modes.iter().map(|(format, _)| (format.width, format.height)).collect())
@@ -193,13 +175,11 @@ pub fn delivers_whole(graph: &MediaGraph) -> bool {
     graph.bridge.compatible().iter().any(|c| c == "qcom,sm7150-camss")
 }
 
-/// Lowest and highest code of a sensor's analogue gain.
 pub fn gain_codes(graph: &MediaGraph, camera: &Camera) -> Result<(i32, i32)> {
     let gain = open_sensor(graph, camera)?.control(control::ANALOGUE_GAIN)?;
     Ok((gain.min, gain.max))
 }
 
-/// The devices of a configured stream.
 struct Active {
     entities: Vec<u32>,
     sensor: Option<Subdev>,
@@ -209,26 +189,19 @@ struct Active {
     isp: Option<Titan170>,
     ipe: Option<Ipe>,
     photo: Option<Photo>,
-    /// Raw frames beside the processed ones.
     raws: Option<Raws>,
     phase: Option<Phase>,
-    /// The SM7150's driver, which delivers the whole readout.
     whole: bool,
-    /// From the start of a frame to the driver's time for it. Raw frames have the time when they
-    /// were complete. Processed ones have that of their first line, or in the SM7150's driver
-    /// the same as raw ones.
+    /// From the start of a frame to the driver's time for it. The SM7150's driver takes the end of the
+    /// frame, others the first line of processed ones.
     readout_ns: i64,
     line_ns: f64,
-    /// The sensor merges exposures and has a control of its own for them.
     merges: bool,
-    /// Newest frame from the sensor that nobody asked for yet, and its start.
     captured: Option<(u32, i64)>,
-    /// What the last frame showed.
     windows: Option<Windows>,
 }
 
 impl Active {
-    /// Frames that take this long are not worth waiting for.
     const SLOW_NS: f64 = 1e8;
 
     fn slow(&self) -> bool {
@@ -240,26 +213,18 @@ impl Active {
 pub struct CamssBackend {
     device: Arc<CamssDevice>,
     active: Option<Active>,
-    /// The manufacturer's.
     tuning: Option<Arc<Tree>>,
-    /// The processors behind the first one failed, so go on without them.
     ipe_failed: bool,
-    /// Buffers for raw frames beside the processed ones, or 0.
     keep_raw: u32,
     recording: bool,
-    /// Sizes to choose from for processed pictures.
     readouts: Vec<(u32, u32)>,
     fps: u32,
-    /// Capture phase images, too.
     phase: bool,
-    /// The sensor merges exposures.
     merge: bool,
 }
 
-/// Frames for the image processor to fill, while a second one works on others. That one also makes
-/// the photos beside a recording in 4K, and with 5 the first one ran out of frames meanwhile.
+/// With 5, the first processor ran out of frames beside photos in a 4K recording.
 const INPUTS: u32 = 7;
-/// Photos are large. One is in the works, and the GPU has the others.
 const PHOTOS: u32 = 3;
 
 impl CamssBackend {
@@ -278,21 +243,17 @@ impl CamssBackend {
         }
     }
 
-    /// The caller cleans up through `teardown`, also after an error.
     fn configure(&mut self, graph: &MediaGraph, camera: &Camera, stream: StreamUse) -> Result<StreamConfig> {
         let mut graph = graph.clone();
         let (mut stream, mut program) = (stream, None);
-        // This driver delivers the whole readout. Others cut out the shape of the program.
         let whole_readout = delivers_whole(&graph);
-        // Slow motion does without the second processor. Samsung has other noise settings for that,
-        // which nobody can export yet.
+        // Samsung has other noise settings for slow motion, which nobody can export yet.
         let ready = self.tuning.is_some() && !self.ipe_failed && self.fps <= 60 && Ipe::exists();
         let output = if let StreamUse::Processed { size } = &mut stream {
             if !whole_readout {
                 let modes = sensor_modes(&open_sensor(&graph, camera)?)?.into_iter().map(|m| m.0);
                 let columns = modes.filter(|m| titan170::accepts(*m)).map(|m| m.width).max().unwrap_or(0);
                 program = Program::covering(*size, columns).filter(|_| ready);
-                // The picture is cut and shrunk to the wanted size later.
                 *size = program.map_or(*size, |p| p.size);
             }
             Output::Processed
@@ -300,9 +261,7 @@ impl CamssBackend {
             Output::Raw
         };
         let (route, beside, focus) = {
-            // Held until the links are set, so that no other stream puts them back meanwhile.
             let mut in_use = self.device.in_use();
-            // Another program may have changed links since the graph was read.
             graph.links = self.device.media.topology()?.links;
             let graph = &graph;
             let sensor_busy = in_use.contains(&camera.sensor);
@@ -357,7 +316,6 @@ impl CamssBackend {
             Ok(Subdev::open(devnode.ok_or_else(missing)?)?)
         };
         let sensor = open(camera.sensor)?;
-        // Each stage receives on the sink pad of one link and sends on the source of the next.
         let stages = route
             .windows(2)
             .map(|pair| Ok((open(pair[0].sink.entity)?, pair[0].sink, pair[1].source)))
@@ -370,7 +328,6 @@ impl CamssBackend {
             if modes.iter().any(|(format, _)| chosen(format)) {
                 modes.retain(|(format, _)| chosen(format));
             }
-            // Photos want the pixels that the sensor would join.
             if beside.is_some() {
                 let widest = modes.iter().map(|(format, _)| format.width).max();
                 modes.retain(|(format, _)| Some(format.width) == widest);
@@ -379,7 +336,6 @@ impl CamssBackend {
         let of_whole = |format: MbusFormat, size| {
             Program::of_whole((format.width, format.height), size).filter(|_| whole_readout && ready)
         };
-        // The format of the last stage's output.
         let delivered = |format: MbusFormat| match stream {
             StreamUse::Processed { size } => {
                 let without = if whole_readout { (format.width, format.height) } else { size };
@@ -416,7 +372,6 @@ impl CamssBackend {
         }
 
         if !focus.is_empty() {
-            // Contrast is enough to focus, and a picture matters more.
             match Phase::open(graph, &focus, format, whole_readout.then_some(readout_ns)) {
                 Ok(phase) => active.phase = Some(phase),
                 Err(e) => {
@@ -433,7 +388,6 @@ impl CamssBackend {
         let (pixels, bayer) = if let StreamUse::Processed { size } = stream {
             program = program.or(of_whole(format, size));
             let (width, height) = (last.width, last.height);
-            // The settings and statistics nodes have the name of the pixel path.
             let pix = route.last().and_then(|l| graph.entities.get(&l.source.entity)?.name.strip_suffix("pix"));
             let open = |what: &str| {
                 let name = format!("{}{what}", pix.unwrap_or_default());
@@ -485,9 +439,6 @@ impl CamssBackend {
         let slowed = (FRAME_NS / line_ns) as i32 - format.height as i32;
         sensor.set_controls(&[(control::VBLANK, slowed.clamp(vblank.min, vblank.max))], None)?;
         if let Some(links) = &beside {
-            // Pictures without photos beside them are worth more than none.
-            // Also those that seemed enabled: a stream that got killed leaves them so, and they are
-            // in conflict with the route above.
             let linked = links.iter().try_for_each(|l| self.device.media.setup_link(l, true));
             // The IMX616 takes two lines of time for each line of a picture then: 31.2 ms measured from the
             // first to the last of 1836, with 8.3 µs a line.
@@ -498,7 +449,6 @@ impl CamssBackend {
                 Ok(raws) => active.raws = Some(raws),
                 Err(e) => {
                     eprintln!("{}: no raw frames beside the pictures: {e}", camera.id);
-                    // The CSID starts every output that is linked.
                     self.device.media.setup_link(&links[0], false)?;
                 }
             }
@@ -513,7 +463,6 @@ impl CamssBackend {
     }
 }
 
-/// Default frame time, 30 per second.
 const FRAME_NS: f64 = 1e9 / 30.0;
 
 fn not_ready() -> Error {
@@ -524,8 +473,7 @@ const NV12: FourCc = FourCc(u32::from_le_bytes(*b"NV12"));
 /// `MEDIA_BUS_FMT_YUYV8_1_5X8`, the bus code for NV12 between the pixel path and its node.
 const YUYV8_1_5X8: u32 = 0x2004;
 
-/// Choose another link frequency if the sensor does not reach `fps` with the usual one. The
-/// driver takes only those that `format` has a mode for.
+/// The driver takes only frequencies that `format` has a mode for.
 fn speed_up(sensor: &Subdev, format: MbusFormat, fps: u32) -> Result<()> {
     let reaches = || -> Result<bool> {
         let (blank, least) = (sensor.control(control::HBLANK)?.value, sensor.control(control::VBLANK)?.min);
@@ -544,7 +492,6 @@ fn speed_up(sensor: &Subdev, format: MbusFormat, fps: u32) -> Result<()> {
     Err(Error::Unsupported(format!("the sensor has no {fps} frames per second in {format}")))
 }
 
-/// The smallest rectangle around both.
 fn around(a: Rect, b: Rect) -> Rect {
     let side = |a: (i32, u32), b: (i32, u32)| {
         let start = a.0.min(b.0);
@@ -556,15 +503,13 @@ fn around(a: Rect, b: Rect) -> Rect {
     Rect { left, top, width, height }
 }
 
-/// Position and size of `part` as fractions of `whole`.
 fn share(part: Rect, whole: Rect) -> [f32; 4] {
     let (width, height) = (whole.width.max(1) as f32, whole.height.max(1) as f32);
     let (left, top) = ((part.left - whole.left) as f32, (part.top - whole.top) as f32);
     [left / width, top / height, part.width as f32 / width, part.height as f32 / height]
 }
 
-/// Set one format along the chain. Every stage has to pass it on unchanged, and the last
-/// one has to deliver `last`.
+/// Every stage has to pass the format on unchanged, and the last one has to deliver `last`.
 fn propagate(stages: &[(Subdev, PadId, PadId)], which: Which, format: MbusFormat, last: MbusFormat) -> Result<()> {
     for (i, (stage, sink, source)) in stages.iter().enumerate() {
         let out = if i + 1 == stages.len() { last } else { format };
@@ -578,8 +523,6 @@ fn propagate(stages: &[(Subdev, PadId, PadId)], which: Which, format: MbusFormat
     Ok(())
 }
 
-/// `line` is the least number of bytes in a line, and `halves` counts the planes' lines in
-/// halves of the picture's height.
 pub(crate) fn check_layout(got: &PixelFormat, size: (u32, u32), fourcc: FourCc, line: u32, halves: u32) -> Result<()> {
     let bytes = u64::from(got.stride) * u64::from(size.1) * u64::from(halves) / 2;
     if ((got.width, got.height), got.fourcc) != (size, fourcc) || got.stride < line || bytes > u64::from(got.size) {
@@ -596,7 +539,6 @@ impl PipelineBackend for CamssBackend {
     fn configure_streams(&mut self, graph: &MediaGraph, camera: &Camera, stream: StreamUse) -> Result<StreamConfig> {
         self.teardown()?;
         self.configure(graph, camera, stream).inspect_err(|_| {
-            // The first error is the useful one.
             let _ = self.teardown();
         })
     }
@@ -627,9 +569,8 @@ impl PipelineBackend for CamssBackend {
             }
             Ok(())
         };
-        // The frame length limits the exposure, so they cannot share a call. The longer
-        // frame has to come first, and the shorter one last. Otherwise the driver cuts the
-        // old exposure to the new frame, and one picture can show that.
+        // The frame length limits the exposure, so they cannot share a call. The longer frame has to come
+        // first and the shorter one last, or the driver cuts the old exposure to the new frame.
         let shorter = match controls.vblank {
             Some(vblank) => vblank < sensor.control(control::VBLANK)?.value,
             None => false,
@@ -652,7 +593,6 @@ impl PipelineBackend for CamssBackend {
         }
         if shorter && !active.merges {
             set(sensor, &mut [(control::VBLANK, &mut taken.vblank)])?;
-            // An exposure that does not fit into the shorter frame was cut again.
             if let Some(lines) = &mut taken.exposure_lines {
                 *lines = sensor.control(control::EXPOSURE)?.value;
             }
@@ -662,7 +602,6 @@ impl PipelineBackend for CamssBackend {
             taken.focus = None;
         }
         if let Some(Err(e)) = moved {
-            // A picture without focus is worth more than none. The next stream tries again.
             eprintln!("the focus motor failed, the lens stays where it is: {e}");
             active.lens = None;
         }
@@ -706,7 +645,7 @@ impl PipelineBackend for CamssBackend {
         if active.whole {
             pool.start()?;
         }
-        // In this order. The driver of the Galaxy A52 refuses phase images after raw frames.
+        // The driver of the Galaxy A52 refuses phase images after raw frames.
         active.phase.as_mut().map_or(Ok(()), Phase::start)?;
         active.raws.as_mut().map_or(Ok(()), Raws::start)?;
         if !active.whole {
@@ -757,7 +696,6 @@ impl PipelineBackend for CamssBackend {
             active.captured = Some((frame.sequence, frame.timestamp_ns));
             active.raws.iter_mut().for_each(|raws| raws.saw(&frame));
             active.phase.iter_mut().for_each(|phase| phase.saw(&frame));
-            // Every frame has settings, unless something is wrong with it.
             let Some((windows, shot)) = isp.update_of(frame.sequence)?.filter(|_| !frame.corrupt) else {
                 pool.queue(frame.index, None)?;
                 continue;
@@ -772,17 +710,14 @@ impl PipelineBackend for CamssBackend {
 
     fn teardown(&mut self) -> Result<()> {
         let Some(mut active) = self.active.take() else { return Ok(()) };
-        // They still read the pool's buffers.
         (active.ipe, active.photo) = (None, None);
-        // Stopping the pixel path of the SM7150 resets the other ones, so they come first. With
-        // long exposures they would wait for more frames, and after the reset there are none.
+        // Stopping the pixel path of the SM7150 resets the other ones, so they come first.
         if active.whole && !active.slow() {
             (active.raws, active.phase) = (None, None);
         }
         let stopped = active.pool.as_mut().map_or(Ok(()), |p| p.stop().map_err(Error::from));
         let stopped = stopped.and(active.isp.as_mut().map_or(Ok(()), Titan170::stop));
         let stopped = stopped.and(active.phase.as_mut().map_or(Ok(()), Phase::stop));
-        // Links cannot change while a node or subdevice still streams.
         (active.isp, active.raws, active.phase) = (None, None, None);
         (active.pool, active.node, active.lens, active.sensor) = (None, None, None, None);
         let released = self.device.release(&active.entities);
@@ -843,7 +778,6 @@ impl HardwareIspBackend for CamssBackend {
     }
 
     fn locate(&mut self, sequence: u32, part: Rect) -> Result<Rect> {
-        // A photo shows the whole readout.
         self.photo().map(|_| Ok(part)).unwrap_or_else(|| self.isp()?.locate(sequence, part))
     }
 
@@ -877,7 +811,6 @@ impl HardwareIspBackend for CamssBackend {
 
 impl Drop for CamssBackend {
     fn drop(&mut self) {
-        // Nobody is left to tell, and the kernel stops the stream on close.
         let _ = self.teardown();
     }
 }

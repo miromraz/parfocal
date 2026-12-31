@@ -1,5 +1,4 @@
-//! The image processor's settings: it corrects the sensor's response, removes noise and
-//! broken pixels, and gives the colours and tones that the next processor expects.
+//! All settings of the image processor (IFE) for one frame.
 
 use super::{
     block::Block,
@@ -9,17 +8,15 @@ use super::{
     Refused, Result, ShadingMesh, Shot, Tree,
 };
 
-/// The processor works with 14 bits.
 const WHITE: f32 = 16383.0;
-/// Colours of the sensor's filter: R, Gr, Gb, B.
+/// R, Gr, Gb, B.
 const COLOURS: usize = 4;
 /// Points of a linearization curve: eight inputs, then nine outputs.
 pub(super) const CURVE: usize = 17;
 
 pub const LENS_SHADING: u16 = 0x8004;
 
-/// All blocks but crop and focus windows. Without lens shading, if the tuning has none.
-/// `readout` is the size of the sensor's image. Without the second processor, `alone`, its colours and tones go in here.
+/// All blocks but crop and focus windows. `alone`: there is no second processor behind this one.
 pub fn ife(tree: &Tree, shot: &Shot, alone: bool, readout: (u32, u32)) -> Result<Vec<Vec<u8>>> {
     let ife = tree.get("ife")?;
     let gain = f64::from(shot.gain as f32);
@@ -50,7 +47,6 @@ pub fn ife(tree: &Tree, shot: &Shot, alone: bool, readout: (u32, u32)) -> Result
     blocks.push(noise(&by_contrast(ife.get("abf")?, shot.contrast, "gain", gain)?, black, readout, &radii)?);
     blocks.push(broken_pixels(ife.get("bpc")?, gain, shot.white_balance, black)?);
 
-    // Without linearization there is nothing to stretch.
     let mut curves = vec![0.0; COLOURS * CURVE];
     let mut linearization = None;
     if let Some(linear) = ife.member("linear") {
@@ -101,7 +97,6 @@ pub fn ife(tree: &Tree, shot: &Shot, alone: bool, readout: (u32, u32)) -> Result
     Ok(blocks)
 }
 
-/// The mesh for a readout and its gains, or `None` if the tuning has no lens shading.
 fn lens_shading(ife: &Tree, lux: f64, cct: f64, readout: (u32, u32)) -> Result<Option<(Grid, Vec<f32>)>> {
     if ife.member("lsc").is_none() {
         return Ok(None);
@@ -115,12 +110,10 @@ fn lens_shading(ife: &Tree, lux: f64, cct: f64, readout: (u32, u32)) -> Result<O
     Ok(Some((grid, gains)))
 }
 
-/// The lens shading that `ife` uses for this light.
 pub fn shading_mesh(tree: &Tree, lux: f64, cct: f64, readout: (u32, u32)) -> Result<Option<ShadingMesh>> {
     Ok(lens_shading(tree.get("ife")?, lux, cct, readout)?.map(|(grid, gains)| grid.with(gains)))
 }
 
-/// Put other gains in the block of `ife` for lens shading.
 pub fn change_shading(block: &mut [u8], gains: &[f32]) {
     const START: usize = 24;
     for (word, gain) in block[START..].chunks_exact_mut(2).zip(gains) {
@@ -128,7 +121,6 @@ pub fn change_shading(block: &mut [u8], gains: &[f32]) {
     }
 }
 
-/// Values that depend on how much the shadows are lifted, and on one more number.
 fn by_contrast(regions: &Tree, contrast: f64, key: &str, trigger: f64) -> Result<Vec<f64>> {
     let pair = pair_of(regions, "drc", contrast)?;
     let rows = |region: usize| blend_rows(regions.item(region)?.get("rows")?, key, trigger);
@@ -143,7 +135,6 @@ fn values<const N: usize>(all: &[f64], what: &str) -> Result<[f64; N]> {
     all.try_into().map_err(|_| Refused(format!("{what}: {} values instead of {N}", all.len())))
 }
 
-/// What to take off for black, and how much to stretch the rest.
 pub(super) fn black_offset(level: f64) -> (u16, u32) {
     let offset = (level + 0.5).floor() as i64;
     let scale = match offset {
@@ -189,7 +180,6 @@ pub(super) fn global_tone(region: &[f64]) -> Result<Vec<u32>> {
     Ok(ratios[..64].iter().map(|r| *r as u32 & 0x3_ffff).chain(slopes).collect())
 }
 
-/// The output of a linearization curve.
 fn evaluate(curve: &[f64], x: f32) -> f32 {
     let (knee, base) = curve.split_at(8);
     let [knee, base] = [knee, base].map(|v| v.iter().map(|v| *v as f32).collect::<Vec<_>>());
@@ -258,13 +248,11 @@ fn stretch(digital_gain: f32, curves: &[f64], black: u16) -> Vec<u8> {
     Block::new(0x8006).words(gains).words([black.min(4095)]).finish(24)
 }
 
-/// Finds pixels that are far brighter or darker than their neighbours.
 fn broken_pixels(rows: &Tree, gain: f64, white_balance: [f64; 3], black: u16) -> Result<Vec<u8>> {
     let pair = pair_of(rows, "gain", gain)?;
     let low = rows.item(pair.a)?.get("v")?.numbers()?;
     let mut region: [f64; 8] =
         values(&blend(&low, &rows.item(pair.b)?.get("v")?.numbers()?, pair.ratio)?, "broken pixels")?;
-    // The switches do not mix.
     if pair.ratio != 1.0 {
         region[..3].copy_from_slice(&low[..3]);
     }
@@ -283,8 +271,6 @@ fn broken_pixels(rows: &Tree, gain: f64, white_balance: [f64; 3], black: u16) ->
         .finish(40))
 }
 
-/// The noise filter for the sensor's raw pixels. It is stronger towards the corners, where
-/// lens shading makes noise brighter.
 fn noise(region: &[f64], black: u16, readout: (u32, u32), radii: &[f64]) -> Result<Vec<u8>> {
     let region: [f64; 99] = values(region, "raw noise filter")?;
     let radii: [f64; 5] = values(radii, "raw noise filter radii")?;
@@ -297,7 +283,6 @@ fn noise(region: &[f64], black: u16, readout: (u32, u32), radii: &[f64]) -> Resu
     });
     let changes = levels.windows(2).map(|w| (w[1] - w[0]).abs().min(511) as u16);
 
-    // Distance from the middle, squared.
     let x = (-i64::from(readout.0) / 2).clamp(-3120, 3110);
     let y = (-i64::from(readout.1) / 2).clamp(-8192, -5);
     let corner = (x * x + y * y).min(0x494_8900);
@@ -320,7 +305,6 @@ fn noise(region: &[f64], black: u16, readout: (u32, u32), radii: &[f64]) -> Resu
         }
     }
 
-    // How much of a small difference stays, by brightness.
     let (dark, bright) = (region[82], region[83]);
     let high = if bright == dark { (dark + 1.0) as f32 } else { bright as f32 };
     let gap = rounded(((f64::from(high) - dark) as f32).into(), 1023);

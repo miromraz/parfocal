@@ -5,9 +5,7 @@ use super::{Picture, Refused, Result, Tree};
 
 pub struct Asf30 {
     pub regs: [u32; 65],
-    /// The switches as the firmware takes them.
     pub iq: [u32; 13],
-    /// The lookup tables 1 to 9 of the hardware.
     pub tables: [Vec<u32>; 9],
 }
 
@@ -38,27 +36,23 @@ pub fn asf30(entry: &Tree, gain: f64, lux: f64, drc: f64, picture: Picture) -> R
     let mix = quantize(values.scalar(1676)? / 100.0, 16.0, 16);
     let mut regs = Vec::with_capacity(65);
     regs.extend(limits(&values)?);
-    // No effects: each of eight weights is one.
     regs.push(0x5555);
     regs.extend(filters(&values)?);
     regs.extend(radial(&values, entry.get("radial_anchors")?, picture)?);
     regs.extend(seeds(&values)?);
     regs.extend(skin(&values)?);
     regs.push(switches.presence);
-    // No faces.
     regs.resize(65, 0);
     Ok(Asf30 { regs: regs.try_into().expect("resized to this length"), iq: switches.firmware_words(mix), tables })
 }
 
-// The values of a region: twelve curves of 64, two pairs of 32 for contrast and chroma, a pair
-// of 17 for skin, and the scalars.
+// Twelve curves of 64, two pairs of 32 for contrast and chroma, a pair of 17 for skin, the scalars.
 const CONTRAST: usize = 768;
 const CHROMA: usize = CONTRAST + 64;
 const SKIN: usize = CHROMA + 64;
 const SCALARS: usize = SKIN + 34;
 
-/// The scalars have the names of their byte offsets in the original's memory: start and count
-/// of each run.
+/// By their byte offsets in the original's memory: start and count of each run.
 const SCALAR_RUNS: [(usize, usize); 7] = [(0, 26), (1640, 10), (1680, 18), (3288, 5), (3308, 8), (3340, 15), (4048, 2)];
 
 /// Coefficients and switches among them. Between two regions, those of the first one count.
@@ -78,7 +72,6 @@ fn scalar_index(offset: usize) -> usize {
 struct Values(Vec<f64>);
 
 impl Values {
-    /// Values of a region that is not mixed with another.
     fn load(row: &Tree) -> Result<Vec<f64>> {
         let tail = row.get("tail")?;
         let lists = [
@@ -135,18 +128,15 @@ fn bounded(value: f64, low: f64, high: f64) -> Result<f32> {
     Ok(value as f32)
 }
 
-/// To a whole number from 0 to `max`.
 fn quantize(value: f32, scale: f32, max: i32) -> u32 {
     ((value * scale).round() as i32).clamp(0, max) as u32
 }
 
 struct Level {
     trigger: f64,
-    /// Which of several intervals counts, if the nodes have more than one.
     interval: Option<usize>,
 }
 
-/// The regions form a tree: by scale, then DRC, HDR and light.
 struct Selection<'a> {
     regions: &'a Tree,
     levels: [Level; 4],
@@ -202,8 +192,7 @@ fn expand(curve: &[f64], quantize: impl Fn(f32) -> u32) -> Result<Vec<u32>> {
 }
 
 fn tables(values: &Values) -> Result<[Vec<u32>; 9]> {
-    // Gains and activity, soft threshold and gain weight, weight modulation, and the rest. Samsung's
-    // tuning has shares above 1, which count as 1 below.
+    // Samsung's tuning has shares above 1, which count as 1 below.
     let ranges = [(0..384, 64.0), (384..640, 1024.0), (640..CONTRAST, 64.0), (CONTRAST..SCALARS, 1.0)];
     for (range, max) in ranges {
         values.0[range].iter().try_for_each(|v| bounded(*v, 0.0, max).map(drop))?;
@@ -214,7 +203,6 @@ fn tables(values: &Values) -> Result<[Vec<u32>; 9]> {
     // Differs from `rest` by one, and in what is cut off.
     let tail = |v| 256 - quantize(v, 256.0, 256).max(1);
     let mut out: [Vec<u32>; 9] = Default::default();
-    // The filter works in two layers.
     for layer in 0..2 {
         let gain = |v| quantize(v, 32.0, 255);
         let positive = expand(values.curve(2 * layer), gain)?;
@@ -254,7 +242,6 @@ fn limits(values: &Values) -> Result<[u32; 4]> {
     ])
 }
 
-/// The coefficients of six symmetric filters, two in each register.
 fn filters(values: &Values) -> Result<Vec<u32>> {
     let mut coefficients = Vec::new();
     for (start, count) in [(0, 10), (40, 10), (80, 6), (1680, 6), (1704, 6), (1728, 6)] {
@@ -273,8 +260,7 @@ fn filters(values: &Values) -> Result<Vec<u32>> {
     Ok(coefficients.chunks_exact(2).map(|two| two[0] | (two[1] << 16)).collect())
 }
 
-/// How the strength changes from the centre to the corners: for each layer three straight
-/// pieces with start, slope and the shift of the slope.
+/// For each layer three straight pieces with start, slope and the shift of the slope.
 fn radial(values: &Values, anchors: &Tree, picture: Picture) -> Result<Vec<u32>> {
     let square = |v: u32| u64::from(v / 2).pow(2);
     let area = square(picture.width) + square(picture.height);
@@ -333,7 +319,6 @@ fn seeds(values: &Values) -> Result<[u32; 2]> {
     ])
 }
 
-/// Which colours count as skin, and how much less they are sharpened.
 fn skin(values: &Values) -> Result<[u32; 3]> {
     let centre = values.scalars_in::<2>(3340, -100.0, 100.0)?;
     let [low_x, high_x, low_y, high_y, end_x, end_y, core, floor, share] = values.scalars_in(3348, 0.0, 100.0)?;
@@ -359,7 +344,6 @@ fn skin(values: &Values) -> Result<[u32; 3]> {
     ])
 }
 
-/// Settings that do not depend on the light.
 struct Switches {
     /// The firmware's words, but for `mix`.
     words: [u32; 13],
@@ -415,7 +399,6 @@ mod tests {
         assert_eq!(slope_register(0.0), Ok((0, 2)));
         assert_eq!(slope_register(1.0), Ok((1024, 1)));
         assert_eq!(slope_register(-0.75), Ok((0x1000 - 1536, 2)));
-        // Rounded up to the next power of two.
         assert_eq!(slope_register(0.99999), Ok((1024, 1)));
         assert!(slope_register(4.0).is_err() && slope_register(1e-12).is_err());
     }

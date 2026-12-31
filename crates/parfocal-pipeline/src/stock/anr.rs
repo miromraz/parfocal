@@ -1,8 +1,4 @@
-//! Spatial noise reduction (ANR 1.0): how strongly noise is smoothed inside one picture, for
-//! its full size and for each smaller size, without washing out edges and detail.
-//!
-//! The registers and the 14 parameters of each size are what the original hands over for 8 bit
-//! pictures without a margin and without known faces.
+//! Spatial noise reduction (ANR 1.0), for 8 bit pictures without a margin and without known faces.
 
 mod blend;
 mod colour;
@@ -16,7 +12,6 @@ use tuning::*;
 
 const MAX_PASSES: usize = 4;
 const REGISTERS: usize = 327;
-/// Parameters of one pass, and where the falloff and the frame are among them.
 const PARAMETERS: usize = 14;
 const FALLOFF: usize = 5;
 const FRAME: usize = 13;
@@ -25,7 +20,7 @@ const CENTRE_LIMIT: u32 = 16384;
 
 type Registers = [u32; REGISTERS];
 
-/// Settings for the picture and its three smaller sizes. What is not used is zero.
+/// For the picture and its three smaller sizes. What is not used is zero.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Anr10 {
     pub regs: [[u32; 327]; 4],
@@ -76,7 +71,6 @@ pub fn anr10(entry: &Tree, gain: f64, lux: f64, drc: f64, frame: u32, picture: P
     Ok(out)
 }
 
-/// Which of brightness (luma) and colour (chroma) a pass cleans.
 #[derive(Debug, Clone, Copy, Default)]
 struct On {
     luma: bool,
@@ -93,13 +87,11 @@ impl On {
     }
 }
 
-/// The lowest `width` bits of a value, moved to bit `lsb`.
 fn field(value: u32, lsb: u32, width: u32) -> u32 {
     (value & ((1 << width) - 1)) << lsb
 }
 
-/// Puts values into empty registers from `word` on, one at each of the bits `lsbs`. Returns the
-/// next register.
+/// One value at each of the bits `lsbs`, from `word` on. Returns the next register.
 fn pack(w: &mut Registers, word: usize, values: &[u32], lsbs: &[u32], width: u32) -> usize {
     for (row, out) in values.chunks(lsbs.len()).zip(&mut w[word..]) {
         *out |= row.iter().zip(lsbs).fold(0, |all, (value, lsb)| all | field(*value, *lsb, width));
@@ -107,7 +99,6 @@ fn pack(w: &mut Registers, word: usize, values: &[u32], lsbs: &[u32], width: u32
     word + values.len().div_ceil(lsbs.len())
 }
 
-/// `share` 128ths of a value.
 fn scale(value: u32, share: u32) -> u32 {
     value.wrapping_mul(share) >> 7
 }
@@ -120,9 +111,8 @@ fn byte(value: u32) -> u8 {
     value.min(255) as u8
 }
 
-/// Lenses darken towards the corners, so there is more noise there once that is corrected.
-/// These tables raise the thresholds with the distance from the centre. A pass has its own
-/// tables, or takes those of the full size and pulls them towards 128 (no change).
+/// Correcting the lens shading amplifies noise, so thresholds rise towards the corners.
+/// 128 is no change.
 fn lens_tables(full: &Words, c: &Words, w: &mut Registers) {
     let table = |first: usize, influence: usize| -> [u32; 17] {
         std::array::from_fn(|i| {
@@ -157,8 +147,7 @@ fn axis(full: u32, centre: u32, size: u32, weight: u32, scale: u32) -> (u32, u64
     (position as u32, weighted.wrapping_mul(weighted) >> 10)
 }
 
-/// The ellipse around the lens centre along which the noise grows: for each axis where it starts
-/// and its step for a pixel, then how far both are shifted to fit into the registers.
+/// For each axis the start of the ellipse and its step for a pixel, then the shifts of both.
 fn falloff(picture: Picture, centre: [u32; 2], [width, height]: [u32; 2], weight: u32, scale: u32) -> [u32; 8] {
     let weight_y = 0x10000u32.wrapping_sub(weight);
     let (x, square_x) = axis(picture.width, centre[0], width, weight, scale);
@@ -185,7 +174,6 @@ fn falloff(picture: Picture, centre: [u32; 2], [width, height]: [u32; 2], weight
     [at_x, signed(step_x as u32, 17), at_y, 0, signed(step_y as u32, 17), 0, shift as u32, 0]
 }
 
-/// The lowest `width` bits as a signed number.
 fn signed(value: u32, width: u32) -> u32 {
     ((value << (32 - width)) as i32 >> (32 - width)) as u32
 }
@@ -213,7 +201,6 @@ mod tests {
         Tree::Members(all.into_iter().map(|(name, node)| (name.into(), node)).collect())
     }
 
-    /// Tuning for two scene ranges with two gains each, with a number from `next` for everything.
     fn tuning(mut next: impl FnMut() -> f64) -> Tree {
         let mut list = |count: usize| Tree::List((0..count).map(|_| Tree::Number(next())).collect());
         let range = |from: f64, to: f64| Tree::List(vec![Tree::Number(from), Tree::Number(to)]);
@@ -249,7 +236,6 @@ mod tests {
         }
     }
 
-    /// Bad tuning gives useless settings, but it does not stop the program.
     #[test]
     fn survives_any_tuning() {
         let extremes = [0.0, 1.0, -1.0, 2.5, 16.0, 129.0, 65536.0, 1e6, -1e6, 2147483648.0, -1e30, 1e30];
@@ -261,14 +247,12 @@ mod tests {
         assert!(run(f64::NAN, PHOTO).is_err() && run(1.0, Picture { passes: 5, ..PHOTO }).is_err());
         assert!(run(1.0, Picture { width: 99, ..PHOTO }).is_err());
         assert!(run(1.0, PHOTO).is_ok_and(|out| out.iq[0] == 1 && out.iq[FRAME] == 33));
-        // All switches are off: nothing but the frame, and no noise model for the lens.
         let off = run(0.0, PHOTO).unwrap();
         assert!(off.regs[0].iter().enumerate().all(|(i, w)| *w == if i == 69 { 0x100 } else { 0 }));
         assert_eq!(off.iq[..PARAMETERS], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 33]);
     }
 
-    /// Mostly the numbers at which the arithmetic takes another way. The sum was calculated with
-    /// the Python program from which the reference itself was ported.
+    /// Numbers at which the arithmetic takes another way. The sum is from the reference's Python program.
     #[test]
     fn takes_every_way_like_the_original() {
         let choice = [

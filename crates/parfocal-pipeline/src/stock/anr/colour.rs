@@ -1,5 +1,4 @@
-//! Cleaning that depends on the colour, such as skin or sky, and the filter for wide coloured
-//! blotches.
+//! Noise cleaning by colour, such as skin or sky, and the filter for wide coloured blotches.
 
 use super::blend;
 use super::tuning::*;
@@ -59,8 +58,7 @@ pub fn by_colour(c: &Words, next: On, w: &mut Registers) {
     pack(w, 276, &transitions, &[0, 8, 16, 24], 8);
 }
 
-/// A limit in the units of the hardware. Mode 1 measures the distance in another way, which
-/// gives larger values.
+/// In the units of the hardware. Mode 1 measures the distance in another way, with larger values.
 fn saturation(limit: u32, mode: u32) -> u32 {
     let limit = match mode {
         1 => limit.wrapping_mul(0x12_a038).wrapping_add(0x8_0000) as i32 >> 20,
@@ -102,7 +100,6 @@ pub fn wide_chroma(c: &Words, w: &mut Registers) {
         return;
     }
 
-    // How many neighbours may show detail: fewer when they count more.
     let counts = |first: usize| {
         let (near, far) = (c[first + 1], c[first + 2]);
         (u32::from(c[first] == 0), 128u32.wrapping_sub(near), 128u32.saturating_sub(far.wrapping_mul(near) >> 4))

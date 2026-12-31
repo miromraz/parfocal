@@ -1,10 +1,9 @@
-//! The colours of the picture: the colour matrix, the gamma curves, less colour in dark parts
-//! and shifts of single hues, each for the light of the scene.
+//! Colour matrix, gamma curves, chroma suppression and shifts of single hues.
 
 use super::maths::{blend, pair_of, region_pair, require, Pair};
 use super::{Refused, Result, Shot, Tree};
 
-/// To the nearest whole number, halves away from zero.
+/// Halves away from zero.
 pub(super) fn round_i32(v: f32) -> Result<i32> {
     require(v.is_finite(), "a value is not a number")?;
     Ok(v.round() as i32)
@@ -14,8 +13,7 @@ pub(super) fn exactly<T, const N: usize>(values: Vec<T>, what: &str) -> Result<[
     values.try_into().map_err(|_| Refused(what.into()))
 }
 
-/// The regions of `entry`, in one group for each range of the DRC gain. `led`: only those for
-/// pictures without flash (0) or with it (1).
+/// `led`: only regions for pictures without flash (0) or with it (1).
 fn drc_groups<'a>(entry: &'a Tree, led: Option<f64>) -> Result<Vec<Vec<&'a Tree>>> {
     let selection = |region: &'a Tree, key| region.get("selection")?.get(key);
     let mut groups: Vec<Vec<&Tree>> = Vec::new();
@@ -38,8 +36,6 @@ fn drc_groups<'a>(entry: &'a Tree, led: Option<f64>) -> Result<Vec<Vec<&'a Tree>
     Ok(groups)
 }
 
-/// The regions for pictures without flash (0) or with it (1), of an entry that does not depend on
-/// the DRC gain.
 fn regions(entry: &Tree, led: f64) -> Result<Vec<&Tree>> {
     let [group] = exactly(drc_groups(entry, Some(led))?, "the tuning has several DRC ranges")?;
     Ok(group)
@@ -50,7 +46,6 @@ fn pair_for(regions: &[&Tree], key: &str, value: f64) -> Result<Pair> {
     region_pair(&ranges, value)
 }
 
-/// What the brightness of the scene is measured by.
 #[derive(Clone, Copy)]
 enum Exposure {
     Lux(f64),
@@ -74,7 +69,7 @@ impl Exposure {
     }
 }
 
-/// `values` of the tables for this light, mixed by its colour first, then by the exposure.
+/// Mixed by the colour of the light first, then by the exposure.
 fn by_light(
     regions: &[&Tree],
     exposure: Pair,
@@ -89,9 +84,7 @@ fn by_light(
     blend(&by_colour(exposure.a)?, &by_colour(exposure.b)?, exposure.ratio)
 }
 
-/// How far a photo with flash is from the usual tuning (0) to that for the flash (1). `led` is how
-/// many times brighter the lamp makes the scene. The tuning has the two ends beside its rows for the
-/// flash, if it has those.
+/// From the usual tuning (0) to that for the flash (1). `led` is the lamp's factor of brightness.
 pub(super) fn lamp_ratio(tuning: &Tree, led: f64) -> Result<f32> {
     let Some(ends) = tuning.member("led").filter(|_| led > 0.0) else { return Ok(0.0) };
     let [start, end] = exactly::<_, 2>(ends.numbers()?, "the ends for the flash")?.map(|v| v as f32);
@@ -99,7 +92,6 @@ pub(super) fn lamp_ratio(tuning: &Tree, led: f64) -> Result<f32> {
     Ok(((led as f32 - start) / (end - start)).clamp(0.0, 1.0))
 }
 
-/// The values `key` of the tables for this light, and for as much of the lamp's light.
 fn with_lamp(entry: &Tree, led: f64, exposure: Exposure, cct: f64, key: &str) -> Result<Vec<f64>> {
     let values = |index| {
         let regions = regions(entry, index)?;
@@ -111,8 +103,7 @@ fn with_lamp(entry: &Tree, led: f64, exposure: Exposure, cct: f64, key: &str) ->
     }
 }
 
-/// The colour matrix: 9 coefficients in 1/128, row by row for red, green and blue, then 3
-/// offsets.
+/// 9 coefficients in 1/128, row by row for red, green and blue, then 3 offsets.
 pub fn cc13(entry: &Tree, cct: f64, lux: f64, gain: f64, led: f64) -> Result<[u32; 12]> {
     let exposure = Exposure::of(entry, lux, gain)?;
     let values = |key| with_lamp(entry, led, exposure, cct, key);
@@ -135,7 +126,6 @@ fn coefficients(matrix: [f32; 9], offsets: [f64; 3]) -> Result<[u32; 12]> {
     Ok(out)
 }
 
-/// The same with the matrix that came with the light, if there is one.
 pub fn colour_matrix(tree: &Tree, shot: &Shot) -> Result<[u32; 12]> {
     match shot.matrix {
         Some(matrix) => coefficients(matrix, [0.0; 3]),
@@ -143,8 +133,7 @@ pub fn colour_matrix(tree: &Tree, shot: &Shot) -> Result<[u32; 12]> {
     }
 }
 
-/// The conversion to brightness and colour: 3 weights of brightness in 1/256 and its offset, 8
-/// weights of colour in 1/256, and the middle of both colours.
+/// 3 weights of brightness and 8 of colour in 1/256, with their offsets.
 pub fn cv12(entry: &Tree, cct: f64, lux: f64, gain: f64) -> Result<[u32; 14]> {
     let regions = regions(entry, 0.0)?;
     let exposure = Exposure::of(entry, lux, gain)?.pair(&regions)?;
@@ -156,7 +145,7 @@ pub fn cv12(entry: &Tree, cct: f64, lux: f64, gain: f64) -> Result<[u32; 14]> {
     Ok(out)
 }
 
-/// The gamma curves for green, blue and red, 257 knots each.
+/// For green, blue and red, 257 knots each.
 pub fn gamma15(entry: &Tree, cct: f64, lux: f64, gain: f64) -> Result<[u16; 3 * 257]> {
     let regions = regions(entry, 0.0)?;
     let exposure = Exposure::of(entry, lux, gain)?.pair(&regions)?;
@@ -177,7 +166,6 @@ pub fn gamma15(entry: &Tree, cct: f64, lux: f64, gain: f64) -> Result<[u16; 3 * 
     Ok(out)
 }
 
-/// The curve of one colour. There can be a single one for all.
 fn channel<'a>(table: &'a Tree, name: &str) -> Result<&'a Tree> {
     let channels = table.get("channels")?.items();
     match channels {
@@ -190,8 +178,7 @@ fn channel<'a>(table: &'a Tree, name: &str) -> Result<&'a Tree> {
     }
 }
 
-/// Chroma suppression: takes colour away where the picture is dark or has little colour, since
-/// it is mostly noise there. Five tables of 16 values, two in each word, and two scales.
+/// Less colour where the picture is dark. Five tables of 16 values, two in each word, two scales.
 pub fn cs20(entry: &Tree, lux: f64, gain: f64, drc: f64) -> Result<[u32; 42]> {
     let groups = drc_groups(entry, None)?;
     let firsts: Vec<_> = groups.iter().map(|group| group[0]).collect();
@@ -244,13 +231,11 @@ pub fn cs20(entry: &Tree, lux: f64, gain: f64, drc: f64) -> Result<[u32; 42]> {
     Ok(out)
 }
 
-/// The number of hues and of saturations in the tables of [`tdl10`]. The last hue is the first
-/// one again.
+/// The tables of [`tdl10`]. The last hue is the first one again.
 const HUES: usize = 25;
 const SATURATIONS: usize = 16;
 
-/// Shifts of hue and saturation, each by a table over both: the settings, the two tables in 8
-/// banks of 112, and their grid.
+/// The settings, the two tables in 8 banks of 112, and their grid.
 pub fn tdl10(entry: &Tree, cct: f64, lux: f64, gain: f64, led: f64) -> Result<[u32; 987]> {
     let root = Root::new(entry)?;
     let exposure = if root.by_lux { Exposure::Lux(lux) } else { Exposure::Gain(gain) };
@@ -299,26 +284,22 @@ pub fn tdl10(entry: &Tree, cct: f64, lux: f64, gain: f64, led: f64) -> Result<[u
     exactly(out, "TDL: a wrong number of results")
 }
 
-/// Limits for brightness and colour between which coloured edges are found, or `None` when the
-/// gain is too high for that.
+/// `None` when the gain is too high to look for coloured edges.
 pub fn cac22(rows: &Tree, gain: f64) -> Result<Option<[u32; 4]>> {
     let pair = pair_of(rows, "gain", gain)?;
     let values = |row: usize| rows.item(row)?.get("v")?.numbers();
     let (low, high) = (values(pair.a)?, values(pair.b)?);
     let mixed: [f64; 5] = exactly(blend(&low, &high, pair.ratio)?, "coloured edges")?;
-    // The switch does not mix.
     let on = if pair.ratio == 1.0 { high[0] } else { low[0] };
     let [_, limits @ ..] = mixed.map(|v| (v + 0.5) as u32);
     Ok((on != 0.0).then_some(limits))
 }
 
-/// `one / span`, rounded up.
 fn reciprocal(one: i32, span: i32, limit: u32) -> u32 {
     ((one as f32 / span as f32).ceil() as u32).min(limit)
 }
 
-/// The part of the TDL tuning that does not depend on the light. The tuning has it as the 40
-/// `u64` of the original file, with pairs of `f32` in some of them.
+/// The 40 `u64` of the original file, with pairs of `f32` in some of them.
 struct Root {
     slots: [u64; 40],
     by_lux: bool,
@@ -339,7 +320,6 @@ impl Root {
         })
     }
 
-    /// The `f32` at an offset in bytes.
     fn float(&self, at: usize) -> f32 {
         f32::from_bits((self.slots[at / 8] >> (8 * (at % 8))) as u32)
     }
@@ -396,7 +376,6 @@ mod tests {
         };
         let ratio = |led| lamp_ratio(&tuning(&[1.0, 2.0]), led).unwrap();
         assert_eq!([0.0, 0.5, 1.0, 1.25, 2.0, 300.0].map(ratio), [0.0, 0.0, 0.0, 0.25, 1.0, 1.0]);
-        // Without rows for the flash, or without numbers that make sense.
         assert_eq!(lamp_ratio(&Tree::Members(vec![]), 50.0), Ok(0.0));
         assert!([&[1.0, 1.0][..], &[1.0], &[f64::NAN, 2.0]]
             .iter()

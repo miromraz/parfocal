@@ -41,30 +41,24 @@ const TF_DC_REGS: u32 = BASE + 24;
 const ICA2_LUT: u32 = BASE + 25;
 const CAC: u32 = BASE + 26;
 
-/// Every stage but the one that adds grain, for a tuning that does not say.
 const ALL_STAGES: u32 = 0x3ff;
 /// Sizes of the picture that the program filters: 1/1, 1/4 and 1/16.
 pub const PASSES: usize = 3;
-/// The stage that adds grain. Some tunings hide what the noise filters leave behind it.
 const GRAIN: u32 = 1 << 10;
 /// The stage that takes off coloured edges. Not all versions of the processor have it.
 const EDGES: u32 = 1 << 11;
-/// Smaller changes of the light do not count.
 const SAME: f64 = 1e-9;
 
-/// Controls with their content, in the order in which they have to be set.
+/// In the order in which they have to be set.
 pub type Controls = Vec<(u32, Vec<u8>)>;
 
-/// The settings of one stream, frame by frame.
 pub struct Video {
     tree: Tree,
     picture: Picture,
     gamma: Vec<f64>,
     frames: u32,
-    /// The tone mapping starts without a past for this many frames, until the first measured
-    /// light.
+    /// Frames without a past for the tone mapping, until the first measured light.
     no_past: u32,
-    /// What `held` was calculated for, and whether that had a frame to compare with.
     held_for: Option<([f32; 4], Option<[f32; 9]>, bool)>,
     held: Controls,
     lux: f64,
@@ -73,8 +67,7 @@ pub struct Video {
 }
 
 impl Video {
-    /// `width` and `height` are the size of the processor's input. `passes` is 1 for a
-    /// program that filters only that, and else `PASSES`.
+    /// `passes` is 1 or `PASSES`.
     pub fn new(tree: Tree, (width, height): (u32, u32), passes: usize, fps: u32) -> Result<Self> {
         Ok(Self {
             gamma: tree.get("ltm_gamma")?.numbers()?,
@@ -90,9 +83,7 @@ impl Video {
         })
     }
 
-    /// The next frame's controls. `id` varies the noise that hides steps between colours.
-    /// `vectors` say what moved since the frame before. Without them the filter over time
-    /// has to be reset, as on the first frame. With a single pass their content is not used.
+    /// `id` varies the dither. Without `vectors`, the filter over time is reset.
     pub fn controls(&mut self, id: u32, shot: &Shot, vectors: Option<&[u8]>) -> Result<Controls> {
         self.frames += 1;
         let vectors = vectors.filter(|_| self.frames > 1);
@@ -103,14 +94,12 @@ impl Video {
         self.moved(id, shot, &moved, vectors.is_some())
     }
 
-    /// `compared`: there is a frame before, from which `moved` starts.
     fn moved(&mut self, id: u32, shot: &Shot, moved: &Moved, compared: bool) -> Result<Controls> {
         // The original calculates again only when one of these changes.
         let light = [shot.gain, shot.lux, shot.temperature_k, shot.contrast].map(|v| v as f32);
         let previous_lux = if self.frames <= self.no_past { shot.lux } else { self.lux };
         self.lux = shot.lux;
         let same = |old: &[f32]| light.iter().zip(old).all(|(new, old)| f64::from(new - old).abs() < SAME);
-        // After a failure, start over with the next frame.
         let (steady, steady_grain, before) = match self.held_for.take() {
             // The contrast makes no difference to the grain.
             Some((old, matrix, compared)) => (same(&old) && matrix == shot.matrix, same(&old[..3]), Some(compared)),
@@ -118,8 +107,7 @@ impl Video {
         };
         if !steady || before != Some(compared) {
             let mut new = self.calculate(id, shot, previous_lux, moved.confidence, compared)?;
-            // Whether there is a frame to compare with makes no difference to these two. They
-            // keep the noise of the frame that they were calculated for.
+            // The original keeps the noise of the frame that these two were calculated for.
             for (new, old) in new.iter_mut().zip(&self.held) {
                 if match new.0 {
                     ANR_PARAMS | ANR_REGS | ANR_DC_PARAMS | ANR_DC_REGS => steady,
@@ -161,8 +149,7 @@ impl Video {
             controls.push((TF_DC_REGS, bytes(&time.regs[1..3].concat())));
         } else {
             controls.extend([INPUT_ICA, TF_ICA].map(|id| (id, bytes(&input_filter()))));
-            // This program leaves out two parts of the noise filter in a stream, or the firmware
-            // hangs: that for grains in brightness and in colour, and the second filter.
+            // Without this, the firmware hangs in this program.
             for (id, data) in &mut controls {
                 if *id == ANR_PARAMS {
                     data[4..16].copy_from_slice(&bytes(&[1; 3]));
@@ -176,8 +163,6 @@ impl Video {
     }
 }
 
-/// What a photo needs as well as a stream. `id` varies the noise that hides steps between
-/// colours. The order is that of the original's photos.
 pub(super) fn common(
     tree: &Tree,
     shot: &Shot,
@@ -236,7 +221,7 @@ pub(super) fn common(
     Ok(controls)
 }
 
-/// Take off coloured edges, unless the tuning does not or the gain is too high for that.
+/// Unless the gain is too high for that.
 pub(super) fn coloured_edges(tree: &Tree, gain: f64, controls: &mut Controls, stages: &mut u32) -> Result<()> {
     if let Some(edges) = tree.member("cac22") {
         match cac22(edges, gain)? {
@@ -247,14 +232,12 @@ pub(super) fn coloured_edges(tree: &Tree, gain: f64, controls: &mut Controls, st
     Ok(())
 }
 
-/// Turn the stage for grain off.
 pub fn without_grain(controls: &mut Controls) {
     for (_, stages) in controls.iter_mut().filter(|(id, _)| *id == STAGES) {
         stages[1] &= !(GRAIN >> 8) as u8;
     }
 }
 
-/// A control that the tuning has as it is, in `N` numbers.
 fn given<const N: usize>(tree: &Tree, name: &str) -> Result<Vec<u8>> {
     let numbers: [f64; N] = exactly(tree.get(name)?.numbers()?, "a fixed control has a wrong size")?;
     Ok(bytes(&numbers.map(|v| v as u32)))
@@ -282,7 +265,6 @@ mod tests {
         assert_eq!(controls, [(GRA, vec![7; 4]), (STAGES, bytes(&[ALL_STAGES | EDGES]))]);
     }
 
-    /// `PARFOCAL_TREES` is a directory with the `.tree` files of streams.
     #[test]
     #[ignore = "needs the manufacturer's tuning"]
     fn accepts_every_light() {
@@ -350,7 +332,6 @@ mod tests {
                 };
                 stream.frames += 1;
                 stream.no_past = no_past as u32;
-                // The recordings lack the motion. See the tool that made this test's data.
                 let moved = Moved { confidence: confidence as u32, transform: IDENTITY };
                 stream.moved(id as u32, &shot, &moved, compared == 1.0)
             }
@@ -368,8 +349,7 @@ mod tests {
                 else {
                     panic!("short input")
                 };
-                // The contrast is the ratio of two sensitivities, and the gain that of the
-                // exposure in between.
+                // The contrast is the ratio of two sensitivities, and the gain that of the one in between.
                 let shot = Shot {
                     gain: safe,
                     lux,

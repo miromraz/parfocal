@@ -1,6 +1,4 @@
-//! One block of settings for the image processor, as its driver reads it.
-
-/// A block with its header: `u16` kind, `u16` flags, `u32` size.
+/// Header: `u16` kind, `u16` flags, `u32` size.
 pub struct Block(Vec<u8>);
 
 impl Block {
@@ -22,7 +20,6 @@ impl Block {
         self.bytes(values.into_iter().flat_map(u32::to_le_bytes))
     }
 
-    /// Fill up to the size that the driver expects.
     pub fn finish(mut self, size: usize) -> Vec<u8> {
         debug_assert!(self.0.len() <= size && size % 8 == 0);
         self.0.resize(size, 0);

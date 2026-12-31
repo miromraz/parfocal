@@ -1,8 +1,5 @@
-//! The program that runs the manufacturer's own libraries for photos of several frames, in a
-//! closed environment. It is private to the owner of the phone. Without it, photos have a
-//! single frame.
-//!
-//! One connection is one photo. A request can carry buffers, and each gets one answer.
+//! Runs the manufacturer's own libraries for photos of several frames, in a program that is private
+//! to the owner of the phone. One connection is one photo.
 
 use crate::{Error, Result};
 use parfocal_v4l2::{DmaBuf, PixelFormat};
@@ -18,16 +15,13 @@ use std::{
 };
 
 const SOCKET: &str = "/run/a52q-3a/mf.sock";
-/// Buffers of one request.
 const BUFFERS: usize = 5;
 const WORDS: usize = 16;
 
 pub(crate) struct Helper(UnixStream);
 
-/// How the first raw frame of a photo was taken.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Light {
-    /// The helper's number of the camera.
     pub camera: u32,
     pub seconds: f32,
     pub iso: f32,
@@ -52,8 +46,7 @@ impl Helper {
         UnixStream::connect(SOCKET).map(Self).map_err(|e| failed("connection", e))
     }
 
-    /// Where the second picture shows the points of the first, which both have this size. Both
-    /// have one byte for each pixel.
+    /// Where the second picture shows the points of the first. Both have one byte for each pixel.
     pub fn align(&mut self, pictures: [&DmaBuf; 2], (width, height): (u32, u32)) -> Result<[f32; 9]> {
         let mut request = [0; WORDS];
         request[0] = u32::from(b'R');
@@ -62,7 +55,6 @@ impl Helper {
         Ok(std::array::from_fn(|i| f32::from_bits(answer[7 + i])))
     }
 
-    /// Merge raw frames with 10 bits, packed as cameras send them, into another one.
     pub fn night(&mut self, light: &Light, raw: PixelFormat, frames: &[&DmaBuf], merged: &DmaBuf) -> Result<()> {
         // It takes a tenth of a second for each frame, and a second for the end.
         let mut call = |name, buffers: &[&DmaBuf], seconds| {
@@ -76,11 +68,9 @@ impl Helper {
         call(b'E', &[merged], 20).map(drop)
     }
 
-    /// The faces in the pictures that `hdr` merges next, as fractions of them. For photos in the
-    /// night the original's library does not use them.
+    /// The faces in the pictures that `hdr` merges next, as fractions of them.
     pub fn faces(&mut self, light: &Light, picture: PixelFormat, faces: &[[f64; 4]]) -> Result<()> {
         let (width, height) = (f64::from(picture.width), f64::from(picture.height));
-        // The detector has no more.
         for [left, top, w, h] in faces.iter().take(10) {
             let sides = [left * width, top * height, (left + w) * width, (top + h) * height].map(|v| v as u32);
             // The helper ends on any other, and there would be no photo.
@@ -94,8 +84,7 @@ impl Helper {
         Ok(())
     }
 
-    /// Merge pictures with these corrections of the exposure in stops into `photo`. The first
-    /// one is the reference.
+    /// With corrections of the exposure in stops. The first picture is the reference.
     pub fn hdr(
         &mut self,
         light: &Light,
@@ -131,7 +120,6 @@ impl Helper {
         Ok(())
     }
 
-    /// The answer starts with a status, which this checks, and the time it took.
     fn call<B: AsFd>(&mut self, request: &[u32; WORDS], buffers: &[B], patience: Duration) -> Result<[u32; WORDS]> {
         let what = format!("request {}", char::from(request[0] as u8));
         let limits = self.0.set_write_timeout(Some(patience)).and_then(|()| self.0.set_read_timeout(Some(patience)));
@@ -154,7 +142,6 @@ fn failed(what: &str, e: io::Error) -> Error {
     Error::Unsupported(format!("photo helper, {what}: {e}"))
 }
 
-/// Ordinary memory that other programs can use, too.
 fn shared(data: &[u8]) -> io::Result<File> {
     // SAFETY: static, nul-terminated name. The new descriptor belongs to nobody else.
     let mut file = unsafe {
@@ -167,7 +154,6 @@ fn shared(data: &[u8]) -> io::Result<File> {
     Ok(file)
 }
 
-/// Send bytes and descriptors in one message.
 fn send(socket: &UnixStream, data: &[u8], buffers: &[BorrowedFd]) -> io::Result<()> {
     assert!(buffers.len() <= BUFFERS);
     let fds: Vec<libc::c_int> = buffers.iter().map(AsRawFd::as_raw_fd).collect();
@@ -236,7 +222,6 @@ mod tests {
         let mut helper = Helper(ours);
         let light = Light { camera: 2, seconds: 0.01, iso: 100.0, white_balance: [1.0; 2], lux: 200 };
         let photo = PixelFormat { width: 4624, height: 3468, fourcc: parfocal_v4l2::FourCc(0), stride: 4672, size: 0 };
-        // Two in the photo, one of them at its corner, and one that is less than a pixel.
         let faces = [[0.25, 0.5, 0.125, 0.25], [0.1, 0.1, 1e-6, 0.1], [0.75, 0.75, 0.25, 0.25]];
         theirs.write_all(&[0; 2 * 4 * WORDS]).unwrap();
         helper.faces(&light, photo, &faces).unwrap();

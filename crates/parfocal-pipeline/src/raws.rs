@@ -1,5 +1,4 @@
-//! The sensor's raw frames beside the processed pictures, for photos while a stream runs. They
-//! come through another output of the same VFE.
+//! The sensor's raw frames beside the processed pictures, through another output of the same VFE.
 
 use crate::{Error, Result};
 use parfocal_discovery::MediaGraph;
@@ -9,8 +8,7 @@ use std::{
     os::fd::{AsFd, BorrowedFd},
 };
 
-/// How far the time between the first and the last line of a frame can be from the calculated
-/// one. The next frame is 33 ms away.
+/// Deviation from the calculated readout time. The next frame is 33 ms away.
 const TOLERANCE_NS: i64 = 8_000_000;
 
 pub(crate) struct Raws {
@@ -20,12 +18,10 @@ pub(crate) struct Raws {
     numbers: Numbers,
 }
 
-/// Links from the CSID behind `pixels`, its link to the pixel path, to the node for raw frames.
 pub(crate) fn links(graph: &MediaGraph, pixels: &Link) -> Option<[Link; 2]> {
     let vfe = graph.entities.get(&pixels.sink.entity)?.name.strip_suffix("pix")?;
     // Source pad 3 of a CSID carries virtual channel 0 to the third RDI, also while PIX runs. On
-    // the SM7150 that RDI makes the pixel path report an error with every frame. The first one,
-    // on source pad 1 like the pixel path, does not.
+    // the SM7150 that RDI makes the pixel path report an error with every frame, so use the first.
     let (pad, rdi) = if super::camss::delivers_whole(graph) { (1, "rdi0") } else { (3, "rdi2") };
     let named = |l: &&Link| graph.entities.get(&l.sink.entity).is_some_and(|e| e.name == format!("{vfe}{rdi}"));
     let first = graph.outgoing(pixels.source.entity).filter(|l| l.source.index == pad).find(named)?;
@@ -33,7 +29,7 @@ pub(crate) fn links(graph: &MediaGraph, pixels: &Link) -> Option<[Link; 2]> {
 }
 
 impl Raws {
-    /// The links have to be enabled. `readout_ns` is the time from the first line of a frame to the last.
+    /// The links have to be enabled.
     pub fn open(
         graph: &MediaGraph,
         links: &[Link; 2],
@@ -80,12 +76,10 @@ impl Raws {
         self.pool.as_fd()
     }
 
-    /// A processed frame came.
     pub fn saw(&mut self, frame: &Frame) {
         self.numbers.saw(frame.sequence, frame.timestamp_ns);
     }
 
-    /// The next raw frame, with the number and time of the picture that shows the same.
     pub fn take(&mut self) -> Result<Option<Frame>> {
         let whole = self.format.stride * self.format.height;
         while let Some(frame) = self.pool.dequeue()? {
@@ -109,11 +103,9 @@ impl Raws {
     }
 }
 
-/// The two outputs count on their own, and their times differ: pictures have that of their
-/// first line, and raw frames the one when they were complete.
+/// Pictures have the time of their first line, and raw frames the one when they were complete.
 pub(crate) struct Numbers {
     readout_ns: i64,
-    /// Number and time of the last pictures, oldest first.
     pictures: VecDeque<(u32, i64)>,
     pub waiting: VecDeque<Frame>,
 }
@@ -130,8 +122,7 @@ impl Numbers {
         }
     }
 
-    /// The oldest raw frame once its picture is known, with that one's number and time.
-    /// Without them, the picture was lost.
+    /// Without a number and time, the picture was lost.
     pub fn next(&mut self) -> Option<(Frame, Option<(u32, i64)>)> {
         let start = self.waiting.front()?.timestamp_ns - self.readout_ns;
         let found = self.pictures.iter().find(|p| (p.1 - start).abs() <= TOLERANCE_NS).copied();
@@ -152,12 +143,10 @@ mod tests {
         let raw =
             |index, ms: i64| Frame { index, sequence: 0, timestamp_ns: ms * 1_000_000, bytes_used: 1, corrupt: false };
         let mut n = Numbers::new(33_000_000);
-        // The raw frame can come before its picture.
         n.waiting.push_back(raw(0, 133));
         assert_eq!(n.next(), None);
         n.saw(7, 100_000_000);
         assert_eq!(n.next().unwrap().1, Some((7, 100_000_000)));
-        // Picture 8 was lost, and 9 shows that it will not come any more.
         n.waiting.extend([raw(1, 167), raw(2, 201)]);
         assert_eq!(n.next(), None);
         n.saw(9, 167_000_000);

@@ -1,5 +1,4 @@
-//! The main filter. It compares each pixel with its neighbours, tells flat areas from edges, and
-//! averages along what it finds. How different a neighbour may be depends on brightness and colour.
+//! The main filter. It tells flat areas from edges, and averages along what it finds.
 
 use super::tuning::*;
 use super::{field, pack, On, Registers};
@@ -63,8 +62,7 @@ const LUMA_GAINS: [[u32; 4]; 5] =
     [[16, 16, 16, 16], [16, 18, 24, 26], [16, 21, 32, 37], [16, 26, 48, 58], [16, 32, 64, 80]];
 const CHROMA_GAINS: [[u32; 4]; 4] = [[16, 16, 16, 16], [16, 19, 26, 29], [16, 25, 44, 53], [16, 32, 64, 80]];
 
-/// The gains on derivatives when the flatness for the next size is judged: a code of 6 bits for
-/// each kernel size. The second and third register have 3/4 and 1/2 of the first one's gains.
+/// A code of 6 bits for each kernel size. The other registers have 3/4 and 1/2 of the gains.
 fn flatness_gains(scale: u32, gains: &[[u32; 4]]) -> [u32; 3] {
     /// The scales 16 to 80 in the steps that the original has.
     const STEPS: [u32; 65] = [
@@ -97,8 +95,7 @@ fn flatness_gains(scale: u32, gains: &[[u32; 4]]) -> [u32; 3] {
     words
 }
 
-/// The weights for the average, on edges and in flat areas: from the tuning, unless they add up
-/// to more than 256, or ready ones.
+/// From the tuning, unless the weights add up to more than 256, or ready ones.
 fn luma_kernels(c: &Words, w: &mut Registers) {
     /// Finished registers by grain and by the size of the edge kernel (other, 1, 2, 3).
     const READY: [[u32; 4]; 4] = [
@@ -132,7 +129,6 @@ fn luma_kernels(c: &Words, w: &mut Registers) {
     w[195] = luma_derivatives(&c[LUMA_DERIVATIVES[0]..]);
 }
 
-/// Packs the centre and the shifts of the other weights. None if the sum is too large.
 fn manual_kernel(values: &[u32]) -> Option<u32> {
     /// Where each shift is, and how many pixels times 1/4 have that weight.
     const SHIFTS: [(u32, u32); 11] =
@@ -185,7 +181,6 @@ fn change(sensitivity: u32, scale: u32, offset: u32, width: u32) -> u32 {
     field(times(scale).min(63) as u32, 0, 6) | field(times(offset).clamp(-256, 255) as u32, 6, width)
 }
 
-/// Thresholds for the median's search for corners.
 fn chroma_corners(c: &Words, w: &mut Registers) {
     let [y, u, v] = CHROMA_THRESHOLDS.map(|first| first + CHANGES);
     let (luma, chroma) = (c[MEDIAN_CORNER_LUMA], c[MEDIAN_CORNER_CHROMA]);
@@ -195,12 +190,9 @@ fn chroma_corners(c: &Words, w: &mut Registers) {
     w[241] = change(chroma, c[v], c[v + 1], 9);
 }
 
-/// What happens to grey areas, where remaining colour noise is most visible.
 #[derive(Clone, Copy)]
 struct Grey {
-    /// They have thresholds of their own.
     thresholds: bool,
-    /// They are mixed with an average over all directions.
     round: u32,
 }
 
@@ -219,7 +211,6 @@ impl Grey {
 }
 
 fn grey_detection(c: &Words, grey: Grey, w: &mut Registers) {
-    // A ramp from grey at the low limit to coloured at the high one.
     let ramp = |first: usize| {
         let (low, high) = (c[first], c[first + 1]);
         let span = high.wrapping_sub(low).max(1 + (low >> 3));
@@ -240,7 +231,6 @@ fn grey_detection(c: &Words, grey: Grey, w: &mut Registers) {
     }
 }
 
-/// Which steps are left out.
 fn bypasses(c: &Words, on: On, flatness: [bool; 2], grey: Grey, w: &mut Registers) {
     let no_second = c[SECOND_DERIVATIVE] == 0;
     let left_out = [
@@ -268,10 +258,8 @@ fn bypasses(c: &Words, on: On, flatness: [bool; 2], grey: Grey, w: &mut Register
     }
 }
 
-/// Where the changes for other distances follow the tables and limits of a threshold.
 const CHANGES: usize = 27;
 
-/// The thresholds of y, u and v, with their limits, from the register `word` on.
 fn threshold_tables(c: &Words, [y, u, v]: [usize; 3], word: usize, w: &mut Registers) {
     let parts = |first: usize| {
         let table = &c[first..first + CHANGES];
@@ -289,7 +277,6 @@ fn threshold_tables(c: &Words, [y, u, v]: [usize; 3], word: usize, w: &mut Regis
     }
 }
 
-/// The changes of one threshold, a register for each pair of scale and offset.
 fn threshold_changes(c: &Words, first: usize, words: &[usize], width: u32, w: &mut Registers) {
     for (pair, word) in c[first + CHANGES..].chunks(2).zip(words) {
         w[*word] = field(pair[0], 0, 6) | field(pair[1], 6, width);
