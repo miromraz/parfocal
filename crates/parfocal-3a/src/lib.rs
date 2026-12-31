@@ -7,7 +7,7 @@ mod focus;
 mod tuning;
 mod white_balance;
 
-pub use control::{ControlLoop, Manual, Processing, Reached, SensorRange, Settings};
+pub use control::{ControlLoop, Manual, Metering, Processing, Reached, SensorRange, Settings};
 pub use decision::{Decision, Light};
 pub use exposure::{Exposure, ExposureLimits, MeanLumaExposure};
 pub use focus::{ContrastFocus, FocusState};

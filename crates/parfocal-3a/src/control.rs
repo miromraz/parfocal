@@ -60,6 +60,17 @@ impl From<Exposure> for Reached {
     }
 }
 
+/// Which part of the picture counts for the exposure. Only a control service knows these.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Metering {
+    /// That of the stream's kind.
+    #[default]
+    Auto,
+    Matrix,
+    Centre,
+    Spot,
+}
+
 /// `None` leaves the value to the automatic control.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Manual {
@@ -75,6 +86,7 @@ pub struct Manual {
     pub spot: bool,
     pub focus_once: bool,
     pub flat: bool,
+    pub metering: Metering,
 }
 
 /// Runs exposure, white balance and focus for one stream.

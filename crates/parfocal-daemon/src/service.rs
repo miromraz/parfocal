@@ -1,7 +1,7 @@
 //! A client for services that decide exposure, white balance and focus instead of our own control.
 //! The messages are described in `docs/control-service.md`.
 
-use parfocal_3a::{Decision, Light};
+use parfocal_3a::{Decision, Light, Metering};
 use std::{
     io::{self, ErrorKind, Read, Write},
     net::Shutdown,
@@ -126,6 +126,7 @@ pub struct Wishes {
     pub compensation: f32,
     pub lock: bool,
     pub flat: bool,
+    pub metering: Metering,
     /// Left, top, width and height in fractions of the readout.
     pub touch: Option<[f32; 4]>,
     pub held: Held,
@@ -289,7 +290,8 @@ impl ExposureService {
         let [left, top, width, height] = wishes.touch.unwrap_or_default();
         let mut request = b"A3C1".to_vec();
         request.extend(wishes.compensation.clamp(-2.0, 2.0).to_le_bytes());
-        request.extend((u32::from(wishes.lock) + 2 * u32::from(wishes.flat)).to_le_bytes());
+        let flags = u32::from(wishes.lock) + 2 * u32::from(wishes.flat) + 4 * wishes.metering as u32;
+        request.extend(flags.to_le_bytes());
         request.extend([left, top, width, height].map(f32::to_le_bytes).concat());
         self.wire.send(request, 0);
     }
@@ -512,7 +514,7 @@ pub(crate) mod tests {
             client.write_all(&greeting()).unwrap();
             let mut wishes = [0; 28];
             client.read_exact(&mut wishes).unwrap();
-            assert_eq!((&wishes[..4], Fields(&wishes).float(4), Fields(&wishes).long(8)), (&b"A3C1"[..], 2.0, 1));
+            assert_eq!((&wishes[..4], Fields(&wishes).float(4), Fields(&wishes).long(8)), (&b"A3C1"[..], 2.0, 13));
             assert_eq!(Fields(&wishes).float(24), 0.25);
             for sequence in [5, 6] {
                 let mut request = vec![0; 28 + STATISTICS];
@@ -532,6 +534,7 @@ pub(crate) mod tests {
             compensation: 3.0,
             lock: true,
             flat: true,
+            metering: Metering::Spot,
             touch: Some([0.5, 0.5, 0.25, 0.25]),
             held: Held::Gain(2.0),
         };

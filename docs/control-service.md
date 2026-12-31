@@ -70,8 +70,16 @@ make photos of the raw frames. parfocal hands them on unread. Zeros mean that th
 yet.
 
 `A3C1` has no answer and holds for all later statistics: `f32` brightness correction in stops,
-`u32` 1 to lock the exposure, 2 to leave the tones to another program, 3 for both, 4 × `f32` left, top, width and height of the part that counts, as
-fractions of the readout. All zero means the whole picture. For the tones of another program, the
+`u32` flags, 4 × `f32` left, top, width and height of the part that counts, as
+fractions of the readout. All zero means the whole picture.
+
+| Flags | Meaning |
+|-|-|
+| bit 0 | lock the exposure |
+| bit 1 | leave the tones to another program |
+| bits 2 and 3 | metering: 0 that of the mode, 1 matrix, 2 centre, 3 spot |
+
+For the tones of another program, the
 service exposes as for a photo of several frames, makes the picture only as bright as the
 highlights allow, and answers with a flat curve: factors of 4096 and slopes of 0. parfocal sends
 the flag for tones only to services that advertise `A3Q3`. Older A52 services interpret any

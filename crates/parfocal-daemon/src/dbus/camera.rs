@@ -1,6 +1,6 @@
 use super::{Command, Requests};
 use crate::{flash::usable, photos::name_of, pw, stream::PHOTO_US, CameraDescription, Part, Picture, Status};
-use parfocal_3a::Manual;
+use parfocal_3a::{Manual, Metering};
 use parfocal_discovery::Facing;
 use std::{borrow::Cow, collections::HashMap};
 use zbus::{
@@ -30,6 +30,9 @@ fn part(part: [f64; 4]) -> fdo::Result<Option<Part>> {
         _ => Err(InvalidArgs("expected left, top, width and height within 0 to 1".into())),
     }
 }
+
+const METERING: [(&str, Metering); 4] =
+    [("auto", Metering::Auto), ("matrix", Metering::Matrix), ("centre", Metering::Centre), ("spot", Metering::Spot)];
 
 fn gains(rgb: Option<[f32; 3]>) -> Gains {
     let [r, g, b] = rgb.unwrap_or_default().map(f64::from);
@@ -236,6 +239,19 @@ impl Camera {
         self.apply(Manual { exposure_compensation: stops as f32, ..self.manual })
     }
 
+    /// `auto`, `matrix`, `centre` or `spot`. Needs a control service that knows it.
+    #[zbus(property)]
+    fn metering(&self) -> &'static str {
+        METERING.iter().find(|(_, metering)| *metering == self.manual.metering).map_or("auto", |(name, _)| name)
+    }
+
+    #[zbus(property)]
+    fn set_metering(&mut self, name: &str) -> fdo::Result<()> {
+        let found = METERING.iter().find(|(known, _)| *known == name);
+        let &(_, metering) = found.ok_or_else(|| InvalidArgs("expected auto, matrix, centre or spot".into()))?;
+        self.apply(Manual { metering, ..self.manual })
+    }
+
     #[zbus(property)]
     fn manual_white_balance(&self) -> Gains {
         gains(self.manual.white_balance)
@@ -359,6 +375,7 @@ mod tests {
         assert!(camera.set_manual_exposure_time(PHOTO_US + 1).is_err());
         assert!(camera.set_manual_focus_position(-2).is_err());
         assert!(camera.set_manual_focus_position(65536).is_err());
+        assert!(camera.set_metering("Spot").is_err());
         assert_eq!(camera.manual, Manual::default());
         assert!(camera.prepare_video(true).is_err());
         assert!(rx.try_recv().is_err());
@@ -368,6 +385,8 @@ mod tests {
         camera.set_exposure_compensation(-3.0).unwrap();
         camera.set_manual_white_balance(&(0.1, 1.0, 8.0).into()).unwrap();
         camera.set_manual_focus_position(0).unwrap();
+        camera.set_metering("centre").unwrap();
+        assert_eq!(camera.metering(), "centre");
         assert_eq!(
             camera.manual,
             Manual {
@@ -376,6 +395,7 @@ mod tests {
                 exposure_compensation: -3.0,
                 white_balance: Some([0.1, 1.0, 8.0]),
                 focus: Some(0),
+                metering: Metering::Centre,
                 ..Default::default()
             }
         );
@@ -384,6 +404,7 @@ mod tests {
         camera.set_manual_white_balance(&(0.0, 0.0, 0.0).into()).unwrap();
         camera.set_manual_focus_position(-1).unwrap();
         camera.set_exposure_compensation(0.0).unwrap();
+        camera.set_metering("auto").unwrap();
         assert_eq!(camera.manual, Manual::default());
     }
 }

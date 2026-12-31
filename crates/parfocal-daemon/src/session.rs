@@ -378,6 +378,7 @@ impl Session {
             lock: held == Held::Neither
                 && (manual.lock_time || manual.lock_gain || manual.exposure_us.is_some() || manual.gain.is_some()),
             flat: manual.flat,
+            metering: manual.metering,
             touch: meter.map(part),
             held,
         });
