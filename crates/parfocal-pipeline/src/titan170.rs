@@ -10,7 +10,7 @@ use crate::{
         ife::{change_shading, ife, shading_mesh, LENS_SHADING},
         temperature, Shot, Tree,
     },
-    Error, FocusWindows, FOCUS_BLOCK, IspSettings, RawStatistics, Result, ShadingMesh,
+    Error, FocusWindows, IspSettings, RawStatistics, Result, ShadingMesh, FOCUS_BLOCK,
 };
 use parfocal_3a::{light_index, FrameStats, LensShading};
 use parfocal_v4l2::{BayerOrder, FourCc, MbusFormat, MetaQueue, Rect};

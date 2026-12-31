@@ -54,12 +54,7 @@ impl Phase {
     /// channel.
     /// `readout_ns` is the time that the sensor takes for a frame. Only the SM7150's driver
     /// (`whole`) needs it.
-    pub fn open(
-        graph: &MediaGraph,
-        links: &[Link],
-        readout: MbusFormat,
-        whole: Option<i64>,
-    ) -> Result<Self> {
+    pub fn open(graph: &MediaGraph, links: &[Link], readout: MbusFormat, whole: Option<i64>) -> Result<Self> {
         let refused = || Error::Unsupported("the driver refuses phase images".into());
         let node = |id: u32| graph.entities.get(&id).and_then(|e| e.devnode.as_deref()).ok_or_else(refused);
         // The IMX363 has a line of focus pixels for every four lines of the picture. The driver

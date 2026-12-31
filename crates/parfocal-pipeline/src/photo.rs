@@ -197,10 +197,13 @@ pub(crate) fn processors(
     let size = (raw.width, raw.height);
     let large = (scale * size.0, scale * size.1);
     let (developer, [input, developed]) = converter(DEVELOPER, size, raw.fourcc, 0)?;
-    // The Pixel 4a's driver has no program for all sizes, only that of the streams for the full one.
+    // The driver has no program for the size of the Pixel 4a, only that of the streams. It then
+    // answers with another size.
     let (finisher, [pyramid, output]) = existing(FINISHER)
         .and_then(|node| Ok(Converter::open(&node, Some(unpadded(size, PYRAMID)), Some(unpadded(large, NV12)))?))
-        .or_else(|_| converter(SIMPLE, size, NV12, size.0))?;
+        .ok()
+        .filter(|(_, [_, output])| (output.width, output.height) == large)
+        .map_or_else(|| converter(SIMPLE, size, NV12, size.0), Ok)?;
     let same = |planes: &Planes, fourcc| (planes.width, planes.height, planes.fourcc) == (size.0, size.1, fourcc);
     let fits = same(&input, raw.fourcc)
         && input.stride == raw.stride
