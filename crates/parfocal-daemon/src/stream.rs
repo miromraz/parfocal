@@ -429,8 +429,8 @@ impl SoftIspCamera {
 
     /// Show this part of the picture, or with `None` what the app asks for.
     pub fn show(&mut self, part: Option<Part>) {
+        self.forget();
         self.chosen.0 = part;
-        self.expires = None;
         if let Err(e) = self.aim() {
             eprintln!("{}: zoom: {e}", self.camera.id);
         }
@@ -438,6 +438,7 @@ impl SoftIspCamera {
 
     /// Focus on this part of the picture and measure the light there.
     pub fn focus_on(&mut self, part: Option<Part>) {
+        self.forget();
         self.chosen.1 = part;
         self.set_manual(self.manual);
         self.show(self.chosen.0);
@@ -488,6 +489,7 @@ impl SoftIspCamera {
     /// Choose the kind of photos, and get raw frames for them beside the stream, or beside the
     /// next one. `lending` is how many of them [`Self::lend_raws`] should have ready.
     pub fn prepare_photos(&mut self, mode: Wish, lending: u32) -> io::Result<()> {
+        self.forget();
         (self.photo_mode, self.lending) = (mode, lending);
         if let Some(r) = &mut self.running {
             (r.photos.mode, r.photos.hold) = (mode, lending as usize);
@@ -503,13 +505,21 @@ impl SoftIspCamera {
     /// Let the sensor merge several exposures while the stream has a size for recordings that it can do
     /// that for. A stream that runs starts over for it.
     pub fn prepare_video(&mut self, hdr: bool) -> io::Result<()> {
+        self.forget();
         self.hdr_wanted = hdr;
         self.suit()
     }
 
+    /// Before a new wish and before each start: those of an app that is gone end. The others stay.
+    fn forget(&mut self) {
+        if self.expires.take().is_some_and(|at| at < Instant::now()) {
+            (self.chosen, self.photos_wanted, self.photo_mode) = ((None, None), false, Wish::default());
+            (self.lending, self.hdr_wanted) = (0, false);
+        }
+    }
+
     /// Start over if the stream does not have what was asked for.
     fn suit(&mut self) -> io::Result<()> {
-        self.expires = None;
         // While a start goes on, `process` does this after it.
         let other = |r: &Running| r.raws != self.raws(r.mode) || r.hdr != self.merges(r.mode);
         if self.running.as_ref().is_some_and(|r| r.parts.is_some() && other(r)) {
@@ -1606,10 +1616,7 @@ impl CameraStream for SoftIspCamera {
             let automatic = self.reached.filter(|_| !self.manual_exposure);
             self.reached = automatic.map(|(r, line_ns)| (r.exposure.into(), line_ns));
         }
-        if self.expires.take().is_some_and(|at| at < Instant::now()) {
-            (self.chosen, self.photos_wanted, self.photo_mode) = ((None, None), false, Wish::default());
-            (self.lending, self.hdr_wanted) = (0, false);
-        }
+        self.forget();
         let mut isp = VulkanIsp::new()?;
         let count = if mode.format.width == UHD.0 || fast(mode) { MORE_BUFFERS } else { OUTPUT_BUFFERS };
         let outputs = isp.allocate_output(count, mode.format)?;
