@@ -1,5 +1,6 @@
 use super::{Command, Requests};
 use crate::{Order, Part, Photo, RawFrame, RawFrames};
+use parfocal_3a::FocusState;
 use parfocal_pipeline::{choice::Wish, developer::Kind};
 use std::{collections::HashMap, io};
 use zbus::{
@@ -54,15 +55,17 @@ impl Photos {
         Ok((lease.into(), frames.into_iter().map(lent).collect()))
     }
 
-    /// Take the next frames with these exposures in microseconds and gains of the sensor, one each and
-    /// up to 255. Until all of them are lent, `Borrow` gives only those, oldest first, and waits
+    /// Take the next frames with these exposures in microseconds and gains of the sensor, one each,
+    /// with up to 255 different ones. Until all of them are lent, `Borrow` gives only those, oldest first, and waits
     /// for them. A frame can have another exposure than asked for, so compare its facts. The
     /// stream shows none of these frames, and its brightness, colour and focus stay as they are
     /// meanwhile. An empty list ends one that is not finished, and so do ten seconds without
     /// `Borrow`.
     fn expose(&self, frames: Vec<(f64, f64)>) -> fdo::Result<()> {
         let good = |v: f64| v.is_finite() && v > 0.0;
-        if frames.len() > u8::MAX.into() || !frames.iter().all(|(us, gain)| good(*us) && good(*gain)) {
+        let different = (0..frames.len()).filter(|i| !frames[..*i].contains(&frames[*i])).count();
+        let few = frames.len() <= 512 && different <= u8::MAX.into();
+        if !few || !frames.iter().all(|(us, gain)| good(*us) && good(*gain)) {
             return Err(fdo::Error::InvalidArgs("no exposures for frames".into()));
         }
         self.requests.send(Command::Expose(self.id.clone(), self.incarnation, frames))
@@ -136,7 +139,7 @@ fn failure(e: io::Error) -> fdo::Error {
 }
 
 fn lent(frame: RawFrame) -> (Fd<'static>, Facts) {
-    let RawFrame { buffer, format, order, timestamp_ns, readout_ns, used, exposure_us } = frame;
+    let RawFrame { buffer, format, order, timestamp_ns, readout_ns, used, exposure_us, focus } = frame;
     let floats = |values: &[f32]| Value::from(values.iter().map(|v| f64::from(*v)).collect::<Vec<_>>());
     let [red, _, blue] = used.white_balance;
     let mut facts = HashMap::from([
@@ -155,6 +158,14 @@ fn lent(frame: RawFrame) -> (Fd<'static>, Facts) {
         facts.insert("Temperature", f64::from(light.temperature_k).into());
         light.matrix.map(|matrix| facts.insert("ColourMatrix", floats(&matrix)));
         light.notes.map(|notes| facts.insert("Notes", floats(&notes)));
+    }
+    if let Some(state) = focus {
+        let state = match state {
+            FocusState::Scanning => "scanning",
+            FocusState::Focused => "focused",
+            FocusState::Failed => "failed",
+        };
+        facts.insert("FocusState", state.into());
     }
     used.focus.map(|focus| facts.insert("FocusPosition", focus.into()));
     (buffer.into(), facts)

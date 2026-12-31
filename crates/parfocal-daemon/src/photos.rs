@@ -2,7 +2,7 @@
 //! when somebody asked for it. A thread develops it, and the stream goes on.
 
 use crate::{shading_service::PhotoShading, stream::isp_settings, Part};
-use parfocal_3a::{light_index, ControlLoop, Decision, Processing, Tuning};
+use parfocal_3a::{light_index, ControlLoop, Decision, FocusState, Processing, Tuning};
 use parfocal_pipeline::{
     choice::{Choice, Plan, Scene, Wish},
     developer::{Developer, Kind},
@@ -83,6 +83,8 @@ pub struct RawFrame {
     pub readout_ns: i64,
     pub used: Processing,
     pub exposure_us: f64,
+    /// Now, not when the frame was taken. `None` without automatic focus.
+    pub focus: Option<FocusState>,
 }
 
 pub type RawReply = Box<dyn FnOnce(io::Result<RawFrames>) + Send>;
@@ -326,6 +328,7 @@ impl Photos {
                     readout_ns: (f64::from(raw.height) * taken.line_ns) as i64,
                     used,
                     exposure_us: f64::from(used.exposure.lines) * taken.line_ns / 1000.0,
+                    focus: control.focus_state(),
                 })
             };
             let (ours, theirs) = UnixStream::pair()?;
