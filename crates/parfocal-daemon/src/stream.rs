@@ -67,8 +67,8 @@ const SQUARE: (u32, u32) = (1536, 1440);
 const FULL: (u32, u32) = (2432, 1088);
 /// The one of `WHOLE_WIDTH` with the most around the clip, for steady video while running.
 const STEADIEST: (u32, u32) = (3264, 1840);
-/// So many exposures of the newest pictures are kept.
-const EXPOSURES: usize = 16;
+/// So many of the newest pictures are kept.
+const PICTURES: usize = 16;
 /// Larger pictures are photos, unless they have the shape of a video.
 const PREVIEW_COLUMNS: u32 = 2048;
 /// The image processors can enlarge a picture with fewer columns to that, but not from less.
@@ -302,8 +302,8 @@ struct Running<C = CamssBackend, I = VulkanIsp> {
     hdr: bool,
     /// How the last finished frame was taken.
     used: Option<Processing>,
-    /// Time and exposure of the newest pictures, oldest first.
-    exposures: VecDeque<(i64, u32)>,
+    /// The newest ones, oldest first.
+    pictures: VecDeque<Picture>,
     last_frame: Instant,
     restarts: u32,
     /// The sensor counts from 0 after a restart. Clients see one continuous count.
@@ -311,9 +311,13 @@ struct Running<C = CamssBackend, I = VulkanIsp> {
     next_sequence: u32,
 }
 
+/// Time, exposure time in microseconds and zoom of a picture.
+pub type Picture = (i64, u32, f64);
+
 struct Submitted {
     frame: Frame,
     output: u32,
+    zoom: f64,
     since: Instant,
     used: Processing,
 }
@@ -460,9 +464,9 @@ impl SoftIspCamera {
         })
     }
 
-    /// Time and exposure time in microseconds of the newest pictures.
-    pub fn exposures(&self) -> Vec<(i64, u32)> {
-        self.running.iter().flat_map(|r| &r.exposures).copied().collect()
+    /// The newest ones.
+    pub fn pictures(&self) -> Vec<Picture> {
+        self.running.iter().flat_map(|r| &r.pictures).copied().collect()
     }
 
     pub fn trigger_focus(&mut self) {
@@ -1128,10 +1132,6 @@ fn capture(
         frame
     } else {
         isp.import_processed(buffers, config.format)?;
-        if WHOLE_WIDTH.contains(&size) {
-            // The noise filter adds lines without meaning at the bottom of these.
-            isp.set_crop(Some(Rect { left: 0, top: 0, width: size.0, height: size.1 }))?;
-        }
         if let Some(session) = &mut session {
             session.find_faces(&job.services, buffers, config.format);
         }
@@ -1497,8 +1497,17 @@ impl<C: HardwareIspBackend, I: SoftIsp<Error = io::Error> + Send + 'static> Runn
         for frame in self.waiting.drain(..room.min(self.waiting.len())) {
             let output = self.free[0];
             let used = started.control.processing(frame.sequence);
+            let whole = view(None, started.raw, (self.mode.format.width, self.mode.format.height));
+            let mut zoom = f64::from(whole.width) / f64::from(started.aim.0.width);
             if started.processed {
-                isp.set_crop(Some(capture.locate(frame.sequence, started.aim.0).map_err(io::Error::other)?))?;
+                let mut locate = |part| capture.locate(frame.sequence, part).map_err(io::Error::other);
+                let part = locate(started.aim.0)?;
+                isp.set_crop(Some(part))?;
+                // The frame may show less than the app wants by now. Go by what is left of it.
+                let own = capture.shown(frame.sequence).map_err(io::Error::other)?;
+                let all = capture.locate(frame.sequence, own).map_err(io::Error::other)?;
+                let columns = f64::from(own.width) * f64::from(part.width) / f64::from(all.width);
+                zoom = f64::from(whole.width) / columns;
             }
             let params = IspParams {
                 black_level: black_level(tuning),
@@ -1510,7 +1519,7 @@ impl<C: HardwareIspBackend, I: SoftIsp<Error = io::Error> + Send + 'static> Runn
             };
             isp.submit(frame.sequence, frame.index, output, &params)?;
             self.free.pop_front();
-            self.processing.push_back(Submitted { frame, output, since: Instant::now(), used });
+            self.processing.push_back(Submitted { frame, output, zoom, since: Instant::now(), used });
             last = Some(frame);
         }
         // This takes about as long as the GPU does for the same frame, so do it meanwhile. `collect`
@@ -1525,13 +1534,13 @@ impl<C: HardwareIspBackend, I: SoftIsp<Error = io::Error> + Send + 'static> Runn
     fn collect(&mut self, finished: &mut Vec<Finished>) -> io::Result<()> {
         let Some(Parts { isp, capture, started, .. }) = &mut self.parts else { return Ok(()) };
         while let Some(stats) = isp.finish()? {
-            let Submitted { frame, output: buffer, used, .. } =
+            let Submitted { frame, output: buffer, zoom, used, .. } =
                 self.processing.pop_front().ok_or_else(|| io::Error::other("the ISP finished an unknown frame"))?;
             started.control.measured(&stats, &used);
             self.used = Some(used);
             let exposure_us = f64::from(used.exposure.lines) * started.line_ns / 1000.0;
-            self.exposures.push_back((frame.timestamp_ns, exposure_us.round() as u32));
-            self.exposures.drain(..self.exposures.len().saturating_sub(EXPOSURES));
+            self.pictures.push_back((frame.timestamp_ns, exposure_us.round() as u32, zoom.max(1.0)));
+            self.pictures.drain(..self.pictures.len().saturating_sub(PICTURES));
             let sequence = self.first_sequence.wrapping_add(frame.sequence);
             self.next_sequence = sequence.wrapping_add(1);
             // Before `requeue`, which can fail. The picture is good in any case.
@@ -1630,7 +1639,7 @@ impl CameraStream for SoftIspCamera {
             raws,
             hdr,
             used: None,
-            exposures: VecDeque::new(),
+            pictures: VecDeque::new(),
             last_frame: Instant::now(),
             restarts: 0,
             first_sequence: 0,
@@ -1951,6 +1960,8 @@ mod tests {
         raw_times: VecDeque<i64>,
         raw_statistics: VecDeque<RawStatistics>,
         raws_given: Vec<u32>,
+        /// Columns of the 1920 that a frame shows, in a picture with as many.
+        crop: Option<u32>,
     }
 
     /// Finishes work only while `works` is set.
@@ -2037,10 +2048,11 @@ mod tests {
             Ok(())
         }
         fn locate(&mut self, sequence: u32, part: Rect) -> parfocal_pipeline::Result<Rect> {
-            Ok(Rect { left: sequence as i32, ..part })
+            let width = (part.width * 1920 / self.crop.unwrap_or(1920)).min(1920);
+            Ok(Rect { left: sequence as i32, width, ..part })
         }
         fn shown(&mut self, _: u32) -> parfocal_pipeline::Result<Rect> {
-            unreachable!("only for a session")
+            Ok(Rect { left: 0, top: 0, width: self.crop.unwrap_or(1920), height: 1080 })
         }
         fn take_statistics(&mut self) -> parfocal_pipeline::Result<Option<FrameStats>> {
             Ok(self.statistics.pop_front())
@@ -2149,7 +2161,7 @@ mod tests {
             raws: 0,
             hdr: false,
             used: None,
-            exposures: VecDeque::new(),
+            pictures: VecDeque::new(),
             last_frame: Instant::now(),
             restarts: 0,
             first_sequence: 0,
@@ -2368,7 +2380,29 @@ mod tests {
         }
         assert_eq!(finished.iter().map(|f| f.sequence).collect::<Vec<_>>(), [0, 1, 2, 3, 4]);
         assert_eq!(parts(&mut r).capture.queued.len(), 5, "every raw buffer went back");
-        assert_eq!(r.exposures.iter().map(|e| e.0).collect::<Vec<_>>(), [0, 1, 2, 3, 4]);
+        assert_eq!(r.pictures.iter().map(|p| p.0).collect::<Vec<_>>(), [0, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn each_picture_says_its_zoom() {
+        let mut r = running();
+        let mut zoom = |processed, asked, sensor| {
+            let p = parts(&mut r);
+            p.started.processed = processed;
+            p.started.aim.0.width = asked;
+            p.capture.crop = Some(sensor);
+            p.capture.ready.push_back(p.capture.queued.len() as u32);
+            r.advance(None, &mut vec![]).unwrap();
+            r.pictures.back().unwrap().2
+        };
+        assert_eq!(zoom(false, 1920, 1920), 1.0);
+        assert_eq!(zoom(false, 640, 1920), 3.0);
+        // The rest comes from the GPU until the image processor follows, and it cannot give back
+        // what a frame does not have.
+        assert_eq!(zoom(true, 960, 1920), 2.0);
+        assert_eq!(zoom(true, 960, 960), 2.0);
+        assert_eq!(zoom(true, 1920, 960), 2.0);
+        assert_eq!(zoom(true, 1920, 1920), 1.0);
     }
 
     #[test]

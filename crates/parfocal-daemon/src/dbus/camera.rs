@@ -1,5 +1,5 @@
 use super::{Command, Requests};
-use crate::{flash::usable, photos::name_of, pw, stream::PHOTO_US, CameraDescription, Part, Status};
+use crate::{flash::usable, photos::name_of, pw, stream::PHOTO_US, CameraDescription, Part, Picture, Status};
 use parfocal_3a::Manual;
 use parfocal_discovery::Facing;
 use std::{borrow::Cow, collections::HashMap};
@@ -308,8 +308,13 @@ impl Camera {
     /// The time of each of the newest pictures in the stream, which is the start of its readout,
     /// and its exposure time in microseconds. The first line was exposed until that start.
     async fn exposures(&self) -> fdo::Result<Vec<(i64, u32)>> {
+        Ok(self.pictures().await?.into_iter().map(|(time, us, _)| (time, us)).collect())
+    }
+
+    /// The same with the digital zoom of each picture, from 1.
+    async fn pictures(&self) -> fdo::Result<Vec<Picture>> {
         let (tx, rx) = async_channel::bounded(1);
-        self.requests.send(Command::Exposures(self.id().into(), self.incarnation, tx))?;
+        self.requests.send(Command::Pictures(self.id().into(), self.incarnation, tx))?;
         rx.recv().await.map_err(|_| fdo::Error::Failed("the camera is gone".into()))
     }
 

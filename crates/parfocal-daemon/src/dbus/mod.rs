@@ -7,7 +7,8 @@ mod tests;
 mod torch;
 
 use crate::{
-    CameraDescription, Daemon, Flash, FrameReply, Order, Part, PipeWireFrontend, RawReply, Reply, SoftIspCamera, Status,
+    CameraDescription, Daemon, Flash, FrameReply, Order, Part, Picture, PipeWireFrontend, RawReply, Reply,
+    SoftIspCamera, Status,
 };
 use camera::Camera;
 use parfocal_3a::Manual;
@@ -48,7 +49,7 @@ enum Command {
     LeaveTones(String, u64, UnixStream),
     Photo(String, u64, Order, Flash, Reply),
     Raw(String, u64, FrameReply),
-    Exposures(String, u64, async_channel::Sender<Vec<(i64, u32)>>),
+    Pictures(String, u64, async_channel::Sender<Vec<Picture>>),
     Prefer(String, Option<u64>, u64),
     Reconnect(SyncSender<Update>),
 }
@@ -266,8 +267,8 @@ impl Bus {
                 Command::Raw(id, n, reply) if daemon.incarnation(&id) == Some(n) => {
                     daemon.camera(&id).unwrap().take_raw(reply);
                 }
-                Command::Exposures(id, n, reply) if daemon.incarnation(&id) == Some(n) => {
-                    drop(reply.try_send(daemon.camera(&id).unwrap().exposures()));
+                Command::Pictures(id, n, reply) if daemon.incarnation(&id) == Some(n) => {
+                    drop(reply.try_send(daemon.camera(&id).unwrap().pictures()));
                 }
                 Command::Prefer(id, n, revision) => {
                     self.revision = revision;

@@ -138,7 +138,8 @@ forgotten like `Show`. Exposures by hand, `Expose` and photos with flash do not 
 PipeWire gives each picture the start of its readout as its time. A program that
 steadies videos also needs the exposure. `Exposures() → a(xu)` returns that time
 in nanoseconds and the exposure in microseconds for the newest 16 pictures, and
-knows each picture before PipeWire delivers it.
+knows each picture before PipeWire delivers it. `Pictures() → a(xud)` adds the
+zoom of each one, 1 for the whole picture.
 
 ## Photos beside a stream
 
