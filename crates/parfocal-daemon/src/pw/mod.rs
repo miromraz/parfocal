@@ -134,6 +134,9 @@ impl Node {
             "media.type"=>"Video",
             "media.role"=>"Camera",
             "node.pause-on-idle"=>"true",
+            // The pool does this. WirePlumber's timer goes on while somebody comes back and the camera
+            // opens, and then takes the new client's buffers away.
+            "session.suspend-timeout-seconds"=>"0",
             "priority.session"=>camera.priority(),
         };
         if let Some(facing) = camera.facing {
