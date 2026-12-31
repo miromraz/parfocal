@@ -225,6 +225,7 @@ pub(super) mod tests {
             autofocus: true,
             max_gain: 32,
             mappable: true,
+            flash: None,
             modes: vec![
                 mode(b"YUYV", 256, 16384, (30, 1)),
                 mode(b"NV12", 160, 15360, (30000, 1001)),

@@ -21,6 +21,7 @@ pub(super) fn description() -> CameraDescription {
         autofocus: true,
         max_gain: 32,
         mappable: true,
+        flash: None,
     }
 }
 

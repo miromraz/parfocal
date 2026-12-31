@@ -2,6 +2,7 @@
 //! develops raw frames, or only converts what a hardware image processor made of them.
 
 use crate::{
+    flash::{Flash, Led, Lighting},
     photos::{self, Order, Photos, Raw, RawReply, Taken, NIGHT_RAWS, RAWS},
     session::{self, Kept, Session},
     CameraStream, Controls, Mode, Part, Reply, SAME_APP,
@@ -225,6 +226,8 @@ pub struct SoftIspCamera {
     pub services: Vec<ControlService>,
     /// Our own control makes exposures without bands from lamps at this mains frequency.
     pub mains_hz: Option<u32>,
+    /// The LED for photos, a directory in sysfs.
+    pub flash: Option<PathBuf>,
     /// The last exposure was a choice of an app or the user.
     manual_exposure: bool,
     /// A focus request that came while no control loop was there.
@@ -264,6 +267,9 @@ struct Running<C = CamssBackend, I = VulkanIsp> {
     photos: Photos,
     /// Somebody waits for a photo with all pixels.
     all_pixels: Option<Reply>,
+    /// Somebody waits for a photo with flash.
+    flash: Option<Lighting>,
+    led: Led,
     /// Buffers for raw frames that were asked for.
     raws: u32,
     /// How the last finished frame was taken.
@@ -332,6 +338,7 @@ impl SoftIspCamera {
             stock: StockTuning::default(),
             services: vec![],
             mains_hz: Some(50),
+            flash: None,
             manual_exposure: false,
             focus_wanted: false,
             photos_wanted: false,
@@ -485,7 +492,7 @@ impl SoftIspCamera {
     pub fn expose_raws(&mut self, frames: &[(f64, f64)]) -> io::Result<()> {
         let r = self.running.as_mut().filter(|r| r.raws > 0);
         let r = r.ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "no raw frames beside this stream"))?;
-        if r.photos.busy() && !r.photos.exposes() {
+        if r.flash.is_some() || r.photos.busy() && !r.photos.exposes() {
             return Err(io::Error::new(io::ErrorKind::ResourceBusy, "a photo is not finished"));
         }
         let parts = r.parts.as_mut().ok_or(io::ErrorKind::NotConnected)?;
@@ -498,7 +505,8 @@ impl SoftIspCamera {
     }
 
     /// Take a photo of this moment. The stream goes on, or for all pixels pauses for two seconds.
-    pub fn take_photo(&mut self, order: Order, reply: Reply) {
+    /// With flash, it shows the moment about three seconds later. A burst has none.
+    pub fn take_photo(&mut self, order: Order, flash: Flash, reply: Reply) {
         let no = |why: &str| Err(io::Error::new(io::ErrorKind::Unsupported, why));
         let Some(r) = &mut self.running else { return reply(no("no stream runs")) };
         let hardware = self.stock.plan(r.mode).0.filter(|_| self.processor);
@@ -506,18 +514,23 @@ impl SoftIspCamera {
             return reply(no("this stream has no photos beside it"));
         }
         let burst = order == Order::Burst;
-        if r.all_pixels.is_some() || if burst { !r.photos.burst_fits() } else { r.photos.busy() } {
+        let waits = r.all_pixels.is_some() || r.flash.is_some();
+        if waits || if burst { !r.photos.burst_fits() } else { r.photos.busy() } {
             return reply(Err(io::Error::new(io::ErrorKind::ResourceBusy, "another photo is not finished")));
         }
         if order == Order::Full {
             if self.stock.all_pixels.is_none() {
                 return reply(no("no tuning for photos with all pixels"));
             }
-            // `process` goes on when it knows the light.
-            r.all_pixels = Some(reply);
-            return;
+            if flash == Flash::Off {
+                // `process` goes on when it knows the light.
+                r.all_pixels = Some(reply);
+                return;
+            }
         }
-        if burst {
+        if flash != Flash::Off && !burst {
+            r.flash = Some(Lighting::new(reply, order == Order::Full, flash));
+        } else if burst {
             r.photos.ask_burst(reply);
         } else {
             r.photos.ask(reply, false, r.faces());
@@ -864,6 +877,7 @@ fn all_pixels(job: &Job, backend: &mut CamssBackend, faces: Vec<Part>) -> io::Re
         // original measures for them.
         shading: None,
         faces,
+        flash: false,
     })
 }
 
@@ -1280,6 +1294,26 @@ impl<C: HardwareIspBackend, I: SoftIsp<Error = io::Error> + Send + 'static> Runn
                 IspSettings { focus, shading_gains, ..isp_settings(tuning, &used, started.line_ns, started.aim) };
             capture.set_isp(&settings).map_err(io::Error::other)?;
         }
+        if let Some(flash) = &mut self.flash {
+            let faces = session.as_ref().map_or(vec![], |s| s.faces().to_vec());
+            let control = &mut started.control;
+            let goes_on = flash.advance(&mut self.led, session.as_mut(), control, &mut self.photos, newest, &faces);
+            if !matches!(goes_on, Ok(true)) {
+                self.led.off();
+                if let Err(e) = goes_on {
+                    eprintln!("a photo without flash: {e}");
+                    if flash.began() {
+                        control.series([]);
+                        self.photos.no_light(capture)?;
+                    }
+                }
+                match self.flash.take().and_then(Lighting::give_up) {
+                    Some((reply, true)) => self.all_pixels = Some(reply),
+                    Some((reply, false)) => self.photos.ask(reply, false, faces),
+                    None => {}
+                }
+            }
+        }
         let (line_ns, shown) = (started.line_ns, started.aim.0);
         if let Some(newest) = newest {
             let zoom = (started.raw.0 as f32 / shown.width as f32).min(started.raw.1 as f32 / shown.height as f32);
@@ -1299,6 +1333,11 @@ impl<C: HardwareIspBackend, I: SoftIsp<Error = io::Error> + Send + 'static> Runn
             let session = session.as_mut().ok_or_else(|| io::Error::other("no control service"))?;
             session.series(stops)
         })?;
+        if self.flash.as_ref().is_some_and(Lighting::shines) && !self.photos.waits_for_light() {
+            self.led.off();
+            started.control.series([]);
+            self.flash = None;
+        }
         let (good, bad): (Vec<_>, Vec<_>) =
             frames.into_iter().partition(|f| !f.corrupt && f.bytes_used >= started.size);
         if !good.is_empty() {
@@ -1376,6 +1415,12 @@ impl<C: HardwareIspBackend, I: SoftIsp<Error = io::Error> + Send + 'static> Runn
 
     /// Wait for the ISP and drop its results.
     fn drain(&mut self) -> io::Result<()> {
+        self.led.off();
+        match self.flash.take_if(|flash| flash.began()).and_then(Lighting::give_up) {
+            Some((reply, true)) => self.all_pixels = Some(reply),
+            Some((reply, false)) => self.photos.ask(reply, false, vec![]),
+            None => {}
+        }
         self.waiting.clear();
         let Some(parts) = &mut self.parts else { return Ok(()) };
         let deadline = Instant::now() + Duration::from_secs(1);
@@ -1445,6 +1490,8 @@ impl CameraStream for SoftIspCamera {
             processing: VecDeque::new(),
             photos: Photos::new(&self.stock.photos, &self.stock.merged, self.photo_mode, self.lending),
             all_pixels: None,
+            flash: None,
+            led: Led::new(self.flash.clone()),
             raws,
             used: None,
             exposures: VecDeque::new(),
@@ -1520,10 +1567,15 @@ impl Drop for SoftIspCamera {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::service::{
+        tests::{greeting, reply, serve},
+        Fields, COMPLETE, LENS, PHOTO,
+    };
     use parfocal_3a::FrameStats;
-    use parfocal_pipeline::{ControlTiming, PhaseFrame, RawStatistics};
+    use parfocal_discovery::FocusSocket;
+    use parfocal_pipeline::{ControlTiming, PhaseFrame, RawStatistics, FOCUS_BLOCK};
     use parfocal_v4l2::BayerOrder;
-    use std::sync::mpsc;
+    use std::sync::{mpsc, Mutex};
 
     #[test]
     fn offered_sizes_fit_the_sensor() {
@@ -1743,6 +1795,9 @@ mod tests {
         gains: Vec<f32>,
         raws: Vec<DmaBuf>,
         raws_ready: VecDeque<u32>,
+        /// When the reading of these began, or else their number.
+        raw_times: VecDeque<i64>,
+        raw_statistics: VecDeque<RawStatistics>,
         raws_given: Vec<u32>,
     }
 
@@ -1843,15 +1898,17 @@ mod tests {
             (!self.raws.is_empty()).then_some((format, BayerOrder::RGGB, &self.raws))
         }
         fn take_raw(&mut self) -> parfocal_pipeline::Result<Option<Frame>> {
-            let frame = |n| Frame { index: n, sequence: n, timestamp_ns: n.into(), bytes_used: 16, corrupt: false };
-            Ok(self.raws_ready.pop_front().map(frame))
+            let Some(n) = self.raws_ready.pop_front() else { return Ok(None) };
+            let timestamp_ns = self.raw_times.pop_front().unwrap_or(n.into());
+            let index = if self.raws.is_empty() { n } else { n % self.raws.len() as u32 };
+            Ok(Some(Frame { index, sequence: n, timestamp_ns, bytes_used: 16, corrupt: false }))
         }
         fn give_raw(&mut self, buffer: u32) -> parfocal_pipeline::Result<()> {
             self.raws_given.push(buffer);
             Ok(())
         }
         fn take_raw_statistics(&mut self) -> Option<RawStatistics> {
-            None
+            self.raw_statistics.pop_front()
         }
         fn set_readouts(&mut self, _: Vec<(u32, u32)>, _: u32, _: bool) {
             unreachable!()
@@ -1935,6 +1992,8 @@ mod tests {
             processing: VecDeque::new(),
             photos: Photos::default(),
             all_pixels: None,
+            flash: None,
+            led: Led::new(None),
             raws: 0,
             used: None,
             exposures: VecDeque::new(),
@@ -2155,5 +2214,362 @@ mod tests {
             }
             assert_eq!(finished.iter().map(|f| f.sequence).collect::<Vec<_>>(), want, "{size:?}");
         }
+    }
+    /// The states of a photo with flash: number and current for one frame each. The service stays in
+    /// that of the lens until it hears that the search is over.
+    const FLASH: [(u32, u32); 13] = [
+        (8, 0),
+        (1, 0),
+        (1, 120),
+        (1, 120),
+        (LENS, 120),
+        (LENS, 120),
+        (4, 120),
+        (4, 120),
+        (4, 120),
+        (COMPLETE, 0),
+        (COMPLETE, 0),
+        (PHOTO, 1500),
+        (0, 0),
+    ];
+    const PHOTO_LINES: u32 = 2000;
+
+    /// A stream with services that play such states, and files in the place of the LED.
+    struct Stage {
+        r: Running<FakeCapture, FakeIsp>,
+        led: PathBuf,
+        photo: mpsc::Receiver<io::Result<crate::Photo>>,
+        /// What the service heard about the flash and the state in which it did.
+        heard: Arc<Mutex<Vec<(u32, u32)>>>,
+        frame: u32,
+        line_ns: f64,
+    }
+
+    impl Drop for Stage {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.led);
+        }
+    }
+
+    fn words(values: &[u32]) -> Vec<u8> {
+        values.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+
+    /// `ends`: the service goes away instead of its answer number so.
+    fn play_exposure(
+        mut client: UnixStream,
+        script: Vec<(u32, u32)>,
+        ends: Option<usize>,
+        heard: Arc<Mutex<Vec<(u32, u32)>>>,
+    ) {
+        let mut hello = greeting();
+        hello[20] = 2 | 4;
+        client.write_all(&hello).unwrap();
+        let (mut at, mut name) = (None, [0; 4]);
+        while client.read_exact(&mut name).is_ok() {
+            let mut rest = vec![0; if &name == b"A3Q3" { 24 + 8 } else { [24, 4][usize::from(&name == b"A3P1")] }];
+            client.read_exact(&mut rest).unwrap();
+            let first = Fields(&rest).long(0);
+            if &name == b"A3P1" {
+                heard.lock().unwrap().push((at.map_or(0, |at: usize| script[at].0), first));
+                at = at.or(Some(0));
+            }
+            if &name != b"A3Q3" {
+                continue;
+            }
+            if at.is_some() && at == ends {
+                return;
+            }
+            let state = at.map(|at| script[at.min(script.len() - 1)]);
+            let photo = state.is_some_and(|s| s.0 == PHOTO);
+            let (frame, lines) = if photo { (0, PHOTO_LINES) } else { (first + 4, 1000) };
+            let mut answer = reply(first, frame, lines);
+            answer[3] = b'3';
+            answer.resize(84 + 12 + 612, 0);
+            if let Some((state, ma)) = state {
+                answer.extend([words(&[state, ma]), 5f32.to_le_bytes().to_vec()].concat());
+            }
+            if client.write_all(&answer).is_err() {
+                return;
+            }
+            let searched = heard.lock().unwrap().iter().any(|h| h.1 == 8);
+            let next = |at: usize| script.get(at + 1).is_some_and(|next| next.0 != 4 || script[at].0 == 4 || searched);
+            at = at.map(|at| at + usize::from(next(at)));
+        }
+    }
+
+    /// Sharp, but for three answers after each request to search.
+    fn play_focus(mut client: UnixStream) {
+        client.write_all(&[&b"A3H4"[..], &words(&[0, 300]), &[0; 84]].concat()).unwrap();
+        let (mut name, mut search) = ([0; 4], 0);
+        while client.read_exact(&mut name).is_ok() {
+            let mut rest = vec![0; if &name == b"A3F2" { 44 + 8 } else { 36 }];
+            client.read_exact(&mut rest).unwrap();
+            let fields = Fields(&rest);
+            if &name == b"A3F2" {
+                search = if fields.long(4) & 16 != 0 { 3 } else { search - i32::from(search > 0) };
+                let state = if search > 0 { 1 } else { 2 };
+                let head = words(&[0, fields.long(0), 400, state, 0]);
+                if client.write_all(&[&b"A3S2"[..], &head, &[0; FOCUS_BLOCK]].concat()).is_err() {
+                    return;
+                }
+            }
+        }
+    }
+
+    impl Stage {
+        fn new(name: &str, script: &[(u32, u32)], ends: Option<usize>, delay: u8) -> Self {
+            let led = std::env::temp_dir().join(format!("parfocal-{}-led-{name}", std::process::id()));
+            fs::create_dir(&led).unwrap();
+            let files = [("brightness", 0), ("max_brightness", 8), ("flash_strobe", 0), ("flash_brightness", 600_000)];
+            let more = [("max_flash_brightness", 1_350_000), ("flash_timeout", 1000), ("max_flash_timeout", 1_280_000)];
+            for (file, value) in files.into_iter().chain(more) {
+                fs::write(led.join(file), format!("{value}\n")).unwrap();
+            }
+            let heard = Arc::<Mutex<Vec<_>>>::default();
+            let (script, told) = (script.to_vec(), heard.clone());
+            let (exposure, _) = serve(&format!("{name}-ae"), move |client| play_exposure(client, script, ends, told));
+            let (focus, _) = serve(&format!("{name}-af"), play_focus);
+            let service = ControlService {
+                readout: (4624, 3468),
+                fps: None,
+                sizes: vec![],
+                exposure,
+                exposure_video: None,
+                exposure_uhd: None,
+                focus: Some(FocusSocket { socket: focus, video: None, start: (365, 251) }),
+                shading: None,
+                faces: None,
+            };
+            let range = SensorRange {
+                height: 3468,
+                line_ns: 9481.0,
+                min_exposure_lines: 1,
+                exposure_margin: 4,
+                vblank: (32, 60_000),
+                gain_code: (32, 1024),
+                exposure_step: 1,
+                vblank_step: 1,
+                gain_step: 1,
+                digital_gain: Some(256),
+                focus: Some((187, 759, 251)),
+            };
+            let tuning = Tuning::parse(include_str!("../../../data/tuning/samsung,s5kgw1p.toml")).unwrap();
+            let tuning = Tuning { exposure_delay: Some(delay), gain_delay: Some(delay), ..tuning };
+            let mut r = running();
+            let p = r.parts.as_mut().unwrap();
+            p.started.control = ControlLoop::new(range, Some(&tuning), (33.3e6, 66.6e6), None).unwrap();
+            p.started.line_ns = range.line_ns;
+            let control = &mut p.started.control;
+            p.session = Session::open("test", &[service], (4624, 3468), range.line_ns, None, control, None);
+            assert!(p.session.is_some());
+            let buffer = |_| DmaBuf::from_fd(fs::File::open("/proc/self/exe").unwrap().into()).unwrap();
+            p.capture.raws = (0..RAWS).map(buffer).collect();
+            r.led = Led::new(Some(led.clone()));
+            Self { r, led, photo: mpsc::channel().1, heard, frame: 0, line_ns: range.line_ns }
+        }
+
+        fn ask(&mut self, flash: Flash) {
+            let (tx, rx) = mpsc::channel();
+            self.r.flash = Some(Lighting::new(Box::new(move |photo| drop(tx.send(photo))), false, flash));
+            self.photo = rx;
+        }
+
+        /// The next frame is complete, and its raw image began to be read at this time.
+        fn frame(&mut self, start: i64) {
+            let n = self.frame;
+            self.frame += 1;
+            let capture = &mut parts(&mut self.r).capture;
+            capture.ready.push_back(n);
+            capture.raws_ready.push_back(n);
+            capture.raw_times.push_back(start);
+            capture.raw_statistics.push_back(RawStatistics { sequence: n, data: vec![9; 8] });
+            self.idle();
+            let begin = Instant::now();
+            // The answer comes before the next frame, if there is a service.
+            while parts(&mut self.r).session.as_ref().is_some_and(|s| !s.answered()) {
+                assert!(begin.elapsed() < Duration::from_secs(5), "no answer");
+                thread::sleep(Duration::from_micros(100));
+                self.idle();
+            }
+        }
+
+        fn idle(&mut self) {
+            let mut finished = vec![];
+            self.r.advance(None, &mut finished).unwrap();
+            self.r.free.extend(finished.iter().map(|f| f.buffer));
+        }
+
+        fn file(&self, name: &str) -> u32 {
+            fs::read_to_string(self.led.join(name)).unwrap().trim().parse().unwrap()
+        }
+
+        /// The torch and the main flash.
+        fn light(&self) -> (u32, u32) {
+            (self.file("brightness"), self.file("flash_strobe"))
+        }
+
+        /// Whether this frame was exposed for the photo.
+        fn series(&mut self, frame: u32) -> bool {
+            parts(&mut self.r).started.control.processing(frame).series.is_some()
+        }
+
+        /// Frames in no light until somebody makes a photo of them.
+        fn finish(&mut self) {
+            for _ in 0..20 {
+                self.frame(1);
+                if let Ok(photo) = self.photo.try_recv() {
+                    // Without tuning, that is all that one can have here.
+                    assert!(photo.is_err());
+                    return;
+                }
+            }
+            panic!("no photo");
+        }
+    }
+
+    #[test]
+    fn a_photo_with_flash_is_the_first_frame_in_its_whole_light() {
+        for delay in 1..=3 {
+            let mut s = Stage::new(&format!("whole{delay}"), &FLASH, None, delay);
+            s.frame(1);
+            s.ask(Flash::On);
+            let (mut torch, mut strobe) = (vec![], None);
+            while strobe.is_none() {
+                let before = now_ns();
+                s.frame(1);
+                let newest = s.frame - 1;
+                match s.light() {
+                    (0, 0) => {}
+                    (8, 0) => torch.push(newest),
+                    (0, 1) => strobe = Some((before, now_ns(), newest)),
+                    other => panic!("{other:?}"),
+                }
+                assert!(newest < 40);
+            }
+            // The service hears of the photo after frame 1. Its answer to frame 4 is the first with a
+            // current and counts from frame 8, which begins when frame 6 is complete.
+            assert_eq!(torch[0], 6, "delay {delay}");
+            assert!(torch.windows(2).all(|w| w[1] == w[0] + 1), "{torch:?}");
+            let heard = s.heard.lock().unwrap().clone();
+            assert_eq!(heard, [(0, 7), (LENS, 8)], "always, with a lens, and later that it is sharp");
+            let (before, after, newest) = strobe.unwrap();
+            // Nobody sees the frames that have a part of the light.
+            assert!(!s.series(newest) && s.series(newest + 1) && s.series(newest + 2));
+            assert_eq!(s.file("flash_brightness"), 1_350_000);
+            // The frame of the photo is as long as the others here: 3500 lines.
+            let time = i64::from(s.file("flash_timeout")) * 1000;
+            assert_eq!(time, (4.0 * 3500.0 * s.line_ns) as i64 / 1_000_000 * 1_000_000 + 50_000_000);
+            let exposure = (f64::from(PHOTO_LINES) * s.line_ns) as i64;
+            let readout = (2.0 * s.line_ns) as i64;
+            // The first line of this one began too early, and the last of that one ends too late.
+            for bad in [before + exposure - 1, after + time - readout + 1] {
+                s.frame(bad);
+                assert_eq!(s.light(), (0, 1));
+                assert!(s.photo.try_recv().is_err());
+            }
+            s.frame(after + exposure);
+            assert_eq!(s.light(), (0, 0), "off as soon as the photo is there");
+            assert!(s.photo.recv_timeout(Duration::from_secs(5)).unwrap().is_err(), "no tuning");
+            assert!(s.r.flash.is_none() && s.r.led.is_off());
+            // The stream goes on with its own exposure, and the next photo can come.
+            for _ in 0..=delay + 1 {
+                s.frame(1);
+            }
+            let last = s.frame - 1;
+            assert!(!s.series(last) && !s.r.photos.busy());
+            assert_eq!(parts(&mut s.r).started.control.applied(last).exposure_lines, 1000);
+            assert_eq!(s.light(), (0, 0));
+        }
+    }
+
+    #[test]
+    fn enough_light_needs_no_flash() {
+        let mut s = Stage::new("auto", &[(8, 0), (PHOTO, 0), (0, 0)], None, 2);
+        s.ask(Flash::Auto);
+        s.finish();
+        assert_eq!(s.heard.lock().unwrap()[..], [(0, 5)]);
+        assert_eq!((s.light(), s.file("flash_brightness"), s.file("flash_timeout")), ((0, 0), 600_000, 1000));
+        assert!(s.r.led.is_off());
+    }
+
+    /// Go on until the main flash is on, or to this frame.
+    fn play(s: &mut Stage, frames: u32) {
+        s.ask(Flash::On);
+        while s.frame < frames && s.light().1 == 0 {
+            s.frame(1);
+        }
+    }
+
+    #[test]
+    fn a_fault_in_each_state_ends_the_flash() {
+        // The service goes away.
+        for ends in 0..FLASH.len() - 1 {
+            let mut s = Stage::new(&format!("ends{ends}"), &FLASH, Some(ends), 2);
+            play(&mut s, 40);
+            assert!(parts(&mut s.r).session.is_none());
+            assert_eq!((s.light(), s.r.led.is_off()), ((0, 0), true), "{ends}");
+            s.finish();
+        }
+        let whole = 24;
+        let mut lit = 0;
+        for frames in 1..=whole {
+            // It takes too long.
+            let mut s = Stage::new(&format!("late{frames}"), &FLASH, None, 2);
+            play(&mut s, frames);
+            lit += u32::from(!s.r.led.is_off());
+            s.r.flash.as_mut().unwrap().since -= Duration::from_secs(11);
+            s.idle();
+            assert_eq!((s.light(), s.r.led.is_off()), ((0, 0), true), "{frames}");
+            s.finish();
+            // The stream ends or starts over. The photo stays for the next one.
+            let mut s = Stage::new(&format!("stops{frames}"), &FLASH, None, 2);
+            play(&mut s, frames);
+            s.r.drain().unwrap();
+            assert_eq!((s.light(), s.r.led.is_off()), ((0, 0), true), "{frames}");
+            s.r.photos.forget_frames();
+            assert!(s.r.photos.busy() || s.r.flash.as_ref().is_some_and(|f| !f.began()));
+            // Everything goes, like in a panic.
+            let mut s = Stage::new(&format!("gone{frames}"), &FLASH, None, 2);
+            play(&mut s, frames);
+            s.r = running();
+            assert_eq!(s.light(), (0, 0), "{frames}");
+        }
+        assert!((10..whole).contains(&lit), "the LED was on in {lit} of them");
+    }
+
+    #[test]
+    fn a_flash_that_does_not_light_is_an_ordinary_photo() {
+        // The driver refuses the main flash, for example at a charger.
+        let mut s = Stage::new("refused", &FLASH, None, 2);
+        fs::remove_file(s.led.join("flash_strobe")).unwrap();
+        std::os::unix::fs::symlink("/dev/full", s.led.join("flash_strobe")).unwrap();
+        s.ask(Flash::On);
+        while s.r.flash.is_some() {
+            s.frame(1);
+            assert!(s.frame < 40);
+        }
+        assert_eq!(s.file("brightness"), 0);
+        s.finish();
+        // No frame has all of the light.
+        let mut s = Stage::new("dark", &FLASH, None, 2);
+        play(&mut s, 40);
+        assert_eq!(s.light(), (0, 1));
+        thread::sleep(Duration::from_micros(s.file("flash_timeout").into()) + Duration::from_millis(110));
+        s.frame(1);
+        assert_eq!((s.light(), s.r.flash.is_none()), ((0, 0), true));
+        s.finish();
+        // We may not use the LED.
+        let mut s = Stage::new("missing", &FLASH, None, 2);
+        fs::remove_file(s.led.join("flash_timeout")).unwrap();
+        s.ask(Flash::On);
+        s.finish();
+        assert!(s.heard.lock().unwrap().is_empty());
+        // The user has set the exposure.
+        let mut s = Stage::new("manual", &FLASH, None, 2);
+        s.r.control(|c| c.set_manual(Manual { exposure_us: Some(5000), ..Default::default() }));
+        s.ask(Flash::On);
+        s.finish();
+        assert!(s.heard.lock().unwrap().is_empty());
     }
 }

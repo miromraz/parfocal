@@ -6,7 +6,7 @@ mod photos;
 mod tests;
 mod torch;
 
-use crate::{CameraDescription, Daemon, Order, Part, PipeWireFrontend, RawReply, Reply, SoftIspCamera, Status};
+use crate::{CameraDescription, Daemon, Flash, Order, Part, PipeWireFrontend, RawReply, Reply, SoftIspCamera, Status};
 use camera::Camera;
 use parfocal_3a::Manual;
 use parfocal_discovery::{Profiles, Roots};
@@ -43,7 +43,7 @@ enum Command {
     Raws(String, u64, u32, RawReply),
     Expose(String, u64, Vec<(f64, f64)>),
     LeaveTones(String, u64, UnixStream),
-    Photo(String, u64, Order, Reply),
+    Photo(String, u64, Order, Flash, Reply),
     Exposures(String, u64, async_channel::Sender<Vec<(i64, u32)>>),
     Prefer(String, Option<u64>, u64),
     Reconnect(SyncSender<Update>),
@@ -251,8 +251,8 @@ impl Bus {
                 Command::LeaveTones(id, n, to) if daemon.incarnation(&id) == Some(n) => {
                     daemon.camera(&id).unwrap().leave_tones(to);
                 }
-                Command::Photo(id, n, order, reply) if daemon.incarnation(&id) == Some(n) => {
-                    daemon.camera(&id).unwrap().take_photo(order, reply);
+                Command::Photo(id, n, order, flash, reply) if daemon.incarnation(&id) == Some(n) => {
+                    daemon.camera(&id).unwrap().take_photo(order, flash, reply);
                 }
                 Command::Exposures(id, n, reply) if daemon.incarnation(&id) == Some(n) => {
                     drop(reply.try_send(daemon.camera(&id).unwrap().exposures()));

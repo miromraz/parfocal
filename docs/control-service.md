@@ -60,7 +60,7 @@ A service that knows `A3B1` also knows `A3Q2`, the same request for more. The an
 the same fields and then 3 × `u32`: how many cells of a grid of 16 by 16 are brighter than 120 of
 255, their mean brightness, and 1 if both were measured. They are not while the exposure changes.
 
-Bit 1 of the first `sequence` stands for a request that parfocal does not make yet. Bit 2 says that
+Bit 1 of the first `sequence` says that the service knows `A3P1`, too, see below. Bit 2 says that
 the service knows `A3Q3`, too. This request has the statistics as the driver wrote them, with all
 blocks and any length. The answer is `A3R3`: the fields of `A3R2`, then 9 × `f32`, the matrix from
 white-balanced sensor colours to sRGB row by row, and 64 × `u32` and 64 × `i32`, the first tone
@@ -81,6 +81,25 @@ brightness correction, then that in tenths of a stop. The answer is `A3E1`, `u32
 each photo 4 × `u32` (frame lines, exposure lines, analogue and digital gain code) and 4 × `f32`
 (gain of the sensor, gain of the image processor, gain for noise filters, exposure of the
 shadows relative to the highlights). A photo that the sensor cannot take is all zero.
+
+`A3P1` plans a photo with flash. It has no answer and one `u32`, the sum of 1 to begin, 2 for a
+flash also in good light, 4 if the lens can search, and later, in a message of its own, 8 when that search is over.
+From the first of them on, the answers to `A3Q1`, `A3Q2` and `A3Q3` have three more fields at their end until the
+connection closes: `u32` state, `u32` current for the LED in mA, and `f32` how many times brighter the LED
+makes the scene.
+
+| State | Meaning |
+|-|-|
+| 0 | no photo with flash |
+| 8 | the service looks at the light without the LED |
+| 1 | it finds the exposure in the light of the LED |
+| 3 | the lens has to search in this light, until parfocal says 8 |
+| 4 | the service finds the colour of this light |
+| 5 | all is known, and the LED is off again |
+| 9 | this answer is the exposure and white balance of the photo itself, not of a frame. The current is that of the main flash, and 0 means that the light is enough without it. |
+
+In the states before the photo, the current counts from the frame of the answer on, like the exposure. parfocal
+lights the LED as a torch for it, as bright as that can be. A new request to begin ends the one before.
 
 ### Focus
 

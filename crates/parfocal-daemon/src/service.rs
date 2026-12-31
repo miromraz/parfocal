@@ -27,6 +27,8 @@ const GREETING: usize = 12 + DECISION;
 const BRIGHT: usize = 12;
 /// Of the colour matrix, the tone curve and the notes for photo programs behind those.
 const LOOK: usize = 36 + 512 + 64;
+/// Of a photo with flash: its state, the current and the light.
+const LAMP: usize = 12;
 /// Most exposures that one request for photos can ask for.
 pub const PHOTOS: usize = 4;
 /// Statistics that may wait for an answer. More would only make the answers late.
@@ -140,6 +142,23 @@ pub struct Wishes {
     pub touch: Option<[f32; 4]>,
 }
 
+/// Behind a decision, once somebody has asked for a photo with flash.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Lamp {
+    /// One of the numbers below, or 0 without such a photo.
+    pub state: u32,
+    pub ma: u32,
+    /// How many times brighter it makes the scene.
+    pub share: f32,
+}
+
+/// The lens has to search in the light of the LED.
+pub(crate) const LENS: u32 = 3;
+/// All is known, and the LED goes off.
+pub(crate) const COMPLETE: u32 = 5;
+/// The decision is that of the photo, with the main flash if there is a current.
+pub(crate) const PHOTO: u32 = 9;
+
 /// How to take one photo, in the sensor driver's units.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PhotoExposure {
@@ -165,6 +184,11 @@ pub struct ExposureService {
     photos: bool,
     /// It takes the statistics as the driver wrote them, and decides on colours and tones, too.
     look: bool,
+    /// It can plan photos with flash, and somebody has asked for one.
+    flash: bool,
+    asked: bool,
+    /// What belongs to the last decision that was received.
+    pub(crate) lamp: Option<Lamp>,
     wishes: Wishes,
 }
 
@@ -180,8 +204,16 @@ impl ExposureService {
         }
         let first = decision(&greeting[12..])?;
         let knows = Fields(&greeting[12..]).long(8);
-        let (photos, look) = (knows & 1 != 0, knows & 4 != 0);
-        Ok(Self { wire: Wire::new(socket)?, first, photos, look, wishes: Wishes::default() })
+        Ok(Self {
+            wire: Wire::new(socket)?,
+            first,
+            photos: knows & 1 != 0,
+            look: knows & 4 != 0,
+            flash: knows & 2 != 0,
+            asked: false,
+            lamp: None,
+            wishes: Wishes::default(),
+        })
     }
 
     /// Hand over the statistics of a frame, which was taken with these settings. It is left
@@ -191,10 +223,10 @@ impl ExposureService {
             return Ok(());
         }
         // The second one also asks for bright parts, and the third for all.
-        let (name, answer) = match (self.photos, self.look) {
-            (_, true) => (b"A3Q3", DECISION + BRIGHT + LOOK),
-            (true, _) => (b"A3Q2", DECISION + BRIGHT),
-            _ => (b"A3Q1", DECISION),
+        let name = match (self.photos, self.look) {
+            (_, true) => b"A3Q3",
+            (true, _) => b"A3Q2",
+            _ => b"A3Q1",
         };
         let size = if self.look { statistics.len() } else { STATISTICS };
         let mut request = Vec::with_capacity(28 + size);
@@ -207,8 +239,41 @@ impl ExposureService {
         } else {
             add_known_blocks(statistics, &mut request).ok_or_else(|| unknown("statistics"))?;
         }
-        self.wire.send(request, answer);
+        self.wire.send(request, self.length() + if self.asked { LAMP } else { 0 });
         Ok(())
+    }
+
+    /// Of an answer to statistics, without the lamp.
+    fn length(&self) -> usize {
+        match (self.photos, self.look) {
+            (_, true) => DECISION + BRIGHT + LOOK,
+            (true, _) => DECISION + BRIGHT,
+            _ => DECISION,
+        }
+    }
+
+    /// Plan a photo with flash, with the next statistics. `always`: also in good light.
+    /// `focuses`: somebody can move the lens and says `focused` after that.
+    pub(crate) fn flash(&mut self, always: bool, focuses: bool) -> io::Result<()> {
+        if !self.flash {
+            return Err(io::Error::new(ErrorKind::Unsupported, "the control service cannot plan a flash"));
+        }
+        self.asked = true;
+        self.flash_message(1 + 2 * u32::from(always) + 4 * u32::from(focuses));
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn idle(&self) -> bool {
+        self.wire.waiting == 0
+    }
+
+    pub(crate) fn focused(&mut self) {
+        self.flash_message(8);
+    }
+
+    fn flash_message(&mut self, flags: u32) {
+        self.wire.send([*b"A3P1", flags.to_le_bytes()].concat(), 0);
     }
 
     /// For the statistics from now on.
@@ -232,7 +297,13 @@ impl ExposureService {
 
     /// The next decision, if there is one.
     pub fn receive(&mut self) -> io::Result<Option<Decision>> {
-        self.wire.receive()?.map(|answer| decision(&answer)).transpose()
+        let Some(answer) = self.wire.receive()? else { return Ok(None) };
+        // The first ones after the request for a flash can still be without a lamp.
+        let (answer, lamp) = answer.split_at(self.length());
+        let lamp = Some(Fields(lamp)).filter(|_| lamp.len() == LAMP);
+        // The share has no end when there is no other light, and `max` makes 0 of what is no number.
+        self.lamp = lamp.map(|l| Lamp { state: l.long(0), ma: l.long(4), share: l.float(8).max(0.0) });
+        decision(answer).map(Some)
     }
 
     /// Ask how to take a series of up to four photos now. Each gets a brightness correction in
@@ -380,7 +451,7 @@ pub(crate) mod tests {
         (path, thread::spawn(move || service(listener.accept().unwrap().0)))
     }
 
-    fn reply(sequence: u32, frame: u32, lines: u32) -> Vec<u8> {
+    pub fn reply(sequence: u32, frame: u32, lines: u32) -> Vec<u8> {
         let mut data = b"A3R1".to_vec();
         data.extend([0, sequence, frame, 3500, lines, 64, 256].map(u32::to_le_bytes).concat());
         data.extend(20_000_000u64.to_le_bytes());
@@ -487,6 +558,49 @@ pub(crate) mod tests {
         service.submit(7, 0, 0, &statistics()).unwrap();
         assert!(wait(&mut service).is_err());
         assert!(service.submit(7, 0, 0, &[0; 100]).is_err(), "these are not statistics");
+    }
+
+    #[test]
+    fn a_photo_with_flash_changes_the_answers_from_then_on() {
+        let (path, server) = serve("flash", |mut client| {
+            let mut greeting = greeting();
+            greeting[20] = 3;
+            client.write_all(&greeting).unwrap();
+            for sequence in 5..8 {
+                if sequence == 6 {
+                    let mut request = [0; 16];
+                    client.read_exact(&mut request).unwrap();
+                    assert_eq!(request, *b"A3P1\x05\0\0\0A3P1\x08\0\0\0");
+                }
+                let mut request = vec![0; 28 + STATISTICS];
+                client.read_exact(&mut request).unwrap();
+                let mut reply = bright(reply(sequence, sequence + 4, 2000), [70, 180, 1]);
+                if sequence > 5 {
+                    reply.extend([LENS, 120].map(u32::to_le_bytes).concat());
+                    reply.extend(if sequence == 6 { 2.5f32 } else { f32::NAN }.to_le_bytes());
+                }
+                client.write_all(&reply).unwrap();
+            }
+        });
+        let mut service = ExposureService::connect(&path).unwrap();
+        // The first answer is on its way when somebody asks for the photo.
+        service.submit(5, 1000, 64, &statistics()).unwrap();
+        service.flash(false, true).unwrap();
+        service.focused();
+        assert_eq!((wait(&mut service).unwrap().sequence, service.lamp), (5, None));
+        service.submit(6, 1000, 64, &statistics()).unwrap();
+        let got = wait(&mut service).unwrap();
+        assert_eq!((got.sequence, got.bright), (6, Some((70, 180))));
+        assert_eq!(service.lamp, Some(Lamp { state: LENS, ma: 120, share: 2.5 }));
+        service.submit(7, 1000, 64, &statistics()).unwrap();
+        assert!(wait(&mut service).is_ok_and(|got| got.sequence == 7));
+        assert_eq!(service.lamp.unwrap().share, 0.0);
+        server.join().unwrap();
+        // This one has never heard of it.
+        let (path, server) = serve("no-flash", |mut client| client.write_all(&super::tests::greeting()).unwrap());
+        let error = ExposureService::connect(&path).unwrap().flash(true, false).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Unsupported);
+        server.join().unwrap();
     }
 
     #[test]

@@ -3,7 +3,7 @@
 use crate::{
     face_service::{FaceService, Faces},
     focus_service::{FocusService, Shot, Taken},
-    service::{ExposureService, PhotoExposure, Wishes},
+    service::{ExposureService, Lamp, PhotoExposure, Wishes, PHOTO},
     shading_service::{Cells, PhotoShading, ShadingService},
     Part, SAME_APP,
 };
@@ -13,7 +13,7 @@ use parfocal_pipeline::{FocusWindows, HardwareIspBackend, RawStatistics};
 use parfocal_v4l2::{DmaBuf, Frame, PixelFormat, Rect};
 use std::{
     collections::VecDeque,
-    io,
+    io, mem,
     path::Path,
     sync::{Arc, Mutex, PoisonError},
     thread,
@@ -25,6 +25,8 @@ pub(crate) struct Session {
     exposure: ExposureService,
     /// The newest one.
     decision: Decision,
+    /// For a photo with flash, oldest first.
+    lamps: Vec<(Decision, Lamp)>,
     line_ns: f64,
     readout: (u32, u32),
     focus: Option<FocusService>,
@@ -118,6 +120,7 @@ impl Session {
             name: name.into(),
             exposure,
             decision,
+            lamps: vec![],
             line_ns,
             readout,
             focus,
@@ -197,6 +200,37 @@ impl Session {
         }
     }
 
+    /// Whether no search goes on. Without a service for the lens, there is none.
+    pub fn focus_rests(&self) -> bool {
+        self.focus.as_ref().is_none_or(|focus| focus.state() != FocusState::Scanning)
+    }
+
+    /// Plan a photo with flash. The decisions for it come from `lamps`.
+    pub fn flash(&mut self, always: bool, control: &ControlLoop) -> io::Result<()> {
+        let manual = control.manual();
+        if manual.exposure_us.is_some() || manual.gain.is_some() || manual.lock_time || manual.lock_gain {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "the exposure is set by hand"));
+        }
+        self.lamps.clear();
+        self.exposure.flash(always, self.focus.is_some() && manual.focus.is_none())
+    }
+
+    /// Whether the newest statistics have their decision. Frames of a series have none.
+    #[cfg(test)]
+    pub fn answered(&self) -> bool {
+        self.exposure.idle() && self.focus.as_ref().is_none_or(|focus| !focus.busy())
+    }
+
+    /// New decisions for a photo with flash.
+    pub fn lamps(&mut self) -> Vec<(Decision, Lamp)> {
+        mem::take(&mut self.lamps)
+    }
+
+    /// The search that such a decision wanted is over.
+    pub fn focused(&mut self) {
+        self.exposure.focused();
+    }
+
     /// Exchange measurements and decisions with the services. `shown` and `meter` are the
     /// parts of the readout to show and to measure. After an error the session is over.
     pub fn advance(
@@ -207,7 +241,16 @@ impl Session {
     ) -> io::Result<()> {
         self.wish(control, meter);
         self.take_faces();
-        while let Some(decision) = self.exposure.receive()? {
+        while let Some(mut decision) = self.exposure.receive()? {
+            if let Some(lamp) = self.exposure.lamp.filter(|lamp| lamp.state != 0) {
+                let photo = lamp.state == PHOTO;
+                decision.light.led = if photo { lamp.share } else { 0.0 };
+                self.lamps.push((decision, lamp));
+                if photo {
+                    // The stream goes on as it is.
+                    continue;
+                }
+            }
             self.decision = decision;
             control.follow(decision);
             self.shade(&decision, capture);

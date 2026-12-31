@@ -145,6 +145,11 @@ impl FocusService {
         (self.wanted, self.state) = (true, FocusState::Scanning);
     }
 
+    /// Right after `trigger`, this is a search.
+    pub fn state(&self) -> FocusState {
+        self.state
+    }
+
     /// What is shown, and what has to be sharp. Both are parts of the readout.
     pub fn look(&mut self, shown: Rect, touch: Option<Rect>) {
         let part = |r: Rect| [r.left as u32, r.top as u32, r.width, r.height];

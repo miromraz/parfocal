@@ -1,5 +1,5 @@
 use super::{Command, Requests};
-use crate::{photos::name_of, Order, Part, Photo, RawFrame, RawFrames};
+use crate::{photos::name_of, Flash, Order, Part, Photo, RawFrame, RawFrames};
 use parfocal_pipeline::{choice::Wish, developer::Kind};
 use std::{
     collections::HashMap,
@@ -101,21 +101,32 @@ impl Photos {
     /// call before. Up to 16 calls can wait for their frames while others are in the works.
     /// To end a burst, stop calling and drop the photos with a later `Timestamp`.
     /// These have no `Faces`.
+    ///
+    /// The option `Flash` lights the scene with the phone's lamp: `on`, `auto` for that only in
+    /// little light, or `off`. The control service first looks at the scene in this light for about two
+    /// seconds, and the photo is one frame. The fact `Flash` says whether it was lit. Without all that this
+    /// needs (see the camera's property `Flash`) it is an ordinary photo. A burst has no flash.
     async fn take(&self, options: HashMap<String, Value<'_>>) -> fdo::Result<(Fd<'static>, Facts)> {
-        let mut order = Order::Normal;
+        let (mut order, mut flash) = (Order::Normal, Flash::Off);
         for (name, value) in &options {
             match (&name[..], value) {
                 ("Full" | "Burst", Value::Bool(false)) => {}
                 ("Full", Value::Bool(true)) if order == Order::Normal => order = Order::Full,
                 ("Burst", Value::Bool(true)) if order == Order::Normal => order = Order::Burst,
+                ("Flash", Value::Str(when)) if when == "off" => flash = Flash::Off,
+                ("Flash", Value::Str(when)) if when == "auto" => flash = Flash::Auto,
+                ("Flash", Value::Str(when)) if when == "on" => flash = Flash::On,
                 _ => return Err(fdo::Error::InvalidArgs(format!("unknown option {name}: {value}"))),
             }
         }
+        if order == Order::Burst && flash != Flash::Off {
+            return Err(fdo::Error::InvalidArgs("a burst has no flash".into()));
+        }
         let (tx, rx) = async_channel::bounded(1);
         let reply = Box::new(move |photo| drop(tx.try_send(photo)));
-        self.requests.send(Command::Photo(self.id.clone(), self.incarnation, order, reply))?;
+        self.requests.send(Command::Photo(self.id.clone(), self.incarnation, order, flash, reply))?;
         let photo = rx.recv().await.unwrap_or_else(|_| Err(gone()));
-        let Photo { picture, format, shown, exposure_us, gain, frames, kind, enlarged, faces, timestamp_ns } =
+        let Photo { picture, format, shown, exposure_us, gain, frames, kind, enlarged, faces, flash, timestamp_ns } =
             photo.map_err(failure)?;
         let facts = HashMap::from([
             ("Width", format.width.into()),
@@ -136,6 +147,7 @@ impl Photos {
             ),
             ("Enlarged", enlarged.into()),
             ("Faces", places(faces)),
+            ("Flash", flash.into()),
             ("Timestamp", timestamp_ns.into()),
         ]);
         Ok((picture.into(), facts))

@@ -6,13 +6,14 @@
 
 use parfocal_3a::Tuning;
 use parfocal_daemon::{
-    largest, output_modes, CameraStream, Controls, Mode, Order, SharedDevice, SoftIspCamera, StockTuning,
+    largest, now_ns, output_modes, CameraStream, Controls, Flash, Mode, Order, SharedDevice, SoftIspCamera, StockTuning,
 };
 use parfocal_discovery::{MediaGraph, Profiles, Roots};
 use parfocal_pipeline::{camss, choice::Wish};
 use parfocal_v4l2::MediaDevice;
 use std::{
     fs,
+    io::{BufRead, BufReader},
     path::Path,
     sync::Arc,
     thread::sleep,
@@ -391,7 +392,7 @@ fn photos_beside_a_stream() {
                     seen += 1;
                     if seen == 30 {
                         let tx = tx.clone();
-                        camera.take_photo(order, Box::new(move |photo| tx.send(photo).unwrap()));
+                        camera.take_photo(order, Flash::Off, Box::new(move |photo| tx.send(photo).unwrap()));
                         asked = Some((Instant::now(), f.timestamp_ns));
                     }
                 }
@@ -428,4 +429,99 @@ fn photos_beside_a_stream() {
         }
         camera.stop();
     }
+}
+
+/// Two photos with flash, but without light: PARFOCAL_LED is an empty directory for pipes in the place of
+/// the LED. Prints what gets written there and when. PARFOCAL_FLASH is `auto` instead of `on`, and with
+/// PARFOCAL_FULL they should have all pixels.
+#[test]
+#[ignore = "needs a phone with Qualcomm's converters, the manufacturer's tuning and a control service"]
+fn photos_with_flash() {
+    let Ok(led) = std::env::var("PARFOCAL_LED") else { return println!("PARFOCAL_LED is not set") };
+    let led = fs::canonicalize(led).unwrap();
+    assert!(!led.starts_with("/sys") && fs::read_dir(&led).unwrap().next().is_none(), "not an empty directory");
+    for (name, most) in [("max_brightness", 8), ("max_flash_brightness", 1_350_000), ("max_flash_timeout", 1_280_000)] {
+        fs::write(led.join(name), format!("{most}\n")).unwrap();
+    }
+    let (tx, writes) = std::sync::mpsc::channel();
+    for name in ["brightness", "flash_brightness", "flash_timeout", "flash_strobe"] {
+        assert!(std::process::Command::new("mkfifo").arg(led.join(name)).status().unwrap().success());
+        // With both ends open, it never ends.
+        let pipe = fs::OpenOptions::new().read(true).write(true).open(led.join(name)).unwrap();
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            for line in BufReader::new(pipe).lines() {
+                tx.send((now_ns(), name, line.unwrap().parse::<u32>().unwrap())).unwrap();
+            }
+        });
+    }
+    let only = std::env::var("PARFOCAL_CAMERA").unwrap_or("Main Camera".into());
+    let (name, mut camera, sizes) = cameras().into_iter().find(|c| c.0 == only).expect("no such camera");
+    camera.flash = Some(led);
+    let mode = output_modes(&sizes).into_iter().find(|m| (m.format.width, m.format.height) == (1440, 1080)).unwrap();
+    let order = if std::env::var_os("PARFOCAL_FULL").is_some() { Order::Full } else { Order::Normal };
+    let flash = if std::env::var("PARFOCAL_FLASH").as_deref() == Ok("auto") { Flash::Auto } else { Flash::On };
+    camera.start(mode).unwrap();
+    camera.prepare_photos(Wish::Automatic, 0).unwrap();
+    for round in 0..2 {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (mut asked, mut frames) = (None, vec![]);
+        let begin = Instant::now();
+        let photo = loop {
+            assert!(begin.elapsed() < Duration::from_secs(20), "no photo");
+            for f in camera.process().unwrap() {
+                camera.release(f.buffer).unwrap();
+                frames.push(f.timestamp_ns);
+                if frames.len() == 45 {
+                    let tx = tx.clone();
+                    camera.take_photo(order, flash, Box::new(move |photo| tx.send(photo).unwrap()));
+                    asked = Some(now_ns());
+                }
+            }
+            if let Ok(photo) = rx.try_recv() {
+                break photo.unwrap();
+            }
+            sleep(Duration::from_millis(1));
+        };
+        let asked = asked.unwrap();
+        let ms = |at: i64| (at - asked) as f64 / 1e6;
+        println!(
+            "{name} photo {round}: flash {}, {:?} of {}, {}x{} (enlarged: {}) after {:.0} ms, {:.0} us x{:.2}",
+            photo.flash,
+            photo.kind,
+            photo.frames,
+            photo.format.width,
+            photo.format.height,
+            photo.enlarged,
+            ms(now_ns()),
+            photo.exposure_us,
+            photo.gain,
+        );
+        let mut last = std::collections::HashMap::new();
+        let mut strobe = (0, 0);
+        for (at, what, value) in writes.try_iter() {
+            // The readout of the newest frame that the stream showed.
+            let frame = frames.iter().rposition(|start| *start <= at).unwrap();
+            let into = (at - frames[frame]) as f64 / 1e6;
+            println!("{:8.1} ms  {what} {value}  {into:.1} ms after the start of frame {}", ms(at), frame as i64 - 44);
+            last.insert(what, value);
+            match (what, value) {
+                ("flash_strobe", 1) => strobe.0 = at,
+                ("flash_strobe", 0) => strobe.1 = at,
+                _ => {}
+            }
+        }
+        // 3468 lines of 9.481 us.
+        let light = (photo.timestamp_ns - (photo.exposure_us * 1e3) as i64, photo.timestamp_ns + 32_880_000);
+        println!("{:8.1} ms  the photo's first line begins, {:.1} ms its last one ends", ms(light.0), ms(light.1));
+        let hidden = frames.windows(2).map(|w| w[1] - w[0]).max().unwrap() as f64 / 1e6;
+        println!("longest gap between two pictures {hidden:.0} ms");
+        if photo.flash {
+            assert!(strobe.0 < light.0 && light.1 < strobe.1, "the LED was not on for all of it");
+        }
+        assert!(["brightness", "flash_strobe"].iter().all(|name| last.get(name).is_none_or(|v| *v == 0)), "still on");
+    }
+    camera.stop();
+    sleep(Duration::from_millis(100));
+    assert!(writes.try_iter().all(|(_, _, value)| value == 0));
 }

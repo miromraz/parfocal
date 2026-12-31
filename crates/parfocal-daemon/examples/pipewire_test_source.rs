@@ -120,6 +120,7 @@ fn main() -> io::Result<()> {
         autofocus: true,
         max_gain: 32,
         mappable: true,
+        flash: None,
         modes: vec![
             mode(b"NV12", 128, 12288),
             mode(b"YUYV", 256, 16384),

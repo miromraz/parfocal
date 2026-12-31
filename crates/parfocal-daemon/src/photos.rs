@@ -15,6 +15,7 @@ use std::{
     fs::File,
     io::{self, Read, Seek, Write},
     mem,
+    ops::Range,
     os::{
         fd::{AsFd, FromRawFd, OwnedFd},
         unix::net::UnixStream,
@@ -59,6 +60,8 @@ pub struct Photo {
     pub enlarged: bool,
     /// Faces that the stream showed when somebody asked for the photo, as parts of it.
     pub faces: Vec<Part>,
+    /// The phone's lamp lit it.
+    pub flash: bool,
     /// Start of the frame, in CLOCK_MONOTONIC.
     pub timestamp_ns: i64,
 }
@@ -134,6 +137,8 @@ struct Series {
     since: Instant,
     /// The newest frame when the exposures were asked for.
     asked: Option<u32>,
+    /// For a photo with flash: when it is on, in CLOCK_MONOTONIC. That is never before `light` was called.
+    lit: Option<Range<i64>>,
 }
 
 #[derive(Default)]
@@ -195,6 +200,38 @@ impl Photos {
         self.wanted = Some(Wanted { reply, enlarge, faces });
     }
 
+    /// Take the first raw frame with this exposure that has the light of the flash from its first line
+    /// to its last. The caller checks `busy`, and gives the exposure to the next frames as number 0.
+    pub fn ask_lit(&mut self, reply: Reply, enlarge: bool, faces: Vec<Part>, exposure: Decision) {
+        self.series = Some(Series {
+            wanted: Some(Wanted { reply, enlarge, faces }),
+            plan: Plan::single(),
+            exposures: vec![exposure],
+            missing: [Some(0)].into(),
+            frames: vec![],
+            since: Instant::now(),
+            asked: None,
+            lit: Some(0..0),
+        });
+    }
+
+    /// The flash is on for this time.
+    pub fn light(&mut self, time: Range<i64>) {
+        self.series.iter_mut().for_each(|series| series.lit = Some(time.clone()));
+    }
+
+    pub fn waits_for_light(&self) -> bool {
+        self.series.as_ref().is_some_and(|series| series.lit.is_some())
+    }
+
+    /// There is no light, so make the photo without. Frames from before can have had some.
+    pub fn no_light(&mut self, capture: &mut impl HardwareIspBackend) -> io::Result<()> {
+        if let Some(series) = self.series.take_if(|series| series.lit.is_some()) {
+            self.wanted = series.wanted;
+        }
+        self.held.drain(..).try_for_each(|(frame, _)| capture.give_raw(frame.index)).map_err(io::Error::other)
+    }
+
     /// Whether one more photo of a burst can wait now.
     pub fn burst_fits(&self) -> bool {
         !self.collects() && self.burst.len() < WAITING
@@ -223,8 +260,16 @@ impl Photos {
             missing.push_back(Some(known as u8));
         }
         let plan = Plan::equal(Kind::Night, frames.len());
-        let series =
-            Series { wanted: None, plan, exposures, missing, frames: vec![], since: Instant::now(), asked: None };
+        let series = Series {
+            wanted: None,
+            plan,
+            exposures,
+            missing,
+            frames: vec![],
+            since: Instant::now(),
+            asked: None,
+            lit: None,
+        };
         self.series = Some(series).filter(|_| !frames.is_empty());
     }
 
@@ -302,6 +347,7 @@ impl Photos {
                 Some(s) if s.wanted.is_none() && s.frames.len() + CAPTURING + lent + away >= buffers.len() => {
                     Some((frame, used))
                 }
+                Some(series) if !series.lit(&frame, &used, taken.line_ns, raw.height) => Some((frame, used)),
                 Some(series) => series.take(frame, used, control),
                 None => Some((frame, used)),
             };
@@ -367,6 +413,7 @@ impl Photos {
                     Wanted { reply, enlarge: false, faces: vec![] },
                     Plan::single(),
                     frames,
+                    false,
                     &buffers,
                     raw,
                     &taken,
@@ -380,16 +427,18 @@ impl Photos {
             control.series([]);
             series.shorten();
         }
-        let Series { wanted, plan, frames, .. } = series;
-        wanted.map_or(Ok(()), |wanted| self.develop(wanted, plan, frames, &buffers, raw, &taken))
+        let Series { wanted, plan, frames, lit, .. } = series;
+        wanted.map_or(Ok(()), |wanted| self.develop(wanted, plan, frames, lit.is_some(), &buffers, raw, &taken))
     }
 
     /// Make a photo of these frames in a thread.
+    #[allow(clippy::too_many_arguments)]
     fn develop(
         &mut self,
         Wanted { reply, enlarge, faces }: Wanted,
         plan: Plan,
         frames: Vec<(Frame, Processing)>,
+        flash: bool,
         buffers: &[DmaBuf],
         format: PixelFormat,
         taken: &Taken,
@@ -409,6 +458,7 @@ impl Photos {
             shown: taken.shown,
             shading: taken.shading.clone(),
             faces,
+            flash,
         };
         let (data, merged) = (self.tuning.clone().unwrap_or_default(), self.merged.clone());
         let develop = move || reply(photo.develop(&data, merged.as_deref(), enlarge));
@@ -467,6 +517,7 @@ impl Photos {
             frames: vec![],
             since: Instant::now(),
             asked: None,
+            lit: None,
         };
         // The newest one shows the moment when somebody asked.
         if series.plan.before || series.plan.kind == Kind::Single {
@@ -494,6 +545,14 @@ impl Series {
         eprintln!("a photo of {count} frames, because {} others did not come", self.missing.len());
         self.frames.truncate(count);
         self.plan = if count > 1 { Plan::equal(Kind::Merged, count) } else { Plan::single() };
+    }
+
+    /// Whether a frame has all the light that the photo needs. The sensor reads one line after the
+    /// other, and each of them has seen its exposure time until then.
+    fn lit(&self, frame: &Frame, used: &Processing, line_ns: f64, height: u32) -> bool {
+        let lines = |count: u32| (f64::from(count) * line_ns) as i64;
+        let (first, last) = (frame.timestamp_ns - lines(used.exposure.lines), frame.timestamp_ns + lines(height));
+        self.lit.as_ref().is_none_or(|lit| lit.start <= first && last <= lit.end)
     }
 
     /// Returns a frame that the photo does not need.
@@ -533,12 +592,13 @@ pub(crate) struct Raw {
     pub shown: Rect,
     pub shading: Option<PhotoShading>,
     pub faces: Vec<Part>,
+    pub flash: bool,
 }
 
 impl Raw {
     /// `stock` is the manufacturer's tuning for this size, and `merged` that for several frames.
     pub fn develop(self, stock: &[u8], merged: Option<&[u8]>, enlarge: bool) -> io::Result<Photo> {
-        let Self { frames, plan, format: raw, tuning, line_ns, mut shown, shading, faces } = self;
+        let Self { frames, plan, format: raw, tuning, line_ns, mut shown, shading, faces, flash } = self;
         let whole = Rect { left: 0, top: 0, width: raw.width, height: raw.height };
         let mut raws: Vec<_> = frames
             .iter()
@@ -574,6 +634,7 @@ impl Raw {
             kind: made.kind,
             enlarged: enlarge,
             faces,
+            flash,
             timestamp_ns: frame.timestamp_ns,
         })
     }
@@ -600,4 +661,58 @@ fn copy(picture: &DmaBuf, format: PixelFormat) -> io::Result<OwnedFd> {
     }
     file.rewind()?;
     Ok(file.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::service::tests::decision_for_tests;
+    use parfocal_3a::SensorRange;
+
+    #[test]
+    fn every_line_of_a_photo_with_flash_has_the_whole_light() {
+        const LINE: i64 = 10_000;
+        let mut photos = Photos::default();
+        photos.ask_lit(Box::new(drop), false, vec![], decision_for_tests());
+        let mut used = used();
+        // Lines of the readout, of the exposure and of the frame, as in a short and a long one.
+        for (height, exposure, frame) in [(3468, 2109, 3510), (3468, 4000, 4010), (1128, 100, 3510), (1734, 3500, 3510)]
+        {
+            for start in (0..2 * frame).step_by(97) {
+                let lit = (100_000 + start) * LINE..(100_000 + start + 4 * frame + 5000) * LINE;
+                photos.light(lit.clone());
+                let series = photos.series.as_ref().unwrap();
+                let found = (0..200).find(|n| {
+                    let first = 90_000 + n * frame;
+                    let whole = (0..height).all(|line| {
+                        lit.start <= (first + line - exposure) * LINE && (first + line + 1) * LINE <= lit.end
+                    });
+                    used.exposure.lines = exposure as u32;
+                    let raw =
+                        Frame { index: 0, sequence: 0, timestamp_ns: first * LINE, bytes_used: 0, corrupt: false };
+                    assert_eq!(series.lit(&raw, &used, LINE as f64, height as u32), whole, "{height} {exposure} {n}");
+                    whole
+                });
+                let begin = 90_000 + found.expect("no frame") * frame - exposure - 100_000 - start;
+                assert!((0..frame).contains(&begin), "the first one");
+            }
+        }
+    }
+
+    fn used() -> Processing {
+        let range = SensorRange {
+            height: 1080,
+            line_ns: 15_000.0,
+            min_exposure_lines: 1,
+            exposure_margin: 10,
+            vblank: (20, 9000),
+            gain_code: (0, 0),
+            exposure_step: 1,
+            vblank_step: 1,
+            gain_step: 1,
+            digital_gain: None,
+            focus: None,
+        };
+        ControlLoop::new(range, None, (33e6, 66e6), None).unwrap().processing(0)
+    }
 }

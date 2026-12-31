@@ -4,6 +4,7 @@ mod daemon;
 #[cfg(feature = "dbus")]
 pub mod dbus;
 mod face_service;
+pub mod flash;
 mod focus_service;
 mod photos;
 mod pw;
@@ -13,6 +14,7 @@ mod shading_service;
 mod stream;
 
 pub use daemon::{CameraStream, Daemon};
+pub use flash::Flash;
 pub use photos::{Order, Photo, RawFrame, RawFrames, RawReply, Reply};
 pub use pw::PipeWireFrontend;
 pub use service::{ExposureService, PhotoExposure, Wishes, PHOTOS};
@@ -20,7 +22,7 @@ pub use stream::{largest, now_ns, output_modes, Finished, SharedDevice, SoftIspC
 
 use parfocal_discovery::Facing;
 use parfocal_v4l2::{DmaBuf, PixelFormat};
-use std::{io, time::Duration};
+use std::{io, path::PathBuf, time::Duration};
 
 /// An app that takes a picture ends its stream and starts another. After a longer time off,
 /// it is another app, and that one must not get the zoom of the last.
@@ -48,6 +50,8 @@ pub struct CameraDescription {
     pub max_gain: u32,
     /// The exporter permits coherent CPU reads through mmap without an explicit sync.
     pub mappable: bool,
+    /// The LED for photos that this camera takes, a directory in sysfs.
+    pub flash: Option<PathBuf>,
 }
 
 impl CameraDescription {

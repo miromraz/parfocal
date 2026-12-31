@@ -29,9 +29,10 @@ The torch needs separate permission because sysfs attributes have no seat
 ACL. `91-parfocal-torch.rules` runs after both `72-feedbackd.rules` and
 Debian's `90-feedbackd.rules`. LEDs marked for feedbackd stay with its
 group. For other LEDs the rule grants the `parfocal-torch` group write
-access only to `brightness` on `white:flash` and `white:torch`.
+access only to `brightness`, `flash_brightness`, `flash_timeout` and
+`flash_strobe` on `white:flash` and `white:torch`. Photos with flash need all four.
 After udev has settled, check the final group and mode with
-`ls -l /sys/class/leds/*/brightness` and membership with `id -nG`. Add only
+`ls -l /sys/class/leds/white:*/{brightness,flash_*}` and membership with `id -nG`. Add only
 users who need the torch to that group and start a fresh login session.
 This group permission continues while the seat is inactive.
 
@@ -161,6 +162,17 @@ With `Burst` = `true`, the photo is of one frame and belongs to a series: each
 call gets a frame at least three after that of the call before. Up to 16 calls may wait
 at once. Send new ones for as long as the series goes on.
 
+`Flash` = `on` lights the photo with the phone's LED, and `auto` does it only in little light.
+The control service first looks at the scene in the light of the LED as a torch, and the lens
+searches in it. That takes about two seconds. Then comes the main flash for one frame, which is the photo.
+It never has several frames, and with `Full` it is a normal photo that was enlarged.
+The fact `Flash` says whether the photo was lit. Without an LED that parfocal may use, a control
+service that can plan it, or with an exposure that somebody has set, it is an ordinary photo.
+The camera's property `Flash` (b) says whether the LED is there. After a failure and after ten
+seconds the LED goes off, and the photo is an ordinary one. The main flash also has a time limit in the driver,
+at most 1.28 seconds. If parfocald gets killed while the LED is a torch, it
+stays on until parfocald runs again, two seconds later with the unit here.
+
 This needs hardware that processes the stream and photos, and the
 manufacturer's tuning. Other streams answer `NotSupported`.
 
@@ -196,7 +208,8 @@ The root has two writable properties.
 * `Torch` (d) controls the board's profiled flash LED from 0 (off) to 1
   (maximum). Reads and writes report an error if it is missing or inaccessible.
   Bus loss and normal shutdown, including SIGTERM and SIGINT, turn off
-  a torch lit by parfocald. There is no cleanup after SIGKILL or a power failure.
+  a torch lit by parfocald. After SIGKILL, it goes off when parfocald starts again.
+  A photo with flash turns the torch off, too.
 
 `cargo test -p parfocal-daemon --lib dbus` needs `dbus-daemon`. It starts a
 private bus and uses a fake camera. It never switches on a torch.

@@ -1,4 +1,5 @@
-# Only the brightness attribute of the LEDs in the shipped profiles.
+# Only the brightness attribute of the LEDs in the shipped profiles, and those for the main flash of a photo.
 # Leave LEDs managed by 72-feedbackd.rules or 90-feedbackd.rules alone.
 ACTION=="add", SUBSYSTEM=="leds", KERNEL=="white:flash|white:torch", ENV{FEEDBACKD_TYPE}!="led", \
-  RUN+="/usr/bin/chgrp parfocal-torch %S%p/brightness", RUN+="/usr/bin/chmod g+w %S%p/brightness"
+  RUN+="/usr/bin/chgrp parfocal-torch %S%p/brightness", RUN+="/usr/bin/chmod g+w %S%p/brightness", \
+  RUN+="/bin/sh -c 'cd %S%p && for f in flash_brightness flash_timeout flash_strobe; do [ ! -e $$f ] || { chgrp parfocal-torch $$f && chmod g+w $$f; }; done'"

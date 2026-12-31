@@ -1,5 +1,5 @@
 use super::{Command, Requests};
-use crate::{photos::name_of, pw, CameraDescription, Part, Status};
+use crate::{flash::usable, photos::name_of, pw, CameraDescription, Part, Status};
 use parfocal_3a::Manual;
 use parfocal_discovery::Facing;
 use std::{borrow::Cow, collections::HashMap};
@@ -120,6 +120,13 @@ impl Camera {
             .iter()
             .map(|m| (m.format.fourcc.to_string(), m.format.width, m.format.height, m.fps.0, m.fps.1))
             .collect()
+    }
+
+    /// Whether photos with flash are possible: the camera has an LED that we may use, and a program that
+    /// plans the exposure for it.
+    #[zbus(property(emits_changed_signal = "false"))]
+    fn flash(&self) -> bool {
+        self.description.flash.as_deref().is_some_and(usable)
     }
 
     #[zbus(property)]

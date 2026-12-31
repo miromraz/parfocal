@@ -1,7 +1,7 @@
 use std::{
     fs::{self, OpenOptions},
     io::{self, Write},
-    path::{Path, PathBuf},
+    path::PathBuf,
 };
 use zbus::fdo::{Error, Result};
 
@@ -17,10 +17,7 @@ impl Torch {
     }
 
     pub fn new(name: &str) -> Option<Self> {
-        if Path::new(name).file_name()? != name {
-            return None;
-        }
-        Some(Self { led: Path::new("/sys/class/leds").join(name), owned: false })
+        Some(Self { led: crate::flash::led(name)?, owned: false })
     }
 
     fn error(&self, e: io::Error) -> Error {

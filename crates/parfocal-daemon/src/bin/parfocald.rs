@@ -3,10 +3,10 @@
 
 use parfocal_3a::Tuning;
 use parfocal_daemon::{
-    largest, output_modes, CameraDescription, Daemon, Finished, Frontend, PipeWireFrontend, SharedDevice,
+    flash, largest, output_modes, CameraDescription, Daemon, Finished, Frontend, PipeWireFrontend, SharedDevice,
     SoftIspCamera, StockTuning,
 };
-use parfocal_discovery::{BackendKind, Camera, MediaGraph, Monitor, Profiles, Roots};
+use parfocal_discovery::{BackendKind, Camera, Facing, MediaGraph, Monitor, Profiles, Roots};
 use parfocal_pipeline::camss;
 use parfocal_v4l2::MediaDevice;
 use std::{
@@ -130,6 +130,8 @@ fn find_cameras(profiles: &Profiles, mains_hz: Option<u32>, devices: &mut Device
                 scan.messages.push(format!("{}: no usable raw mode", camera.id));
                 continue;
             };
+            let flash = platform_led(profiles, &board)
+                .filter(|_| resolved.facing == Some(Facing::Back) && !resolved.services.is_empty());
             let description = CameraDescription {
                 id: camera.id.clone(),
                 name: resolved.label.unwrap_or_else(|| graph.entities[&camera.sensor].name.clone()),
@@ -141,6 +143,7 @@ fn find_cameras(profiles: &Profiles, mains_hz: Option<u32>, devices: &mut Device
                 max_gain: tuning.as_ref().and_then(|t| t.gain.range(codes)).map_or(1, |r| r.1 as u32),
                 // The ISP exports coherent memory.
                 mappable: true,
+                flash: flash.clone(),
             };
             let parts = graph.downstream(camera.sensor).into_iter().chain(camera.lens);
             let nodes = parts.map(|id| (id, graph.entities.get(&id).and_then(|e| e.devnode.clone()))).collect();
@@ -149,10 +152,16 @@ fn find_cameras(profiles: &Profiles, mains_hz: Option<u32>, devices: &mut Device
             camera.stock = stock;
             camera.services = resolved.services;
             camera.mains_hz = mains_hz;
+            camera.flash = flash;
             scan.found.push((new, camera));
         }
     }
     Ok(scan)
+}
+
+/// The LED of the phone, for photos with flash.
+fn platform_led(profiles: &Profiles, board: &[String]) -> Option<PathBuf> {
+    flash::led(profiles.platform(board)?.flash_led.as_deref()?)
 }
 
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -170,6 +179,8 @@ fn run(data: &std::path::Path, mains_hz: Option<u32>) -> Result<()> {
         }
     }
     let profiles = Profiles::load(data)?;
+    let board = Roots::default().board_compatible().unwrap_or_default();
+    platform_led(&profiles, &board).iter().for_each(|led| flash::clear(led));
     // Listen before looking, so that no change is missed.
     let monitor = Monitor::new()?;
     let daemon = Rc::new(RefCell::new(Daemon::default()));
@@ -350,6 +361,7 @@ mod tests {
             autofocus: false,
             max_gain: 1,
             mappable: true,
+            flash: None,
         };
         Published { description, hardware: ("/dev/media0".into(), camera, [(sensor, Some(node.into()))].into()) }
     }
