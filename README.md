@@ -12,8 +12,9 @@ The daemon `parfocald` gives the cameras of a Pixel 4a and a
 Galaxy A52 4G to apps through PipeWire. On the A52 it has replaced libcamera for desktop apps:
 GNOME Snapshot takes photos and records 1080p video with sound from four cameras at about
 30 frames per second. The Galaxy A52's own photo app uses it too. On the Pixel, Snapshot 51 streamed from it in a test.
-The colours in this repository are not calibrated, so they are only roughly right, and nothing
-was tested in daylight yet. No package exists. AI assistants wrote most of the code.
+The public profiles leave RAW noise reduction off. Colours are still approximate.
+[Measuring your camera](docs/own-tuning.md) explains how to calibrate it with a chart and a flat.
+No package exists. AI assistants wrote most of the code.
 
 | Part | State |
 |-|-|
@@ -23,14 +24,14 @@ was tested in daylight yet. No package exists. AI assistants wrote most of the c
 | Image processing with Vulkan (demosaic, white balance, gamma, NV12, YUYV, BGRA) | Earlier builds tested on Adreno 618. The current shaders passed on Mesa lavapipe. |
 | Exposure, white balance and focus control | Work, not judged in daylight yet |
 | Zoom, tap to focus, exposure and focus lock, manual exposure from apps | Work in Snapshot on the Galaxy A52 |
-| Noise reduction | Only with the image processors of the Snapdragon 720G, see below. GPU processing has none: on the A52, its photos have 1 to 3 times the fine noise of libcamera's in room light and 4 to 7 times in a nearly dark room |
+| Noise reduction | The GPU filter needs a noise measurement for the current readout. A scalar version cut temporal noise by 50–61% on five pairs of dark A52 frames. The shader passed on software Vulkan. Adreno speed and daylight detail remain unmeasured |
 | PipeWire cameras, several apps per camera, power-down when unused | Work on both phones |
 | D-Bus control of manual settings | Works on both phones |
 | Torch over D-Bus | Not tried on a phone |
 | Merged photos, HDR, night photos and bursts | Work on the Galaxy A52 with the photo processors and the phone's own tuning. Merged photos take 1.3 seconds until the file is saved, HDR 2 to 3 and night 3 to 4. A burst has 7 to 11 photos per second, Android's has 10. The ultra-wide camera's lines are straightened |
 | HDR video | The front sensor of the Galaxy A52 merges the exposures itself, in 1080p, 720p and square videos with 30 pictures per second and photos beside them. Tested only in a dark room so far, where the sensor has nothing to merge. |
 | Android's own exposure, white balance, focus, lens shading and face detection | Work on the Galaxy A52 if the owner has installed the phone's libraries, see [control services](docs/control-service.md). Without them parfocal uses its own control and does not look for faces |
-| Colour matrices and lens shading | Supported in the tuning files, no sensor measured |
+| Colour matrices and lens shading | The GPU and Titan IFE can interpolate between two measured lights. The public profiles still need flat fields and chart readings |
 | Image processor of the Snapdragon 720G (Titan 170) | Works on all five cameras of the Galaxy A52, with a kernel driver that is not in mainline yet. Uses crop, scaling, black level, lens shading, white balance, colour matrix, gamma and the brightness and focus statistics |
 | Its noise and sharpening processor (IPE), with the motion estimator (LRME) | Works for preview and video up to 1920x1088 on all five cameras of the Galaxy A52, and for 3840x2176 on the three large ones, at 30 frames per second. The same for six sizes from 1536x864 to 3264x1840 that Samsung's library for steady video takes. Needs drivers that are not in mainline yet and the phone's own tuning, see [stock tuning](#stock-tuning) |
 | Video with 60 frames per second and slow motion | On the Galaxy A52, the main and front cameras deliver 1920x1088 at 60 frames per second. For slow motion they deliver 1280x736, the main camera at 240 and the front camera at 120. Slow motion has no noise reduction by the IPE and uses parfocal's own exposure and focus |
@@ -66,7 +67,15 @@ where the driver has them unless you set them, see `parfocal-ctl --help`. The dr
 an exposure that does not fit into the frame time, and choosing the sensor mode can already
 do that.
 
-The `.dng` has no colour matrix, because none has been measured. Colours will look wrong.
+The `.dng` writer does not embed colour matrices. Raw converters need a separate profile.
+
+For calibration, stop other camera clients and work on a writable copy of `data`.
+
+    target/release/parfocal-ctl --data data calibrate-noise --device "Main Camera"
+
+This measures black level and noise from a covered lens and evenly lit paper. It updates
+the matching TOML file. See [the calibration guide](docs/own-tuning.md#owner-procedure)
+for the other cameras and the two lights needed for colour.
 
 ## Tested on
 
@@ -163,7 +172,7 @@ A tuning file can also have an `[exposure]` plan: how time and gain take turns, 
 the picture should be in which light. Android trades noise for sharper motion there, so parfocal
 follows the plan only while the noise filters run.
 
-In a dark room at 720p, fine noise in the flattest parts of the picture was 0.1 to 1.6 with
+With the RAW filter off, in a dark room at 720p, fine noise in the flattest parts of the picture was 0.1 to 1.6 with
 stock tuning and 0.7 to 1.8 with GPU processing. Only the macro camera got noisier, because its
 plan exposes for 50 instead of 66 ms. In room light, full-size photos had 0.3 to 1.0 with the photo
 processors and 0.9 to 3.9 with GPU processing.
