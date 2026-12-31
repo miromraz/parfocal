@@ -338,11 +338,9 @@ impl ExposureService {
         if !self.photos || stops.len() > PHOTOS {
             return Err(ErrorKind::Unsupported.into());
         }
-        let user = self.wishes.compensation.clamp(-2.0, 2.0);
         let mut request = b"A3B1".to_vec();
         for stop in (0..PHOTOS).map(|i| stops.get(i).copied().flatten()) {
-            // For the service, this takes the place of what the user corrected.
-            let tenths = (stop.map_or(0.0, |s| s + user) * 10.0).round() as i8;
+            let tenths = (stop.unwrap_or(0.0) * 10.0).round() as i8;
             request.extend([u8::from(stop.is_some()), tenths as u8]);
         }
         let answer = self.wire.ask(request, 8 + 32 * PHOTOS)?;
@@ -707,10 +705,9 @@ pub(crate) mod tests {
             let mut request = [0; 28 + STATISTICS];
             client.read_exact(&mut request).unwrap();
             client.write_all(&bright(reply(1, 5, 2000), [70, 180, 1])).unwrap();
-            let mut request = [0; 28 + 12];
+            let mut request = [0; 12];
             client.read_exact(&mut request).unwrap();
-            // With the user's half stop: 0.5 and -2.5
-            assert_eq!(request[28..], *b"A3B1\x01\x05\x01\xe7\x00\x00\x00\x00");
+            assert_eq!(request, *b"A3B1\x01\x00\x01\xe2\x00\x00\x00\x00");
             let mut answer = b"A3E1\0\0\0\0".to_vec();
             for lines in [2000u32, 0, 500, 0] {
                 answer.extend([3500, lines, 64, 256].map(u32::to_le_bytes).concat());
@@ -720,7 +717,6 @@ pub(crate) mod tests {
         });
         let mut service = ExposureService::connect(&path).unwrap();
         service.submit(1, 0, 0, &statistics()).unwrap();
-        service.wish(Wishes { compensation: 0.5, ..Default::default() });
         let photos = service.photos(&[Some(0.0), Some(-3.0), None]).unwrap();
         assert_eq!(
             photos.iter().map(|p| p.map(|p| p.exposure_lines)).collect::<Vec<_>>(),

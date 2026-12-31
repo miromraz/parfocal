@@ -486,6 +486,7 @@ impl Photos {
         expose: impl FnOnce(&[f32]) -> io::Result<Vec<Decision>>,
     ) {
         let manual = control.manual();
+        let correction = manual.exposure_compensation.clamp(-2.0, 2.0);
         let manual = manual.exposure_us.is_some() || manual.gain.is_some();
         let mut plan = |wish| {
             let choice = self.choice.as_mut().zip(self.scene.as_ref()).filter(|_| !manual);
@@ -493,6 +494,8 @@ impl Photos {
         };
         // The libraries for high dynamic range do not take enlarged pictures.
         let mut chosen = plan(if wanted.enlarge && self.mode != Wish::Night { Wish::Plain } else { self.mode });
+        // For a control service, a correction of a photo takes the place of the user's.
+        chosen.correction = correction;
         let mut stops: Vec<f32> = vec![];
         for stop in chosen.exposures().into_iter().flatten() {
             if !stops.contains(&stop) {

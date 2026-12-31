@@ -47,6 +47,8 @@ pub struct Plan {
     pub before: bool,
     /// The scene has more range than one exposure, also when nobody wants more of them.
     pub wide: bool,
+    /// What the user corrected, in stops. The libraries want to know it for each picture, too.
+    pub correction: f32,
     /// The pictures to merge, in the order that the libraries expect.
     pub(crate) pictures: Pictures,
 }
@@ -58,15 +60,19 @@ impl Plan {
 
     /// Several raw frames with the same exposure.
     pub fn equal(kind: Kind, count: usize) -> Self {
-        Self { kind, before: false, wide: false, pictures: vec![(None, count)] }
+        Self { kind, before: false, wide: false, correction: 0.0, pictures: vec![(None, count)] }
     }
 
     /// How to expose each raw frame, in the order to take them. A number is a correction in
-    /// stops of the exposure for photos with high dynamic range. `None` stands for the exposure
+    /// stops of the exposure for photos with high dynamic range, with that of the user. `None` stands for the exposure
     /// of an ordinary photo. The time and gain for both come from the exposure control.
     pub fn exposures(&self) -> Vec<Option<f32>> {
-        let frames = |i: usize| std::iter::repeat_n(self.pictures[i].0, self.pictures[i].1);
+        let frames = |i: usize| std::iter::repeat_n(self.stops(i), self.pictures[i].1);
         self.order().into_iter().flat_map(frames).collect()
+    }
+
+    pub(crate) fn stops(&self, picture: usize) -> Option<f32> {
+        self.pictures[picture].0.map(|stops| stops + self.correction)
     }
 
     /// The numbers of the pictures in the order to take them: equal ones follow each other,
@@ -205,7 +211,7 @@ impl Choice {
         // ponytail: the front camera in the dark has no list, so it merges equal frames. The
         // original has one, but nobody has seen how it takes the pictures.
         match self.pictures.iter().find(|(k, _)| *k == kind) {
-            Some((_, pictures)) => Plan { kind: hdr, before: false, wide: false, pictures: pictures.clone() },
+            Some((_, pictures)) => Plan { pictures: pictures.clone(), ..Plan::equal(hdr, 0) },
             None => equal(find(&self.frames, scene).unwrap_or(0)),
         }
     }
@@ -274,6 +280,9 @@ mod tests {
         let hdr = plan(200.0, 1.0, Wish::HighDynamicRange);
         assert_eq!((hdr.kind, hdr.order()), (Kind::Hdr, vec![0, 2, 1]));
         assert_eq!(hdr.exposures(), [0.0, 0.0, 0.0, 0.0, -2.0].map(Some));
+        let darker = Plan { correction: -1.0, ..hdr };
+        assert_eq!((darker.order(), darker.stops(1)), (vec![0, 2, 1], Some(-3.0)));
+        assert_eq!(darker.exposures(), [-1.0, -1.0, -1.0, -1.0, -3.0].map(Some));
     }
 
     #[test]

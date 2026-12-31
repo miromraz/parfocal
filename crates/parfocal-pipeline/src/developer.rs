@@ -325,7 +325,7 @@ impl Developer {
             pictures.push(if group.len() > 1 { None } else { Some(self.single(&Raw { shot, ..group[0] })?) });
         }
         debug_assert!(pictures[main].is_none());
-        let stops = plan.pictures.iter().map(|(stops, _)| stops.unwrap_or(0.0));
+        let stops = (0..groups.len()).map(|i| plan.stops(i).unwrap_or(0.0));
         let pictures: Vec<_> = pictures.iter().map(|p| p.as_ref().unwrap_or(merged)).zip(stops).collect();
         let photo = DmaBuf::allocate(self.format.size as usize)?;
         let mut helper = Helper::connect()?;
