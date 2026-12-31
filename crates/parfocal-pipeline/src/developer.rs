@@ -222,8 +222,8 @@ impl Developer {
         let first = *raws.first().ok_or_else(|| Error::Unsupported("a photo without a frame".into()))?;
         let single = || Ok(Made { picture: self.single(&first)?, kind: Kind::Single, frames: 1 });
         let merged = |raws: &[Raw]| Ok(Made { picture: self.merge(raws)?, kind: Kind::Merged, frames: raws.len() });
-        let photo = match plan.kind {
-            Kind::Single => return single(),
+        let photo = || match plan.kind {
+            Kind::Single => single(),
             Kind::Merged => merged(&raws),
             Kind::Hdr | Kind::LowLightHdr => self.hdr(&raws, plan),
             Kind::Night => self.night(&raws).or_else(|e| {
@@ -231,7 +231,12 @@ impl Developer {
                 merged(&raws[..raws.len().min(5)])
             }),
         };
-        photo.or_else(|e| {
+        // The driver restarts the processors after a failure, which ends the jobs of everybody.
+        let again = photo().or_else(|e| {
+            eprintln!("a photo needs another try: {e}");
+            photo()
+        });
+        again.or_else(|e| {
             eprintln!("a photo of one frame instead of {}: {e}", raws.len());
             single()
         })
