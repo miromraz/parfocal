@@ -1,5 +1,4 @@
-//! Develop an parfocal-ctl capture with the same GPU pipeline used by live streams.
-//! Only loading the raw file and serialising the PPM access pixels on the host.
+//! Develops a parfocal-ctl capture with the GPU pipeline used by live streams.
 
 mod support;
 

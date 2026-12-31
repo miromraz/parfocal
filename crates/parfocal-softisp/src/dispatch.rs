@@ -15,7 +15,6 @@ pub struct Dispatch<'a> {
     pub params: [[u32; 4]; 8],
     pub demosaic: Demosaic,
     pub meter: Option<Rect>,
-    /// The source is a finished NV12 picture, not a raw frame.
     pub processed: bool,
 }
 
@@ -30,7 +29,6 @@ fn meter_window([x, y, w, h]: [u32; 4], r: Rect) -> Option<[u32; 4]> {
     Some([left, top, width, height])
 }
 
-/// A command buffer and everything that must not be changed before its fence.
 pub struct Slot {
     dev: ash::Device,
     command: vk::CommandBuffer,
@@ -106,7 +104,6 @@ impl Slot {
         } else {
             8
         };
-        // The meter uses the output row for its step and sharpness region.
         let meter = [src, [step, u32::from(window.is_some()), 0, 0], area, black];
         let aligned = stride % 4 == 0 && (code != 0 || width % 4 == 0);
         let unshaded = frame.params[5][3] == 0;
@@ -220,8 +217,7 @@ impl Slot {
                 .signal_semaphores(&sync.signals);
             d.queue_submit(d.get_device_queue(gpu.family, 0), &[submit], self.fence).map_err(vk_err)?;
         }
-        // Both buffers stay with the ISP until `finish`, which asks the Vulkan fence. Without
-        // a published fence the caller only gets no wakeup from `poll_fd`.
+        // `finish` asks the Vulkan fence. Without a published fence, only `poll_fd` gives no wakeup.
         let _ = sync.publish(gpu, frame.images, self.fence);
         Ok(sync)
     }

@@ -1,5 +1,4 @@
-//! Scalar oracle. Keep samples unpacked, use explicit Malvar kernels and write
-//! individual bytes, independently of the GPU's tile and word packing.
+//! Scalar oracle, independent of the GPU's tile and word packing.
 
 use super::*;
 

@@ -45,13 +45,11 @@ use std::os::fd::{AsFd, BorrowedFd};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Demosaic {
-    /// Fast enough for every preview frame.
     Bilinear,
     /// Malvar-He-Cutler, for stills. Does not support enlargement.
     Malvar,
 }
 
-/// Everything that can change from one frame to the next.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct IspParams {
     /// R, Gr, Gb and B as fractions of full scale. Rounded to RAW10 codes.
@@ -61,41 +59,30 @@ pub struct IspParams {
     /// White-balanced sensor RGB to linear sRGB.
     pub colour_matrix: [[f32; 3]; 3],
     pub demosaic: Demosaic,
-    /// Window for the histogram, mean RGB and sharpness, in raw coordinates.
-    /// If absent or smaller than 32x32 after clipping to the crop, meter the
-    /// crop and measure sharpness in its central half.
+    /// Window for the statistics, in raw coordinates. If absent or smaller than 32x32,
+    /// the crop is metered, and sharpness in its central half.
     pub meter: Option<Rect>,
 }
 
-/// Turns raw frames into images without copying pixels through the CPU.
-///
 /// Buffers are imported once per stream and then named by their index.
 pub trait SoftIsp: Send {
     type Error: std::error::Error;
 
     fn import_raw(&mut self, buffers: &[DmaBuf], format: PixelFormat, bayer: BayerOrder) -> Result<(), Self::Error>;
 
-    /// Pictures of a hardware image processor instead of raw frames: NV12 in the colours
-    /// described at [NV12]. They are only cropped, scaled and converted. Of the
-    /// parameters only the crop counts, and the statistics are empty.
+    /// Only the crop of the parameters counts, and the statistics are empty.
     fn import_processed(&mut self, buffers: &[DmaBuf], format: PixelFormat) -> Result<(), Self::Error>;
 
-    /// Buffers that the consumer allocated: NV12, YUYV or ARGB8888.
     fn import_output(&mut self, buffers: &[DmaBuf], format: PixelFormat) -> Result<(), Self::Error>;
 
-    /// Select a region of the source, in its pixels, after importing it. Applies from the next
-    /// submission. None selects the full frame. Each dimension can shrink by up to 16x
-    /// or, with [Demosaic::Bilinear], grow by up to 16x.
-    /// Odd origins retain sensor parity. Filtering may use neighbours outside the crop.
+    /// In pixels of the source. Can shrink by up to 16x or, with [Demosaic::Bilinear], grow by 16x.
     fn set_crop(&mut self, crop: Option<Rect>) -> Result<(), Self::Error>;
 
-    /// Start processing. Leave both buffers alone until [`SoftIsp::finish`] returns.
+    /// Leave both buffers alone until [`SoftIsp::finish`] returns.
     fn submit(&mut self, sequence: u32, raw: u32, output: u32, params: &IspParams) -> Result<(), Self::Error>;
 
-    /// Becomes readable when the submitted frame is done.
     fn poll_fd(&self) -> Option<BorrowedFd<'_>>;
 
-    /// The finished frame's statistics, or `None` if the GPU is still busy.
     fn finish(&mut self) -> Result<Option<FrameStats>, Self::Error>;
 }
 
@@ -112,18 +99,14 @@ impl Default for IspParams {
     }
 }
 
-/// Full-range BT.601 with the sRGB transfer curve (sYCC). Plane offsets in bytes
-/// are zero for Y and stride * height for interleaved CbCr.
-/// Both planes have the same byte stride. Chroma averages a 2x2 square.
+/// Full-range BT.601 with the sRGB transfer curve (sYCC). CbCr starts at stride * height.
 pub const NV12: FourCc = FourCc(u32::from_le_bytes(*b"NV12"));
 /// Full-range BT.601 with the sRGB transfer curve (sYCC).
-/// Y0 Cb Y1 Cr, chroma averaged across the pair.
 pub const YUYV: FourCc = FourCc(u32::from_le_bytes(*b"YUYV"));
 /// DRM ARGB8888. Bytes B G R A, opaque, sRGB. V4L2 ARGB32 (BA24) is also accepted.
 pub const ARGB8888: FourCc = FourCc(u32::from_le_bytes(*b"AR24"));
 const ARGB32: FourCc = FourCc(u32::from_le_bytes(*b"BA24"));
 
-/// Marks a pool of finished pictures where raw pools have their Bayer order.
 const PROCESSED: u32 = 4;
 
 fn output_code(code: FourCc) -> io::Result<u32> {
@@ -135,7 +118,7 @@ fn output_code(code: FourCc) -> io::Result<u32> {
     }
 }
 
-/// A tightly packed output. For padded lines increase both stride and size.
+/// Without padding. For padded lines increase both stride and size.
 pub fn output_format(width: u32, height: u32, fourcc: FourCc) -> io::Result<PixelFormat> {
     let code = output_code(fourcc)?;
     if !(1..=16384).contains(&width)
@@ -190,25 +173,15 @@ struct Pending {
     sync: sync::Sync,
 }
 
-/// Imports linear DMA-BUFs once. Up to two submissions may be outstanding.
-/// Use level-triggered POLLIN on the oldest frame's descriptor and call finish in FIFO order.
-/// The descriptor may change after every finish. Only reuse a buffer once its
-/// frame has finished. The caller must prevent any other producer from acquiring
-/// the buffers between submission and completion.
+/// Up to two submissions may be outstanding. Call finish in FIFO order: the descriptor to poll may
+/// change after every finish. No other producer may use the buffers in between.
 ///
-/// On drivers with sync-file semaphores, the GPU waits on DMA-BUF reservation
-/// fences and publishes its own read/write fences. If the kernel lacks those
-/// ioctls, a zero-timeout DMA-BUF poll reports busy buffers as WouldBlock. If
-/// the driver lacks sync files, this same check precedes submission and a fence
-/// waiter signals an eventfd. `poll_fd` can stay `None` when neither works, so also call
-/// finish now and then without an event. Dropping the ISP waits for all outstanding work,
-/// which takes forever when the GPU hangs.
+/// Without sync files, busy buffers are reported as WouldBlock and a thread waits for the fence.
+/// `poll_fd` can stay `None`, so also call finish now and then without an event.
+/// Dropping waits for all outstanding work, which takes forever when the GPU hangs.
 ///
-/// Metering samples 2x2 Bayer cells before shading or gain. The step is eight
-/// pixels, four for areas up to 512² pixels and two for areas up to 256².
-/// The 256-bin histogram includes black and saturated cells. Mean RGB omits them.
-/// Sharpness measures green differences over two pixels, normalised by the sum
-/// of green values. See [IspParams::meter] for the regions used.
+/// Metering samples 2x2 Bayer cells before shading or gain. The histogram includes black and
+/// saturated cells, the mean RGB omits them.
 pub struct VulkanIsp {
     // Drop order matters: release waiters, then resources, then the device.
     pending: VecDeque<Pending>,
@@ -246,8 +219,7 @@ impl VulkanIsp {
         &self.gpu.name
     }
 
-    /// The last finished frame, including statistics and ownership transfers.
-    /// None before the first finish or when the queue has no timestamp counter.
+    /// None when the queue has no timestamp counter.
     pub fn last_gpu_ms(&self) -> Option<f64> {
         self.last_gpu_ms
     }
@@ -259,15 +231,12 @@ impl VulkanIsp {
         Ok(())
     }
 
-    /// Export a standalone linear allocation, e.g. for replaying a raw file.
-    /// Import it as part of a pool before submitting frames.
+    /// A standalone linear allocation, e.g. for replaying a raw file.
     pub fn allocate_dmabuf(&self, bytes: u32) -> io::Result<DmaBuf> {
         let mut b = Buffer::new(&self.gpu, bytes as usize, Memory::Export)?;
         Ok(b.dma.take().unwrap())
     }
 
-    /// Allocate, export and install an output pool. The caller owns the returned
-    /// references and can share them with the consumer for the whole stream.
     pub fn allocate_output(&mut self, count: u32, format: PixelFormat) -> io::Result<Vec<DmaBuf>> {
         self.idle()?;
         check_output(format)?;
@@ -285,7 +254,6 @@ impl VulkanIsp {
         Ok(result)
     }
 
-    /// Upload the optional full-sensor shading grid once between submissions.
     pub fn set_lens_shading(&mut self, grid: Option<&LensShading>) -> io::Result<()> {
         self.idle()?;
         let Some(g) = grid else {
@@ -352,8 +320,7 @@ impl VulkanIsp {
             return Err(Error::other("invalid ISP black level, gains or matrix"));
         }
         let row = |[r, g, b]: [f32; 3], w: usize| [r, g, b, w as f32].map(f32::to_bits);
-        // Keep the shared source tile bounded at 64x32 plus halo even for
-        // small thumbnails. Output blocks shrink from 16x8 to 8x4 or 4x2.
+        // Keeps the shared source tile at 64x32 plus halo even for small thumbnails.
         let ratio = c.width.div_ceil(o.width).max(c.height.div_ceil(o.height));
         let mut gain = row(gains, 0);
         gain[3] = match ratio {

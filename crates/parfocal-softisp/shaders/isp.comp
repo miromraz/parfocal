@@ -20,8 +20,7 @@ shared vec3 yuv[128];
 
 float linear(ivec2 pos) {
     // Reflect at the sensor edge. Clamping would change the Bayer phase.
-    // Unused lanes of a four-pixel load may extend past the reflected
-    // region on very small sensors. Keep those addresses in bounds too.
+    // Unused lanes may extend past the reflected region on very small sensors.
     uvec2 xy = uvec2(max(ivec2(0), min(abs(pos), 2 * ivec2(src.xy) - 2 - abs(pos))));
     uint channel = phase(xy);
     float b = float(black[channel]);
@@ -83,8 +82,6 @@ vec3 develop(vec3 sensor) {
     vec3 s = sensor * gain.rgb;
     vec3 l = clamp(vec3(dot(red.xyz, s), dot(green.xyz, s), dot(blue.xyz, s)), 0., 1.);
     // A blown neutral surface can otherwise turn pink after red and blue gains.
-    // Fade to white as the weakest channel approaches clipping. Also catch
-    // sensor saturation even if gains or a matrix row would pull it below white.
     float weakest = min(s.r, min(s.g, s.b));
     float peak = max(s.r, max(s.g, s.b));
     float shoulder = smoothstep(.75, .90, weakest) * smoothstep(.98, 1., peak);
@@ -93,8 +90,8 @@ vec3 develop(vec3 sensor) {
     return mix(12.92 * l, 1.055 * pow(l, vec3(1. / 2.4)) - .055, greaterThan(l, vec3(.0031308)));
 }
 
-// Each output byte has one writer. Odd pitches can give independent invocations
-// parts of the same word. Never mix plain and atomic accesses to such a word.
+// Odd pitches can give independent invocations parts of the same word.
+// Never mix plain and atomic accesses to such a word.
 void store(uint address, uint value, uint bytes) {
     uint i = address >> 2;
     uint shift = (address & 3u) * 8u;
@@ -150,7 +147,6 @@ void main() {
     uint i = gl_LocalInvocationIndex;
     uint row = id.y * dst.z;
     if (inside) {
-        // Centre-aligned bilinear resampling in linear light.
         vec2 pos = (vec2(id) + .5) * scale - .5;
         // Enlargement can put the first sample just before the crop.
         ivec2 base = ivec2(floor(pos));

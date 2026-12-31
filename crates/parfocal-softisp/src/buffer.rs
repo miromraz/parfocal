@@ -6,7 +6,6 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
 
 // A seekable fd can report a plausible size without being external memory.
-// Validate it before handing it to Vulkan, even on kernels without sync files.
 pub fn check_dma(fd: BorrowedFd<'_>) -> Result<()> {
     const DMA_BUF_MAGIC: libc::c_long = 0x444d4142; // linux/magic.h
     let mut fs = std::mem::MaybeUninit::<libc::statfs>::uninit();

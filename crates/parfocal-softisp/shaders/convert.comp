@@ -3,7 +3,7 @@
 #include "raw.glsl"
 
 // Crop, scale and convert NV12 from a hardware image processor. src.w is not used.
-// Each invocation makes four pixels in two lines, so every output word has one writer.
+// Four pixels in two lines per invocation, so every output word has one writer.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 1, std430) buffer Image { uint outWords[]; };
 
@@ -18,7 +18,7 @@ vec2 chroma(ivec2 p) {
     return vec2(byteAt(i), byteAt(i + 1u));
 }
 
-// Positions count from the corner of the picture, so the first pixel's centre is 0.5.
+// The first pixel's centre is at 0.5.
 float lumaAt(vec2 pos) {
     pos -= .5;
     ivec2 p = ivec2(floor(pos));

@@ -51,7 +51,6 @@ pub struct Gpu {
 }
 
 impl Gpu {
-    // Tests can exercise the same pipelines on lavapipe without a DRM render node.
     pub fn open(require_dma: bool) -> Result<Self> {
         // SAFETY: Vulkan's loader stays loaded for the entire instance lifetime.
         let entry = unsafe { Entry::load() }.map_err(Error::other)?;

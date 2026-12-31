@@ -1,4 +1,4 @@
-//! File and synthetic fixtures only. A real camera writes the raw DMA-BUF itself.
+//! File and synthetic fixtures. A real camera writes the raw DMA-BUF itself.
 use parfocal_v4l2::DmaBuf;
 use std::io::{Error, Result};
 use std::os::fd::{AsFd, AsRawFd};

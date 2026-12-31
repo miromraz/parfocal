@@ -1,5 +1,4 @@
 //! Run normally on lavapipe, or with PARFOCAL_TEST_DMA=1 on a DRM device.
-//! Only the test fixture maps image pixels. Both paths use the production shaders.
 
 use super::*;
 use std::os::fd::AsRawFd;
@@ -210,7 +209,6 @@ fn shaders_match_sources() {
     }
 }
 
-/// Load a finished picture in place of raw frames.
 fn picture(isp: &mut VulkanIsp, f: PixelFormat, bytes: &[u8]) {
     if isp.gpu.memory_fd.is_some() {
         let dma = isp.allocate_dmabuf(f.size).unwrap();
@@ -227,13 +225,11 @@ fn picture(isp: &mut VulkanIsp, f: PixelFormat, bytes: &[u8]) {
 fn finished_pictures_are_converted() {
     let mut isp = device();
     let f = output_format(64, 48, NV12).unwrap();
-    // Brightness rises to the right and down, and each chroma plane along one axis.
     let mut bytes = vec![];
     (0..48).for_each(|y| bytes.extend((0..64).map(|x| (3 * x + y) as u8)));
     (0..24).for_each(|y| bytes.extend((0..32).flat_map(|x| [100 + x as u8, 100 + 2 * y as u8])));
     picture(&mut isp, f, &bytes);
 
-    // The same size and format is a copy.
     output(&mut isp, f, 1, false);
     isp.submit(7, 0, 0, &IspParams::default()).unwrap();
     let stats = finish(&mut isp);
@@ -244,7 +240,6 @@ fn finished_pictures_are_converted() {
     isp.set_crop(Some(Rect { left: 8, top: 8, width: 32, height: 24 })).unwrap();
     let near = |got: u8, want: f32| assert!((f32::from(got) - want).abs() <= 0.51, "{got} instead of {want}");
     let luma = |x: usize, y: usize| 3.0 * (7.75 + x as f32 / 2.0) + 7.75 + y as f32 / 2.0;
-    // In pixels of the source, chroma samples are at 1, 3, 5 and so on.
     let blue = |x: f32| 100.0 + ((8.0 + x / 2.0) - 1.0) / 2.0;
     let red = |y: f32| 100.0 + 2.0 * ((8.0 + y / 2.0) - 1.0) / 2.0;
     let run = |isp: &mut VulkanIsp, fourcc| {
@@ -326,12 +321,10 @@ fn gpu_matches_scalar() {
                     assert_eq!(stats, expected, "frame {seq}, {order:?}");
                     let got = pixels(&isp, 0);
                     if code == ARGB8888 && w == 68 {
-                        // The red and blue gains clip before green in this patch.
                         let white = (5 * o.stride + 52 * 4) as usize;
                         assert_eq!(&got[white..white + 4], &[255; 4]);
                     }
                     let want = scene.render(area, o, &p, shading);
-                    // Allow one output code for floating-point evaluation and rounding.
                     for row in 0..rows {
                         for i in 0..bytes {
                             let j = (row * o.stride + i) as usize;

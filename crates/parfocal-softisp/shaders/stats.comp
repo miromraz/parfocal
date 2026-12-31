@@ -8,7 +8,6 @@ layout(binding = 2, std430) buffer Meter {
     uint sumR, sumG, sumB, valid, edges, level;
 };
 
-// Keep metering integer and independent of shading, gain, output size and quality.
 uint linear10(uvec2 xy) {
     uint b = black[phase(xy)];
     uint span = 1023u - b;
@@ -17,7 +16,7 @@ uint linear10(uvec2 xy) {
 
 void main() {
     // At step 8 even a 16384² sensor has at most 2048² samples, so a sum
-    // of all white values fits a uint. Finer grids cover at most 512² pixels.
+    // of all white values fits a uint.
     uvec2 p = gl_GlobalInvocationID.xy * dst.x;
     if (any(greaterThanEqual(p + 1u, crop.zw))) return;
     uvec2 base = crop.xy + p;
@@ -36,7 +35,6 @@ void main() {
         atomicAdd(sumB, d);
         atomicAdd(valid, 1u);
     }
-    // Measure sharpness across the whole window or the central half of the crop.
     bool centre = all(greaterThanEqual(p * 4u, crop.zw)) && all(lessThan(p * 4u, 3u * crop.zw));
     if ((dst.y != 0u || centre) && all(lessThan(gr + 2u, crop.xy + crop.zw))) {
         int dx = int(linear10(gr + uvec2(2, 0))) - int(b);
