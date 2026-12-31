@@ -76,6 +76,8 @@ pub struct Developer {
     /// Straightens the lines that the lens bends.
     lens: Option<Lens>,
     raw: PixelFormat,
+    /// So many lines of the sensor are missing above the raw frames, and below them.
+    missing: usize,
     picture: Picture,
     format: PixelFormat,
     /// How many times wider the photos are than the raw frames.
@@ -133,17 +135,31 @@ impl Developer {
     pub fn open(tuning: &[u8], merged: Option<&[u8]>, raw: PixelFormat) -> Result<(Self, PixelFormat)> {
         let tree = Tree::parse(tuning)?;
         let merged = merged.map(Tree::parse).transpose()?;
-        let (_, _, _, picture, format) = processors(raw, 1)?;
+        // The processors only know all lines of the sensor, and a readout for videos has fewer.
+        let whole = PixelFormat { height: raw.width * 3 / 4, ..raw };
+        let (raw, missing, (_, _, _, picture, format)) = match processors(raw, 1) {
+            Err(_) if whole.height > raw.height => (whole, (whole.height - raw.height) / 2, processors(whole, 1)?),
+            found => (raw, 0, found?),
+        };
         rehearse(&tree, picture)?;
         let lens = Lens::new(&tree)?;
-        Ok((Self { tree, merged, lens, raw, picture, format, scale: 1, faces: vec![] }, format))
+        let developer =
+            Self { tree, merged, lens, raw, missing: missing as usize, picture, format, scale: 1, faces: vec![] };
+        let format = developer.photo();
+        Ok((developer, format))
     }
 
     /// Make photos of twice the width and height from now on. Returns their format.
     pub fn enlarge(&mut self) -> Result<PixelFormat> {
         (.., self.format) = processors(self.raw, 2)?;
         self.scale = 2;
-        Ok(self.format)
+        Ok(self.photo())
+    }
+
+    /// The format of the photos, without the missing lines.
+    fn photo(&self) -> PixelFormat {
+        let height = self.format.height - 2 * self.scale * self.missing as u32;
+        PixelFormat { height, size: self.format.stride * height * 3 / 2, ..self.format }
     }
 
     /// The tuning's lens shading for a photo with these settings. Others can come back in
@@ -153,11 +169,32 @@ impl Developer {
         Ok(shading_mesh(&self.tree, shot.lux, shot.temperature_k)?)
     }
 
+    /// Of the picture that the lens shading is for, with the missing ones.
+    pub fn lines(&self) -> u32 {
+        self.raw.height
+    }
+
     /// Make a photo from raw frames in the order of `plan`, each with the settings that it was
     /// taken with. If anything fails, the photo is made from fewer of them. The result and the
     /// log say so.
     /// This blocks until the photo is finished. All other memory is free again then.
     pub fn make(&mut self, frames: &[(&DmaBuf, IspSettings)], plan: &Plan) -> Result<Made> {
+        if self.missing == 0 {
+            return self.straight(frames, plan);
+        }
+        let (stride, lines) = (self.raw.stride as usize, self.raw.height as usize - 2 * self.missing);
+        // The buffer can be longer than the frame.
+        let taller = frames.iter().map(|(raw, _)| change(raw, |all| pad(&all[..stride * lines], stride, self.missing)));
+        let taller = taller.collect::<Result<Vec<_>>>()?;
+        let frames: Vec<_> = taller.iter().zip(frames).map(|(raw, (_, settings))| (raw, *settings)).collect();
+        let made = self.straight(&frames, plan)?;
+        let (stride, height) = (self.format.stride as usize, self.format.height as usize);
+        let missing = self.missing * self.scale as usize;
+        Ok(Made { picture: change(&made.picture, |all| cut(all, stride, height, missing))?, ..made })
+    }
+
+    /// The same with all lines of the sensor.
+    fn straight(&self, frames: &[(&DmaBuf, IspSettings)], plan: &Plan) -> Result<Made> {
         let made = self.develop(frames, plan)?;
         let Some(lens) = &self.lens else { return Ok(made) };
         let straight = DmaBuf::allocate(self.format.size as usize)?;
@@ -289,7 +326,11 @@ impl Developer {
         let photo = DmaBuf::allocate(self.format.size as usize)?;
         let mut helper = Helper::connect()?;
         let light = self.light(first)?;
-        helper.faces(&light, self.format, &self.faces)?;
+        let (whole, missing) = (f64::from(self.raw.height), self.missing as f64);
+        let share = 1.0 - 2.0 * missing / whole;
+        let faces: Vec<_> =
+            self.faces.iter().map(|[x, y, w, h]| [*x, y * share + missing / whole, *w, h * share]).collect();
+        helper.faces(&light, self.format, &faces)?;
         helper.hdr(&light, plan.kind == Kind::LowLightHdr, self.format, &pictures, &photo)?;
         Ok(photo)
     }
@@ -399,6 +440,29 @@ enum Job {
     Finish,
 }
 
+/// New memory with what `work` makes of this.
+fn change(from: &DmaBuf, work: impl FnOnce(&[u8]) -> Vec<u8>) -> Result<DmaBuf> {
+    // SAFETY: the callers have finished frames, and nobody else knows the new memory.
+    unsafe {
+        let data = work(&from.map()?);
+        let to = DmaBuf::allocate(data.len())?;
+        to.write(&data)?;
+        Ok(to)
+    }
+}
+
+/// Repeat the first and the last two lines, which have all colours of a raw frame, `missing` times.
+fn pad(raw: &[u8], stride: usize, missing: usize) -> Vec<u8> {
+    [raw[..2 * stride].repeat(missing / 2), raw.to_vec(), raw[raw.len() - 2 * stride..].repeat(missing / 2)].concat()
+}
+
+/// Leave out the first and last `missing` lines of an NV12 picture.
+fn cut(picture: &[u8], stride: usize, height: usize, missing: usize) -> Vec<u8> {
+    let (luma, chroma) = picture.split_at(stride * height);
+    let part = |plane: &[u8], height, missing| plane[stride * missing..stride * (height - missing)].to_vec();
+    [part(luma, height, missing), part(chroma, height / 2, missing / 2)].concat()
+}
+
 /// Memory that programs can still get, in kB. Unknown is none.
 fn available() -> u64 {
     let info = fs::read_to_string("/proc/meminfo").unwrap_or_default();
@@ -484,6 +548,13 @@ impl Step {
 mod tests {
     use super::*;
     use std::{env, path::Path};
+
+    #[test]
+    fn missing_lines_come_and_go() {
+        assert_eq!(pad(&[1, 2, 3, 4], 1, 4), [1, 2, 1, 2, 1, 2, 3, 4, 3, 4, 3, 4]);
+        let picture: Vec<u8> = (0..24).collect();
+        assert_eq!(cut(&picture, 2, 8, 2), [4, 5, 6, 7, 8, 9, 10, 11, 18, 19, 20, 21]);
+    }
 
     /// The original's raw frames through our settings, for the check in `replay.sh` of the
     /// private tools. The lens shading is the recorded one, because the original changes it
