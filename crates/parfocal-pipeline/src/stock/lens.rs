@@ -50,9 +50,10 @@ impl Lens {
                     let Some((part, to)) = next else { return };
                     for (i, line) in to.chunks_exact_mut(stride).enumerate() {
                         self.places(&columns, height / samples, part * PART + i, samples, &mut places);
+                        let places = places.each_ref().map(Vec::as_slice);
                         match samples {
-                            1 => read::<1>(from, stride, &places, line),
-                            _ => read::<2>(from, stride, &places, line),
+                            1 => read_all::<1>(from, stride, places, line),
+                            _ => read_all::<2>(from, stride, places, line),
                         }
                     }
                 }
@@ -106,7 +107,13 @@ impl Columns {
 }
 
 /// Mix the four samples around each place. One has `BYTES`.
-fn read<const BYTES: usize>(from: &[u8], stride: usize, [x, y]: &[Vec<u32>; 2], to: &mut [u8]) {
+fn read_all<const BYTES: usize>(from: &[u8], stride: usize, places: [&[u32]; 2], to: &mut [u8]) {
+    let done = read_quickly::<BYTES>(from, stride, places, to);
+    read::<BYTES>(from, stride, places.map(|axis| &axis[done..]), &mut to[done * BYTES..]);
+}
+
+/// The plain way to do that.
+fn read<const BYTES: usize>(from: &[u8], stride: usize, [x, y]: [&[u32]; 2], to: &mut [u8]) {
     for ((x, y), to) in x.iter().zip(y).zip(to.chunks_exact_mut(BYTES)) {
         let (x, y) = (*x as usize, *y as usize);
         let at = (y >> 8) * stride + (x >> 8) * BYTES;
@@ -117,6 +124,75 @@ fn read<const BYTES: usize>(from: &[u8], stride: usize, [x, y]: &[Vec<u32>; 2], 
             *to = ((mix(upper) * (256 - down) + mix(lower) * down + 32768) >> 16) as u8;
         }
     }
+}
+
+/// The same for as many groups of eight places as possible, 2.5 times as fast on a phone. Returns how
+/// many places are done.
+#[cfg(target_arch = "aarch64")]
+fn read_quickly<const BYTES: usize>(from: &[u8], stride: usize, [x, y]: [&[u32]; 2], to: &mut [u8]) -> usize {
+    use std::arch::aarch64::*;
+    /// Samples of a line that one step looks at.
+    const REACH: usize = 16;
+    let groups = x.chunks_exact(8).zip(y.chunks_exact(8)).zip(to.chunks_exact_mut(8 * BYTES));
+    let done = 8 * groups.len();
+    for ((x, y), to) in groups {
+        // SAFETY: every aarch64 processor has NEON. `x`, `y`, `to` and `line` are slices with all that
+        // is read or written, and these loads and stores need no alignment.
+        unsafe {
+            let load = |v: &[u32]| (vld1q_u32(v.as_ptr()), vld1q_u32(v[4..].as_ptr()));
+            let whole = |(a, b)| vcombine_u16(vshrn_n_u32::<8>(a), vshrn_n_u32::<8>(b));
+            let part = |(a, b)| vmovn_u16(vcombine_u16(vmovn_u32(a), vmovn_u32(b)));
+            let (columns, rows) = (whole(load(x)), whole(load(y)));
+            let (left, top) = (vminvq_u16(columns), vminvq_u16(rows));
+            let (width, height) = (vmaxvq_u16(columns) - left, usize::from(vmaxvq_u16(rows) - top));
+            let start = usize::from(top) * stride + usize::from(left) * BYTES;
+            // The lens bends lines so little that this is rare.
+            if usize::from(width) + 2 > REACH
+                || height > 1
+                || start + (height + 1) * stride + REACH * BYTES > from.len()
+            {
+                read::<BYTES>(from, stride, [x, y], to);
+                continue;
+            }
+            let near = vmovn_u16(vsubq_u16(columns, vdupq_n_u16(left)));
+            let (right, down) = (part(load(x)), vmovl_u8(part(load(y))));
+            // All first bytes of the samples, and all second ones.
+            let line = |row: usize| {
+                let line = &from[start + row * stride..][..REACH * BYTES];
+                match BYTES {
+                    1 => uint8x16x2_t(vld1q_u8(line.as_ptr()), vdupq_n_u8(0)),
+                    _ => vld2q_u8(line.as_ptr()),
+                }
+            };
+            let across = |line| {
+                let (a, b) = (vqtbl1_u8(line, near), vqtbl1_u8(line, vadd_u8(near, vdup_n_u8(1))));
+                vmlsl_u8(vmlal_u8(vshlq_n_u16::<8>(vmovl_u8(a)), b, right), a, right)
+            };
+            let half = |a, b, down| vrshrn_n_u32::<16>(vmlsl_u16(vmlal_u16(vshll_n_u16::<8>(a), b, down), a, down));
+            let mix = |upper, lower| {
+                let (a, b) = (across(upper), across(lower));
+                let first = half(vget_low_u16(a), vget_low_u16(b), vget_low_u16(down));
+                vmovn_u16(vcombine_u16(first, half(vget_high_u16(a), vget_high_u16(b), vget_high_u16(down))))
+            };
+            let (upper, lower) = (line(0), line(1));
+            let mut mixed = uint8x8x2_t(mix(upper.0, lower.0), mix(upper.1, lower.1));
+            if height == 1 {
+                let (last, first) = (line(2), vmovn_u16(vceqq_u16(rows, vdupq_n_u16(top))));
+                mixed.0 = vbsl_u8(first, mixed.0, mix(lower.0, last.0));
+                mixed.1 = vbsl_u8(first, mixed.1, mix(lower.1, last.1));
+            }
+            match BYTES {
+                1 => vst1_u8(to.as_mut_ptr(), mixed.0),
+                _ => vst2_u8(to.as_mut_ptr(), mixed),
+            }
+        }
+    }
+    done
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn read_quickly<const BYTES: usize>(_: &[u8], _: usize, _: [&[u32]; 2], _: &mut [u8]) -> usize {
+    0
 }
 
 #[cfg(test)]
@@ -186,6 +262,34 @@ mod tests {
                 assert!((f32::from(out[y * stride + x]) - place).abs() < 1.1, "{axis} {x} {y}: {place}");
                 let chroma = out[(180 + y / 2) * stride + x / 2 * 2];
                 assert!((f32::from(chroma) - place / 2.0).abs() < 1.6, "{axis} {x} {y}: {chroma}, {place}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_quick_way_gives_the_same() {
+        fn check<const BYTES: usize>(places: [&[u32]; 2], picture: &[u8]) {
+            let [mut quick, mut plain] = [vec![0; 203 * BYTES], vec![0; 203 * BYTES]];
+            read_all::<BYTES>(picture, 512, places, &mut quick);
+            read::<BYTES>(picture, 512, places, &mut plain);
+            assert_eq!(quick, plain);
+        }
+        let mut random = 1u32;
+        let mut next = || {
+            random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            random >> 8
+        };
+        let picture: Vec<u8> = (0..512 * 64).map(|_| next() as u8).collect();
+        // Along a row, across some, back, and with holes. The last ones end at the last sample.
+        for (step_x, step_y) in [(256, 0), (243, 9), (270, -14), (-256, 40), (280, 256), (700, 3), (0, 600)] {
+            for _ in 0..50 {
+                let place = |step: i32, limit: u32, start: u32| -> Vec<u32> {
+                    (0..203).map(|i| (start as i32 + i * step).clamp(0, limit as i32 * 256 - 1) as u32).collect()
+                };
+                let x = place(step_x, 255, next() % (255 * 256));
+                let y = place(step_y, 63, next() % (63 * 256));
+                check::<1>([&x, &y], &picture);
+                check::<2>([&x, &y], &picture);
             }
         }
     }
