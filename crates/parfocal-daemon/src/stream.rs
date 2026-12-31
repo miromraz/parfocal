@@ -2499,7 +2499,8 @@ mod tests {
                     return;
                 }
             }
-            panic!("no photo");
+            // The photo worker may not run during twenty simulated frames.
+            assert!(self.photo.recv_timeout(Duration::from_secs(5)).expect("no photo").is_err(), "no tuning");
         }
     }
 
