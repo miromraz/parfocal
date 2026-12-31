@@ -15,7 +15,7 @@ mod subdev;
 mod video;
 
 pub use dmabuf::{DmaBuf, Mapping};
-pub use format::{BayerOrder, FourCc, MbusFormat, Rect};
+pub use format::{BayerOrder, FourCc, MbusFormat, Packing, RawFormat, Rect};
 pub use m2m::{Converter, Planes};
 pub use media::{function, DeviceInfo, Entity, Link, MediaDevice, MediaTopology, Pad, PadId, RawTopology, Request};
 pub use meta::MetaQueue;

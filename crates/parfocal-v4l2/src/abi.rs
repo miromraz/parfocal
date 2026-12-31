@@ -72,10 +72,21 @@ pub const V4L2_SEL_TGT_COMPOSE_BOUNDS: u32 = 258;
 pub const V4L2_SEL_TGT_COMPOSE_PADDED: u32 = 259;
 pub const V4L2_SEL_TGT_CROP_ACTIVE: u32 = 0;
 pub const V4L2_SEL_TGT_COMPOSE_ACTIVE: u32 = 256;
+pub const MEDIA_BUS_FMT_Y8_1X8: u32 = 8193;
+pub const MEDIA_BUS_FMT_Y10_1X10: u32 = 8202;
+pub const MEDIA_BUS_FMT_Y12_1X12: u32 = 8211;
+pub const MEDIA_BUS_FMT_SBGGR8_1X8: u32 = 12289;
+pub const MEDIA_BUS_FMT_SGBRG8_1X8: u32 = 12307;
+pub const MEDIA_BUS_FMT_SGRBG8_1X8: u32 = 12290;
+pub const MEDIA_BUS_FMT_SRGGB8_1X8: u32 = 12308;
 pub const MEDIA_BUS_FMT_SBGGR10_1X10: u32 = 12295;
 pub const MEDIA_BUS_FMT_SGBRG10_1X10: u32 = 12302;
 pub const MEDIA_BUS_FMT_SGRBG10_1X10: u32 = 12298;
 pub const MEDIA_BUS_FMT_SRGGB10_1X10: u32 = 12303;
+pub const MEDIA_BUS_FMT_SBGGR12_1X12: u32 = 12296;
+pub const MEDIA_BUS_FMT_SGBRG12_1X12: u32 = 12304;
+pub const MEDIA_BUS_FMT_SGRBG12_1X12: u32 = 12305;
+pub const MEDIA_BUS_FMT_SRGGB12_1X12: u32 = 12306;
 pub const V4L2_CID_EXPOSURE: u32 = 9963793;
 pub const V4L2_CID_FOCUS_ABSOLUTE: u32 = 10094858;
 pub const V4L2_CID_VBLANK: u32 = 10356993;
@@ -2403,6 +2414,29 @@ impl Default for v4l2_pix_format {
 }
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
+pub struct v4l2_fmtdesc {
+    pub index: __u32,
+    pub type_: __u32,
+    pub flags: __u32,
+    pub description: [__u8; 32usize],
+    pub pixelformat: __u32,
+    pub mbus_code: __u32,
+    pub reserved: [__u32; 3usize],
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of v4l2_fmtdesc"][::core::mem::size_of::<v4l2_fmtdesc>() - 64usize];
+    ["Alignment of v4l2_fmtdesc"][::core::mem::align_of::<v4l2_fmtdesc>() - 4usize];
+    ["Offset of field: v4l2_fmtdesc::index"][::core::mem::offset_of!(v4l2_fmtdesc, index) - 0usize];
+    ["Offset of field: v4l2_fmtdesc::type_"][::core::mem::offset_of!(v4l2_fmtdesc, type_) - 4usize];
+    ["Offset of field: v4l2_fmtdesc::flags"][::core::mem::offset_of!(v4l2_fmtdesc, flags) - 8usize];
+    ["Offset of field: v4l2_fmtdesc::description"][::core::mem::offset_of!(v4l2_fmtdesc, description) - 12usize];
+    ["Offset of field: v4l2_fmtdesc::pixelformat"][::core::mem::offset_of!(v4l2_fmtdesc, pixelformat) - 44usize];
+    ["Offset of field: v4l2_fmtdesc::mbus_code"][::core::mem::offset_of!(v4l2_fmtdesc, mbus_code) - 48usize];
+    ["Offset of field: v4l2_fmtdesc::reserved"][::core::mem::offset_of!(v4l2_fmtdesc, reserved) - 52usize];
+};
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
 pub struct v4l2_timecode {
     pub type_: __u32,
     pub flags: __u32,
@@ -3363,6 +3397,7 @@ pub const IO_VIDIOC_QUERYCTRL: ::core::ffi::c_ulong = 3225703972;
 pub const IO_VIDIOC_G_EXT_CTRLS: ::core::ffi::c_ulong = 3223344711;
 pub const IO_VIDIOC_S_EXT_CTRLS: ::core::ffi::c_ulong = 3223344712;
 pub const IO_VIDIOC_QUERYCAP: ::core::ffi::c_ulong = 2154321408;
+pub const IO_VIDIOC_ENUM_FMT: ::core::ffi::c_ulong = 3225441794;
 pub const IO_VIDIOC_G_FMT: ::core::ffi::c_ulong = 3234878980;
 pub const IO_VIDIOC_S_FMT: ::core::ffi::c_ulong = 3234878981;
 pub const IO_VIDIOC_REQBUFS: ::core::ffi::c_ulong = 3222558216;
@@ -3378,3 +3413,24 @@ pub const FOURCC_SRGGB10P: __u32 = 1094799984;
 pub const FOURCC_SGRBG10P: __u32 = 1094805360;
 pub const FOURCC_SGBRG10P: __u32 = 1094797168;
 pub const FOURCC_SBGGR10P: __u32 = 1094795888;
+pub const FOURCC_SRGGB8: __u32 = 1111967570;
+pub const FOURCC_SGRBG8: __u32 = 1195528775;
+pub const FOURCC_SGBRG8: __u32 = 1196573255;
+pub const FOURCC_SBGGR8: __u32 = 825770306;
+pub const FOURCC_SRGGB10: __u32 = 808535890;
+pub const FOURCC_SGRBG10: __u32 = 808534338;
+pub const FOURCC_SGBRG10: __u32 = 808534599;
+pub const FOURCC_SBGGR10: __u32 = 808535874;
+pub const FOURCC_SRGGB12: __u32 = 842090322;
+pub const FOURCC_SGRBG12: __u32 = 842088770;
+pub const FOURCC_SGBRG12: __u32 = 842089031;
+pub const FOURCC_SBGGR12: __u32 = 842090306;
+pub const FOURCC_SRGGB12P: __u32 = 1128485488;
+pub const FOURCC_SGRBG12P: __u32 = 1128490864;
+pub const FOURCC_SGBRG12P: __u32 = 1128482672;
+pub const FOURCC_SBGGR12P: __u32 = 1128481392;
+pub const FOURCC_GREY: __u32 = 1497715271;
+pub const FOURCC_Y10: __u32 = 540029273;
+pub const FOURCC_Y12: __u32 = 540160345;
+pub const FOURCC_Y10P: __u32 = 1345335641;
+pub const FOURCC_Y12P: __u32 = 1345466713;

@@ -56,6 +56,19 @@ impl VideoNode {
         self.buf_type == abi::V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE
     }
 
+    pub fn formats(&self) -> Result<Vec<FourCc>> {
+        let mut formats = vec![];
+        loop {
+            let mut f = abi::v4l2_fmtdesc { type_: self.buf_type, index: formats.len() as u32, ..Default::default() };
+            // SAFETY: v4l2_fmtdesc contains no pointers.
+            match unsafe { ioctl!(&self.file, IO_VIDIOC_ENUM_FMT, &mut f) } {
+                Ok(()) => formats.push(FourCc(f.pixelformat)),
+                Err(e) if e.errno() == Some(libc::EINVAL) => return Ok(formats),
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
     pub fn format(&self) -> Result<PixelFormat> {
         let mut f = abi::v4l2_format { type_: self.buf_type, ..Default::default() };
         // SAFETY: the request takes a v4l2_format. Its overlay pointers are unused for capture.
