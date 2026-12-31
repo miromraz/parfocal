@@ -187,7 +187,7 @@ pub(super) fn common(
     time: &Tf10,
     tones: &Tables,
 ) -> Result<Controls> {
-    let Shot { gain, lux, temperature_k: cct, contrast, .. } = *shot;
+    let Shot { gain, lux, temperature_k: cct, contrast, led, .. } = *shot;
     let sharpening = asf30(tree.get("asf30")?, gain, lux, contrast, picture)?;
     let noise = anr10(tree.get("anr10")?, gain, lux, contrast, id, picture)?;
 
@@ -215,7 +215,7 @@ pub(super) fn common(
         (GAMMA, gamma15(tree.get("gamma15")?, cct, lux, gain)?.iter().flat_map(|v| v.to_le_bytes()).collect()),
         (LTM_PARAMS, bytes(&tones.iq)),
         (LTM_LUTS, bytes(&tones.tables.concat())),
-        (TDL, bytes(&tdl10(tree.get("tdl10")?, cct, lux, gain)?)),
+        (TDL, bytes(&tdl10(tree.get("tdl10")?, cct, lux, gain, led)?)),
         (CS, bytes(&cs20(tree.get("cs20")?, lux, gain, contrast)?)),
         (GRA, grain),
         (ASF_REGS, bytes(&sharpening.regs)),
@@ -305,6 +305,7 @@ mod tests {
                     white_balance,
                     matrix: None,
                     tones: None,
+                    led: 0.0,
                 };
                 let mut stream = Video::new(tree.clone(), (1920, 1088), PASSES, 30).unwrap();
                 let settings = [
@@ -341,6 +342,7 @@ mod tests {
                     white_balance,
                     matrix: None,
                     tones: None,
+                    led: 0.0,
                 };
                 let stream = match &mut stream {
                     Some(stream) => stream,
@@ -377,6 +379,7 @@ mod tests {
                     white_balance: [1.0; 3],
                     matrix: None,
                     tones: None,
+                    led: 0.0,
                 };
                 assert!(gain > 0.0 && share > 0.0);
                 if id == 1.0 {

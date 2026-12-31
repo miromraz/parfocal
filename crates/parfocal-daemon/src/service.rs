@@ -333,6 +333,7 @@ fn decision(data: &[u8]) -> io::Result<Decision> {
         matrix,
         tones,
         notes,
+        led: 0.0,
     };
     let decision = Decision {
         sequence: fields.long(8),
@@ -474,7 +475,8 @@ pub(crate) mod tests {
                 contrast: 1.0,
                 matrix: None,
                 tones: None,
-                notes: None
+                notes: None,
+                led: 0.0
             }
         );
         assert_eq!(got.bright, None, "not measured");

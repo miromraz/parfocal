@@ -165,8 +165,7 @@ impl Developer {
     /// The tuning's lens shading for a photo with these settings. Others can come back in
     /// [`IspSettings::shading_gains`].
     pub fn shading_mesh(&self, settings: &IspSettings) -> Result<ShadingMesh> {
-        let shot = shot(settings);
-        Ok(shading_mesh(&self.tree, shot.lux, shot.temperature_k)?)
+        Ok(shading_mesh(&self.tree, &shot(settings))?)
     }
 
     /// Of the picture that the lens shading is for, with the missing ones.
@@ -592,6 +591,7 @@ mod tests {
                         white_balance: [r, g, b],
                         matrix: None,
                         tones: None,
+                        led: 0.0,
                     },
                     exposures,
                 )

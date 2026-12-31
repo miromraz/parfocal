@@ -1237,6 +1237,7 @@ mod tests {
                 matrix: None,
                 tones: None,
                 notes: None,
+                led: 0.0,
             },
             settled: true,
             bright: None,

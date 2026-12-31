@@ -14,13 +14,16 @@ pub(super) fn exactly<T, const N: usize>(values: Vec<T>, what: &str) -> Result<[
     values.try_into().map_err(|_| Refused(what.into()))
 }
 
-/// The regions of `entry`, in one group for each range of the DRC gain.
-fn drc_groups<'a>(entry: &'a Tree, skip_flash: bool) -> Result<Vec<Vec<&'a Tree>>> {
+/// The regions of `entry`, in one group for each range of the DRC gain. `led`: only those for
+/// pictures without flash (0) or with it (1).
+fn drc_groups<'a>(entry: &'a Tree, led: Option<f64>) -> Result<Vec<Vec<&'a Tree>>> {
     let selection = |region: &'a Tree, key| region.get("selection")?.get(key);
     let mut groups: Vec<Vec<&Tree>> = Vec::new();
     for region in entry.get("regions")?.items() {
-        if skip_flash && selection(region, "led_index")?.number()? != 0.0 {
-            continue;
+        if let Some(led) = led {
+            if selection(region, "led_index")?.number()? != led {
+                continue;
+            }
         }
         if let Some(first) = groups.first() {
             let same = selection(first[0], "hdr_triggers")? == selection(region, "hdr_triggers")?;
@@ -35,9 +38,10 @@ fn drc_groups<'a>(entry: &'a Tree, skip_flash: bool) -> Result<Vec<Vec<&'a Tree>
     Ok(groups)
 }
 
-/// The regions for pictures without flash, of an entry that does not depend on the DRC gain.
-fn regions(entry: &Tree) -> Result<Vec<&Tree>> {
-    let [group] = exactly(drc_groups(entry, true)?, "the tuning has several DRC ranges")?;
+/// The regions for pictures without flash (0) or with it (1), of an entry that does not depend on
+/// the DRC gain.
+fn regions(entry: &Tree, led: f64) -> Result<Vec<&Tree>> {
+    let [group] = exactly(drc_groups(entry, Some(led))?, "the tuning has several DRC ranges")?;
     Ok(group)
 }
 
@@ -85,12 +89,33 @@ fn by_light(
     blend(&by_colour(exposure.a)?, &by_colour(exposure.b)?, exposure.ratio)
 }
 
+/// How far a photo with flash is from the usual tuning (0) to that for the flash (1). `led` is how
+/// many times brighter the lamp makes the scene. The tuning has the two ends beside its rows for the
+/// flash, if it has those.
+pub(super) fn lamp_ratio(tuning: &Tree, led: f64) -> Result<f32> {
+    let Some(ends) = tuning.member("led").filter(|_| led > 0.0) else { return Ok(0.0) };
+    let [start, end] = exactly::<_, 2>(ends.numbers()?, "the ends for the flash")?.map(|v| v as f32);
+    require(end > start, "the ends for the flash")?;
+    Ok(((led as f32 - start) / (end - start)).clamp(0.0, 1.0))
+}
+
+/// The values `key` of the tables for this light, and for as much of the lamp's light.
+fn with_lamp(entry: &Tree, led: f64, exposure: Exposure, cct: f64, key: &str) -> Result<Vec<f64>> {
+    let values = |index| {
+        let regions = regions(entry, index)?;
+        by_light(&regions, exposure.pair(&regions)?, cct, |table| table.get(key)?.numbers())
+    };
+    match lamp_ratio(entry, led)? {
+        0.0 => values(0.0),
+        ratio => blend(&values(0.0)?, &values(1.0)?, ratio),
+    }
+}
+
 /// The colour matrix: 9 coefficients in 1/128, row by row for red, green and blue, then 3
 /// offsets.
-pub fn cc13(entry: &Tree, cct: f64, lux: f64, gain: f64) -> Result<[u32; 12]> {
-    let regions = regions(entry)?;
-    let exposure = Exposure::of(entry, lux, gain)?.pair(&regions)?;
-    let values = |key| by_light(&regions, exposure, cct, |table| table.get(key)?.numbers());
+pub fn cc13(entry: &Tree, cct: f64, lux: f64, gain: f64, led: f64) -> Result<[u32; 12]> {
+    let exposure = Exposure::of(entry, lux, gain)?;
+    let values = |key| with_lamp(entry, led, exposure, cct, key);
     let matrix: [f64; 9] = exactly(values("rgb_row_major")?, "CC: the matrix has a wrong size")?;
     let offsets: [f64; 3] = exactly(values("offsets_rgb")?, "CC: a wrong number of offsets")?;
     // The control that takes the result has no place for another scale.
@@ -114,14 +139,14 @@ fn coefficients(matrix: [f32; 9], offsets: [f64; 3]) -> Result<[u32; 12]> {
 pub fn colour_matrix(tree: &Tree, shot: &Shot) -> Result<[u32; 12]> {
     match shot.matrix {
         Some(matrix) => coefficients(matrix, [0.0; 3]),
-        None => cc13(tree.get("cc13")?, shot.temperature_k, shot.lux, shot.gain),
+        None => cc13(tree.get("cc13")?, shot.temperature_k, shot.lux, shot.gain, shot.led),
     }
 }
 
 /// The conversion to brightness and colour: 3 weights of brightness in 1/256 and its offset, 8
 /// weights of colour in 1/256, and the middle of both colours.
 pub fn cv12(entry: &Tree, cct: f64, lux: f64, gain: f64) -> Result<[u32; 14]> {
-    let regions = regions(entry)?;
+    let regions = regions(entry, 0.0)?;
     let exposure = Exposure::of(entry, lux, gain)?.pair(&regions)?;
     let values = by_light(&regions, exposure, cct, |table| table.get("values")?.numbers())?;
     let mut out = [0; 14];
@@ -133,7 +158,7 @@ pub fn cv12(entry: &Tree, cct: f64, lux: f64, gain: f64) -> Result<[u32; 14]> {
 
 /// The gamma curves for green, blue and red, 257 knots each.
 pub fn gamma15(entry: &Tree, cct: f64, lux: f64, gain: f64) -> Result<[u16; 3 * 257]> {
-    let regions = regions(entry)?;
+    let regions = regions(entry, 0.0)?;
     let exposure = Exposure::of(entry, lux, gain)?.pair(&regions)?;
     let mut out = [0; 3 * 257];
     for (out, name) in out.chunks_exact_mut(257).zip(["g", "b", "r"]) {
@@ -168,7 +193,7 @@ fn channel<'a>(table: &'a Tree, name: &str) -> Result<&'a Tree> {
 /// Chroma suppression: takes colour away where the picture is dark or has little colour, since
 /// it is mostly noise there. Five tables of 16 values, two in each word, and two scales.
 pub fn cs20(entry: &Tree, lux: f64, gain: f64, drc: f64) -> Result<[u32; 42]> {
-    let groups = drc_groups(entry, false)?;
+    let groups = drc_groups(entry, None)?;
     let firsts: Vec<_> = groups.iter().map(|group| group[0]).collect();
     let by_drc = pair_for(&firsts, "drc_gain", drc)?;
     let exposure = Exposure::of(entry, lux, gain)?;
@@ -226,11 +251,10 @@ const SATURATIONS: usize = 16;
 
 /// Shifts of hue and saturation, each by a table over both: the settings, the two tables in 8
 /// banks of 112, and their grid.
-pub fn tdl10(entry: &Tree, cct: f64, lux: f64, gain: f64) -> Result<[u32; 987]> {
-    let regions = regions(entry)?;
+pub fn tdl10(entry: &Tree, cct: f64, lux: f64, gain: f64, led: f64) -> Result<[u32; 987]> {
     let root = Root::new(entry)?;
-    let exposure = if root.by_lux { Exposure::Lux(lux) } else { Exposure::Gain(gain) }.pair(&regions)?;
-    let values = |key| by_light(&regions, exposure, cct, |table| table.get(key)?.numbers());
+    let exposure = if root.by_lux { Exposure::Lux(lux) } else { Exposure::Gain(gain) };
+    let values = |key| with_lamp(entry, led, exposure, cct, key);
     let q11 = |v: f32, limit| Ok(round_i32(v * 2048.0)?.clamp(0, limit));
 
     let hue_grid = (0..HUES).map(|i| q11(root.float(120 + 4 * i) / 60.0, 12288)).collect::<Result<Vec<_>>>()?;
@@ -366,16 +390,30 @@ mod tests {
     }
 
     #[test]
+    fn the_flash_counts_between_its_two_ends() {
+        let tuning = |ends: &[f64]| {
+            Tree::Members(vec![("led".into(), Tree::List(ends.iter().map(|v| Tree::Number(*v)).collect()))])
+        };
+        let ratio = |led| lamp_ratio(&tuning(&[1.0, 2.0]), led).unwrap();
+        assert_eq!([0.0, 0.5, 1.0, 1.25, 2.0, 300.0].map(ratio), [0.0, 0.0, 0.0, 0.25, 1.0, 1.0]);
+        // Without rows for the flash, or without numbers that make sense.
+        assert_eq!(lamp_ratio(&Tree::Members(vec![]), 50.0), Ok(0.0));
+        assert!([&[1.0, 1.0][..], &[1.0], &[f64::NAN, 2.0]]
+            .iter()
+            .all(|ends| lamp_ratio(&tuning(ends), 50.0).is_err()));
+    }
+
+    #[test]
     #[ignore = "needs recordings, see the module stock"]
     fn as_recorded() {
         recorded::check("colour", || {
             |tree, input| {
                 let [which, cct, lux, gain, drc] = input.try_into().unwrap();
                 match which as u32 {
-                    0 => cc13(tree.get("cc13")?, cct, lux, gain).map(Vec::from),
+                    0 => cc13(tree.get("cc13")?, cct, lux, gain, 0.0).map(Vec::from),
                     1 => Ok(gamma15(tree.get("gamma15")?, cct, lux, gain)?.map(u32::from).to_vec()),
                     2 => cs20(tree.get("cs20")?, lux, gain, drc).map(Vec::from),
-                    _ => tdl10(tree.get("tdl10")?, cct, lux, gain).map(Vec::from),
+                    _ => tdl10(tree.get("tdl10")?, cct, lux, gain, 0.0).map(Vec::from),
                 }
             }
         });

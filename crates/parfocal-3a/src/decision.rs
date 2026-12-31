@@ -43,4 +43,6 @@ pub struct Light {
     pub tones: Option<[u32; 128]>,
     /// What the service leaves for programs that make photos of raw frames. Nobody here reads it.
     pub notes: Option<[f32; 16]>,
+    /// How many times brighter the phone's lamp makes the scene, or 0 without it.
+    pub led: f32,
 }

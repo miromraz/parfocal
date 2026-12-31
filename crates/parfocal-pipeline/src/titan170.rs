@@ -341,6 +341,7 @@ pub(crate) fn shot(s: &IspSettings) -> Shot {
             white_balance,
             matrix: light.matrix,
             tones: light.tones,
+            led: light.led.into(),
         };
     }
     Shot {
@@ -353,6 +354,7 @@ pub(crate) fn shot(s: &IspSettings) -> Shot {
         white_balance: white_balance.map(|g| g * f64::from(s.digital_gain)),
         matrix: None,
         tones: None,
+        led: 0.0,
     }
 }
 

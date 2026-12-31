@@ -111,7 +111,7 @@ fn lens_shading(ife: &Tree, lux: f64, cct: f64, readout: (u32, u32)) -> Result<O
     let whole = [whole.item(0)?.number()? as i64, whole.item(1)?.number()? as i64];
     let grid = Grid::of([width, height])?;
     // The sensor can also join pixels in place of reading fewer.
-    let gains = grid.mesh(ife, lux, cct, whole, if whole[0] >= 2 * width { 2 } else { 1 })?;
+    let gains = grid.mesh(ife, (lux, cct, 0.0), whole, if whole[0] >= 2 * width { 2 } else { 1 })?;
     Ok(Some((grid, gains)))
 }
 
@@ -388,6 +388,7 @@ mod tests {
             white_balance: [input[6], input[7], input[8]],
             matrix: None,
             tones: None,
+            led: 0.0,
         };
         super::ife(tree, &shot, input[9] == 1.0, (input[10] as u32, input[11] as u32))
     }

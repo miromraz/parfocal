@@ -237,6 +237,7 @@ pub(crate) fn rehearse(tree: &Tree, picture: Picture) -> Result<()> {
         white_balance,
         matrix: None,
         tones: None,
+        led: 0.0,
     };
     bps(tree, &shot)?;
     still(tree, &shot, picture)?;

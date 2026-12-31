@@ -116,6 +116,7 @@ mod tests {
                     white_balance: [1.0; 3],
                     matrix: None,
                     tones: None,
+                    led: 0.0,
                 };
                 let picture = Picture { width: width as u32, height: height as u32, passes: 4 };
                 let mut results = vec![];
@@ -151,9 +152,34 @@ mod tests {
                     white_balance: [1.0; 3],
                     matrix: None,
                     tones: None,
+                    led: 0.0,
                 };
                 let picture = Picture { width: width as u32, height: height as u32, passes: 4 };
                 still_of(tree, &shot, picture, request as u32)
+            }
+        });
+    }
+
+    /// What a photo with flash has different here.
+    #[test]
+    #[ignore = "needs recordings, see the module stock"]
+    fn flash_matches_the_original() {
+        stock("flash", || {
+            |tree, input| {
+                let [lux, temperature_k, gain, led] = input.try_into().unwrap();
+                let shot = Shot {
+                    gain,
+                    lux,
+                    temperature_k,
+                    contrast: 1.0,
+                    digital_gain: 1.0,
+                    white_balance: [1.0; 3],
+                    matrix: None,
+                    tones: None,
+                    led,
+                };
+                let picture = Picture { width: 4624, height: 3468, passes: 4 };
+                still(tree, &shot, picture)
             }
         });
     }
@@ -169,6 +195,7 @@ mod tests {
             white_balance: [1.0; 3],
             matrix: None,
             tones: None,
+            led: 0.0,
         };
         let picture = Picture { width: 4624, height: 3468, passes: 4 };
         assert!(still(&Tree::Nothing, &shot, picture).is_err());

@@ -2,7 +2,7 @@
 //! out black, lens shading and broken pixels, removes noise and makes a colour picture.
 
 use super::{
-    colour::exactly,
+    colour::{exactly, lamp_ratio},
     ife::{black_offset, blend_curves, global_tone, rounded, CURVE},
     maths::{blend, pair_of, require},
     video::Controls,
@@ -42,13 +42,20 @@ const COLUMNS: usize = 17;
 const ROWS: usize = 13;
 const MESH: usize = COLUMNS * ROWS;
 
+/// Light index, colour temperature, and how many times brighter the phone's lamp makes the scene.
+pub(super) type ShadingLight = (f64, f64, f64);
+
+fn shading_light(shot: &Shot) -> ShadingLight {
+    (shot.lux, shot.temperature_k, shot.led)
+}
+
 /// The lens shading that `bps` uses for this light.
-pub fn shading_mesh(tree: &Tree, lux: f64, cct: f64) -> Result<ShadingMesh> {
+pub fn shading_mesh(tree: &Tree, shot: &Shot) -> Result<ShadingMesh> {
     let tree = tree.get("bps")?;
     let size: [f64; 2] = exactly(tree.get("size")?.numbers()?, "size of the picture")?;
     let size = size.map(|v| v as i64);
     let grid = Grid::of(size)?;
-    let gains = grid.mesh(tree, lux, cct, size, 1)?;
+    let gains = grid.mesh(tree, shading_light(shot), size, 1)?;
     Ok(grid.with(gains))
 }
 
@@ -131,7 +138,7 @@ pub(super) fn bps_of(tree: &Tree, shot: &Shot, exposures: f64) -> Result<Control
         (CST, fixed_bytes::<44>(tree, "cst")?),
         (LIN, linearize(&curves)),
         (GAMMA, gamma(&find(tree.get("gamma")?, &[("lux", lux)], mixed)?)),
-        (LSC, words(Grid::of(size)?.shading(tree, lux, cct, size, 1)?)),
+        (LSC, words(Grid::of(size)?.shading(tree, shading_light(shot), size, 1)?)),
         (BLS, black_level.concat()),
         (GTM, longs(global_tone(&tones[15..81])?)),
         (ABF, noise(&raw_noise, &numbers(tree, "abf_anchors")?, shot.white_balance, size)),
@@ -271,18 +278,18 @@ struct View {
 
 impl Grid {
     /// The gains of `mesh` for the hardware.
-    pub fn shading(&self, tree: &Tree, lux: f64, cct: f64, whole: [i64; 2], scale: i64) -> Result<Vec<i64>> {
-        Ok(self.mesh(tree, lux, cct, whole, scale)?.into_iter().map(shading_gain).collect())
+    pub fn shading(&self, tree: &Tree, light: ShadingLight, whole: [i64; 2], scale: i64) -> Result<Vec<i64>> {
+        Ok(self.mesh(tree, light, whole, scale)?.into_iter().map(shading_gain).collect())
     }
 
     /// How much brighter each point has to be, because the lens darkens the edges. The gains are
     /// those of R, Gr, Gb and B. `whole` is the size of the picture that the tuning is for.
-    pub fn mesh(&self, tree: &Tree, lux: f64, cct: f64, whole: [i64; 2], scale: i64) -> Result<Vec<f32>> {
+    pub fn mesh(&self, tree: &Tree, light: ShadingLight, whole: [i64; 2], scale: i64) -> Result<Vec<f32>> {
         let offset = [0, 1].map(|i| (whole[i] - self.size[i] * scale) / 2);
         require(scale > 0 && offset.iter().all(|v| *v >= 0), "the picture is larger than the lens shading")?;
         let [width, height] = whole.map(|v| (v / 2 - 1) as f32);
         let view = View { scale, offset, cell: [width * 0.0625, height / 12.0] };
-        Ok(mesh(tree, lux, cct)?.iter().flat_map(|mesh| self.resample(mesh, &view)).collect())
+        Ok(mesh(tree, light)?.iter().flat_map(|mesh| self.resample(mesh, &view)).collect())
     }
 
     /// These gains at the points of this grid.
@@ -352,8 +359,11 @@ pub(super) fn shading_gain(gain: f32) -> i64 {
 }
 
 /// The gains of the lens shading at the tuning's points, for R, Gr, Gb and B.
-fn mesh(tree: &Tree, lux: f64, cct: f64) -> Result<[Vec<f32>; 4]> {
+fn mesh(tree: &Tree, (lux, cct, led): ShadingLight) -> Result<[Vec<f32>; 4]> {
     let mut mesh: [f64; 4 * MESH] = find(tree.get("lsc")?, &[("lux", lux), ("cct", cct)], mixed)?;
+    if let Some(flash) = tree.member("lsc_flash") {
+        mesh = mixed(&mesh, &numbers(flash, "v")?, lamp_ratio(flash, led)?)?;
+    }
     // How this camera module differs from the one that the tuning was made with.
     if tree.member("lsc_module").is_some() {
         let module: [f64; 4 * MESH] = numbers(tree, "lsc_module")?;
@@ -645,7 +655,7 @@ fn colour_noise_registers(region: &[f64; 31], radii: &[f64; 7], middle: &Middle)
 #[cfg(test)]
 mod tests {
     use super::{
-        super::recorded::{check, stock},
+        super::recorded::{check, each, stock},
         *,
     };
 
@@ -680,12 +690,33 @@ mod tests {
         });
     }
 
+    /// The original gives this mesh to the program that takes the tint out, which only scales the
+    /// greens.
+    #[test]
+    #[ignore = "needs recordings, see the module stock"]
+    fn flash_shading_matches_the_original() {
+        each("stock-flash-shading", |camera, tree, cases| {
+            for (input, expected) in cases {
+                let [lux, cct, _, led] = input[..].try_into().unwrap();
+                let tree = tree.get("bps").unwrap();
+                let gains = Grid::of([4624, 3468]).unwrap().mesh(tree, (lux, cct, led), [4624, 3468], 1).unwrap();
+                let (expected, greens) = (expected.unwrap(), MESH..3 * MESH);
+                let expected = expected[greens.clone()].iter().map(|v| *v as f32);
+                let factor = expected.clone().sum::<f32>() / 1024.0 / gains[greens.clone()].iter().sum::<f32>();
+                let off = expected.zip(&gains[greens]).map(|(e, g)| (e - g * factor * 1024.0).abs());
+                let off = off.fold(0.0, f32::max);
+                println!("{camera} lamp x{led}: greens x{factor:.4}, at most {off:.2} of 1024 off");
+                assert!(off < 1.5 && (factor - 1.0).abs() < 0.01);
+            }
+        });
+    }
+
     fn shot(input: &[f64]) -> Shot {
         let [gain, lux, temperature_k, contrast, digital_gain, ref white_balance @ ..] = *input else {
             panic!("short input")
         };
         let white_balance = white_balance.try_into().unwrap();
-        Shot { gain, lux, temperature_k, contrast, digital_gain, white_balance, matrix: None, tones: None }
+        Shot { gain, lux, temperature_k, contrast, digital_gain, white_balance, matrix: None, tones: None, led: 0.0 }
     }
 
     #[test]

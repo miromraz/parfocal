@@ -65,6 +65,8 @@ pub struct Shot {
     /// The colour matrix, row by row, and the first tone curve, if not those of the tuning.
     pub matrix: Option<[f32; 9]>,
     pub tones: Option<[u32; 128]>,
+    /// How many times brighter the phone's lamp makes the scene, or 0 without it.
+    pub led: f64,
 }
 
 /// The gains against the lens's darker edges at the points where the hardware wants them. All

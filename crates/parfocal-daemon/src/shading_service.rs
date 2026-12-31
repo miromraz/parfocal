@@ -328,6 +328,7 @@ mod tests {
                     matrix: None,
                     tones: None,
                     notes: None,
+                    led: 0.0,
                 }),
                 colour_matrix: [[0.0; 3]; 3],
                 lens_shading: None,

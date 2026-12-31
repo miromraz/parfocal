@@ -194,6 +194,7 @@ mod tests {
                     white_balance: [r, g, b],
                     matrix: None,
                     tones: None,
+                    led: 0.0,
                 };
                 let frames = frames as u32;
                 assert_eq!(warps.len() as u32, 9 * (frames - 1));
