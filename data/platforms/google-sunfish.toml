@@ -15,16 +15,19 @@ label = "Rear"
 
 [[module.service]]
 readout = [4032, 3024]
+sizes = [[2016, 1512]]
 exposure = "/run/parfocal-3a/imx363-4032x3024.sock"
 focus = { socket = "/run/parfocal-3a/imx363-4032x3024-focus.sock" }
 
 [[module.service]]
 readout = [2016, 1512]
+sizes = [[2016, 1512]]
 exposure = "/run/parfocal-3a/imx363-2016x1512.sock"
 focus = { socket = "/run/parfocal-3a/imx363-2016x1512-focus.sock" }
 
 [[module.service]]
 readout = [4032, 2272]
+sizes = [[4032, 2272]]
 exposure = "/run/parfocal-3a/imx363-4032x2272.sock"
 focus = { socket = "/run/parfocal-3a/imx363-4032x2272-focus.sock" }
 
@@ -58,6 +61,7 @@ label = "Front"
 
 [[module.service]]
 readout = [3264, 2448]
+sizes = [[2016, 1512]]
 exposure = "/run/parfocal-3a/imx355-3264x2448.sock"
 exposure_video = "/run/parfocal-3a/imx355-3264x2448-video.sock"
 

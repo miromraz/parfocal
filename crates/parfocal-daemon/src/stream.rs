@@ -48,6 +48,8 @@ const SLOW_FRAME_NS: f64 = 1e9 / 15.0;
 const VIDEO: (u32, u32) = (1920, 1088);
 /// The same for 2160p.
 const UHD: (u32, u32) = (3840, 2176);
+/// Larger pictures are photos, unless they have the shape of a video.
+const PREVIEW_COLUMNS: u32 = 2048;
 /// The same for 720p, in slow motion.
 const SLOW: (u32, u32) = (1280, 736);
 /// The image processors can enlarge a picture with fewer columns to that, but not from less.
@@ -132,7 +134,7 @@ impl StockTuning {
         if let Some(video) = self.video.as_ref().filter(|_| size.0 >= UHD.0 && records(mode)) {
             return (Some(StreamUse::Processed { size }), Some(self.uhd.as_ref().unwrap_or(video).clone()));
         }
-        if let Some(photos) = self.photos.as_ref().filter(|_| size.0 > VIDEO.0 && !records(mode)) {
+        if let Some(photos) = self.photos.as_ref().filter(|_| size.0 > PREVIEW_COLUMNS && !records(mode)) {
             return (Some(StreamUse::Photo { size }), Some(photos.clone()));
         }
         let video = match mode.fps.0 / mode.fps.1 {
@@ -594,12 +596,23 @@ impl SoftIspCamera {
             hardware: hardware.filter(|_| self.processor),
             stock,
             raws: self.raws(mode),
-            services: self.services.iter().filter(|s| s.fps == fast(mode).then_some(mode.fps.0)).cloned().collect(),
+            services: services_for(&self.services, mode),
             mains_hz: self.mains_hz,
             kept: self.device.kept.borrow().clone(),
             cancelled,
         }
     }
+}
+
+/// Those for the frame rate, and only those that name the size of the pictures if any does.
+fn services_for(services: &[ControlService], mode: Mode) -> Vec<ControlService> {
+    let size = (mode.format.width, mode.format.height);
+    let fps = fast(mode).then_some(mode.fps.0);
+    let mut found: Vec<_> = services.iter().filter(|s| s.fps == fps).cloned().collect();
+    if found.iter().any(|s| s.sizes.contains(&size)) {
+        found.retain(|s| s.sizes.contains(&size));
+    }
+    found
 }
 
 /// The user's settings, and those of the app where the user has none.
@@ -1013,13 +1026,13 @@ impl StockTuning {
             let sizes = s.sizes.iter().copied().chain(usual.filter(|_| s.sizes.is_empty()));
             sizes.filter(|_| tree.is_some()).map(move |size| (size, fps))
         });
-        uhd.then_some((UHD, 30))
-            .into_iter()
-            .chain(more)
-            .filter_map(|((width, height), fps)| {
-                Some(Mode { format: output_format(width, height, NV12).ok()?, fps: (fps, 1) })
-            })
-            .collect()
+        let mut modes: Vec<Mode> = vec![];
+        for ((width, height), fps) in uhd.then_some((UHD, 30)).into_iter().chain(more) {
+            let mode = output_format(width, height, NV12).ok().map(|format| Mode { format, fps: (fps, 1) });
+            // Two readouts can have the same size to offer.
+            modes.extend(mode.filter(|mode| !modes.contains(mode)));
+        }
+        modes
     }
 }
 
@@ -1438,6 +1451,8 @@ mod tests {
         assert_eq!(plan(&all, VIDEO.0, VIDEO.1), (Some(StreamUse::Processed { size: VIDEO }), all.video.clone()));
         assert_eq!(plan(&all, UHD.0, UHD.1), (Some(StreamUse::Processed { size: UHD }), all.uhd.clone()));
         assert_eq!(plan(&StockTuning { uhd: None, ..all.clone() }, UHD.0, UHD.1).1, all.video);
+        let size = (2016, 1512);
+        assert_eq!(plan(&all, 2016, 1512), (Some(StreamUse::Processed { size }), all.pictures.clone()));
         let size = (2016, 1136);
         assert_eq!(plan(&all, 2016, 1136), (Some(StreamUse::Processed { size }), all.video.clone()));
         let sixty = Mode { format: output_format(VIDEO.0, VIDEO.1, NV12).unwrap(), fps: (60, 1) };
@@ -1480,6 +1495,15 @@ mod tests {
         assert_eq!(modes(&[(4032, 2272), (2016, 1136)], false), all);
         assert_eq!(modes(&[(3264, 2448)], true), all[..1]);
         assert_eq!(modes(&[(3264, 2448)], false), []);
+        let other = ControlService { readout: (4032, 3024), ..service(None, &[]) };
+        let services = [&services[..], &[other]].concat();
+        let chosen = |(width, height), fps| {
+            let mode = Mode { format: output_format(width, height, NV12).unwrap(), fps: (fps, 1) };
+            services_for(&services, mode).iter().map(|s| (s.readout, s.fps)).collect::<Vec<_>>()
+        };
+        assert_eq!(chosen(whole, 30), [(whole, None)]);
+        assert_eq!(chosen((1440, 1080), 30), [(whole, None), ((4032, 3024), None)]);
+        assert_eq!(chosen(VIDEO, 120), [(whole, Some(120))]);
     }
 
     #[test]

@@ -90,8 +90,8 @@ pub struct ControlService {
     pub readout: (u32, u32),
     /// Only for streams with this many frames per second. Without it, for those up to 30.
     pub fps: Option<u32>,
-    /// Picture sizes for recordings that this readout gives at that rate. Without them, 1920x1088
-    /// at 60 frames per second, 1280x736 above that, and no more than the usual ones up to 30.
+    /// Picture sizes to offer besides the usual ones, which only the readouts that name them give.
+    /// Without them, 1920x1088 at 60 frames per second and 1280x736 above that.
     #[serde(default)]
     pub sizes: Vec<(u32, u32)>,
     /// Without it, our own control decides.
