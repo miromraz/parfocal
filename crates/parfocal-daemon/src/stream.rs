@@ -24,7 +24,10 @@ use std::{
     fs,
     io::{self, Read, Write},
     mem,
-    os::{fd::BorrowedFd, unix::net::UnixStream},
+    os::{
+        fd::BorrowedFd,
+        unix::{fs::OpenOptionsExt, net::UnixStream},
+    },
     path::{Path, PathBuf},
     rc::Rc,
     sync::{
@@ -123,14 +126,43 @@ pub struct StockTuning {
     all_pixels: Option<Arc<[u8]>>,
 }
 
+fn read_tree(path: &Path) -> io::Result<Arc<[u8]>> {
+    const LIMIT: u64 = 4 * 1024 * 1024;
+    let file = fs::File::options().read(true).custom_flags(libc::O_NONBLOCK).open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() > LIMIT {
+        return Err(io::Error::other("expected a regular file of at most 4 MiB"));
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(LIMIT + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > LIMIT {
+        return Err(io::Error::other("tuning exceeds 4 MiB"));
+    }
+    parfocal_pipeline::check_stock_tuning(&bytes).map_err(io::Error::other)?;
+    Ok(bytes.into())
+}
+
 impl StockTuning {
     /// Files beside our tuning: `NAME.tree`, `NAME-video.tree` for recordings, `NAME-video4k.tree`,
     /// `NAME-video60.tree`, `NAME-slow.tree` for slow motion, `NAME-videohdr.tree` for merged
     /// exposures, `NAME-supersteady.tree`, `NAME-photo.tree`, `NAME-photo-merged.tree` for photos of
     /// several frames, and `NAME-photo-full.tree` for those with all pixels of the sensor.
     pub fn beside(tuning: &Path) -> Self {
+        Self::scan(tuning, |message| eprintln!("{message}"))
+    }
+
+    pub fn scan(tuning: &Path, mut warn: impl FnMut(String)) -> Self {
         let name = tuning.file_stem().unwrap_or_default().to_string_lossy();
-        let read = |what: &str| fs::read(tuning.with_file_name(format!("{name}{what}.tree"))).ok().map(Arc::from);
+        let mut read = |what: &str| {
+            let path = tuning.with_file_name(format!("{name}{what}.tree"));
+            read_tree(&path)
+                .inspect_err(|e| {
+                    if e.kind() != io::ErrorKind::NotFound {
+                        warn(format!("{}: {e}", path.display()));
+                    }
+                })
+                .ok()
+        };
         Self {
             pictures: read(""),
             video: read("-video"),
@@ -1736,6 +1768,26 @@ mod tests {
     use parfocal_pipeline::{ControlTiming, PhaseFrame, RawStatistics, FOCUS_BLOCK};
     use parfocal_v4l2::BayerOrder;
     use std::sync::{mpsc, Mutex};
+
+    #[test]
+    fn damaged_stock_tuning_does_not_enable_a_mode() {
+        let dir = std::env::temp_dir().join(format!("parfocal-{}-stock", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("test.toml");
+        fs::write(dir.join("test.tree"), b"d\0\0\0\0").unwrap();
+        fs::write(dir.join("test-videohdr.tree"), b"d\x01").unwrap();
+        fs::File::create(dir.join("test-photo.tree")).unwrap().set_len(4 * 1024 * 1024 + 1).unwrap();
+        fs::create_dir(dir.join("test-video.tree")).unwrap();
+        let mut warnings = Vec::new();
+        let stock = StockTuning::scan(&path, |warning| warnings.push(warning));
+        fs::remove_dir_all(dir).unwrap();
+        assert!(stock.pictures.is_some() && stock.slow.is_none());
+        assert!(stock.hdr.is_none() && stock.photos.is_none() && stock.video.is_none());
+        assert_eq!(warnings.len(), 3);
+        for what in ["video", "videohdr", "photo"] {
+            assert!(warnings.iter().any(|w| w.contains(&format!("test-{what}.tree: "))));
+        }
+    }
 
     #[test]
     fn offered_sizes_fit_the_sensor() {

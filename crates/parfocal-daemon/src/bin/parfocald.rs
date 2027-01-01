@@ -147,7 +147,7 @@ fn find_cameras(profiles: &Profiles, mains_hz: Option<u32>, devices: &mut Device
             let stock = resolved
                 .tuning
                 .filter(|_| processor)
-                .map_or_else(StockTuning::default, |t| StockTuning::beside(&t.path));
+                .map_or_else(StockTuning::default, |t| StockTuning::scan(&t.path, |m| scan.messages.push(m)));
             let modes =
                 [output_modes(&sizes), stock.output_modes(&sizes, &resolved.services, !camss::delivers_whole(&graph))]
                     .concat();
