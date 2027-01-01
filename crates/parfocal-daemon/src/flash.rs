@@ -147,6 +147,9 @@ impl Led {
 
     /// Returns when the main flash is on for certain, in CLOCK_MONOTONIC. The driver ends it.
     fn strobe(&mut self, ma: u32, time: Duration) -> io::Result<Range<i64>> {
+        if ma > 1500 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "flash current exceeds 1500 mA"));
+        }
         let time = (time.as_millis() as u32 * 1000).min(self.most("max_flash_timeout")?);
         let current = microamperes(ma).min(self.most("max_flash_brightness")?);
         let files = self.guard(PATIENCE)?;
@@ -329,6 +332,11 @@ mod tests {
         clear(&led);
         assert_eq!(light(), ["0", "0"]);
         let mut hangs = Led::new(Some(led.clone()));
+        fs::write(led.join("max_flash_timeout"), "1280000\n").unwrap();
+        fs::write(led.join("max_flash_brightness"), "1350000\n").unwrap();
+        let error = hangs.strobe(u32::MAX, Duration::from_millis(100)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(light(), ["0", "0"]);
         hangs.guard(Duration::from_millis(50)).unwrap();
         on();
         thread::sleep(Duration::from_millis(20));
