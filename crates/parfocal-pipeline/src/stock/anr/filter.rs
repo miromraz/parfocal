@@ -10,13 +10,13 @@ pub fn filter(c: &Words, next: On, w: &mut Registers) {
         on.chroma && next.chroma && c[CHROMA_FLATNESS_SCALE] != 0,
     ];
     if flatness[0] {
-        let [near, far, _] = flatness_gains(c[LUMA_FLATNESS_SCALE], &LUMA_GAINS);
+        let [near, far, _] = flatness_gains(c[LUMA_FLATNESS_SCALE], &LUMA_SHARES);
         for (gains, words) in [(near, &[208, 209, 212, 214][..]), (far, &[210, 211, 213, 215, 216])] {
             words.iter().for_each(|word| w[*word] = gains);
         }
     }
     if flatness[1] {
-        let [near, far, furthest] = flatness_gains(c[CHROMA_FLATNESS_SCALE], &CHROMA_GAINS);
+        let [near, far, furthest] = flatness_gains(c[CHROMA_FLATNESS_SCALE], &CHROMA_SHARES);
         for (gains, words) in [(near, &[242, 243, 246, 248][..]), (far, &[244, 245, 247, 249, 251]), (furthest, &[250])]
         {
             words.iter().for_each(|word| w[*word] = gains);
@@ -57,22 +57,16 @@ pub fn filter(c: &Words, next: On, w: &mut Registers) {
     }
 }
 
-/// Gains in 16ths for the scales 1, 2, 4 and 5, for each kernel size from 1x1 up.
-const LUMA_GAINS: [[u32; 4]; 5] =
-    [[16, 16, 16, 16], [16, 18, 24, 26], [16, 21, 32, 37], [16, 26, 48, 58], [16, 32, 64, 80]];
-const CHROMA_GAINS: [[u32; 4]; 4] = [[16, 16, 16, 16], [16, 19, 26, 29], [16, 25, 44, 53], [16, 32, 64, 80]];
+/// How much of the scale counts for each kernel size from 1x1 up, in 24ths.
+const LUMA_SHARES: [u32; 5] = [0, 4, 8, 16, 24];
+const CHROMA_SHARES: [u32; 4] = [0, 5, 14, 24];
 
 /// A code of 6 bits for each kernel size. The other registers have 3/4 and 1/2 of the gains.
-fn flatness_gains(scale: u32, gains: &[[u32; 4]]) -> [u32; 3] {
-    let scale = scale.clamp(16, 80);
+fn flatness_gains(scale: u32, shares: &[u32]) -> [u32; 3] {
+    let more = scale.clamp(16, 80) - 16;
     let mut words = [0; 3];
-    for (i, row) in gains.iter().enumerate() {
-        let (low, high, part) = match scale {
-            0..=31 => (row[0], row[1], scale - 16),
-            32..=63 => (row[1], row[2], (scale - 32) >> 1),
-            _ => (row[2], row[3], scale - 64),
-        };
-        let gain = (((high - low) * part + (low << 4)) >> 4).min(80);
+    for (i, share) in shares.iter().enumerate() {
+        let gain = 16 + more * share / 24;
         for (word, gain) in words.iter_mut().zip([gain, ((gain * 3) >> 2).max(16), (gain >> 1).max(16)]) {
             *word |= gain_code(gain) << (6 * i);
         }
