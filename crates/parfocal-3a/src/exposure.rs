@@ -115,16 +115,18 @@ impl MeanLumaExposure {
     /// Brightness, and how many stops the highlights are above it.
     fn meter(&self, stats: &FrameStats) -> Option<(f32, f32)> {
         let Cells { columns, rgb } = &stats.cells;
-        if rgb.is_empty() || self.plan.as_ref().is_none_or(|(plan, _)| plan.contrast.is_empty()) {
+        let plan = self.plan.as_ref().map(|(plan, _)| plan).filter(|plan| !plan.contrast.is_empty());
+        let Some(plan) = plan.filter(|_| !rgb.is_empty()) else {
             return stats.mean_luma().map(|mean| (mean, 0.0));
-        }
+        };
         let rows = rgb.len().div_ceil(*columns);
         let place = |i: usize, n: usize| (i as f32 + 0.5) / n as f32 - 0.5;
         let mut levels: Vec<f32> = rgb.iter().map(|[r, g, b]| 0.299 * r + 0.587 * g + 0.114 * b).collect();
         let (mut sum, mut weights) = (0.0, 0.0);
         for (i, level) in levels.iter().enumerate() {
             let (x, y) = (place(i % columns, *columns), place(i / columns, rows) - Self::MIDDLE);
-            let weight = Self::EVERYWHERE + (-(x * x + y * y) / (Self::RADIUS * Self::RADIUS)).exp();
+            let middle = (-(x * x + y * y) / (Self::RADIUS * Self::RADIUS)).exp();
+            let weight = if plan.even { 1.0 } else { Self::EVERYWHERE + middle };
             sum += weight * level;
             weights += weight;
         }
@@ -297,6 +299,7 @@ mod tests {
             steps: vec![(1.0, 10_000.0), (3.0, 10_000.0), (3.0, 20_000.0), (6.0, 20_000.0)],
             brightness: vec![(0.0, 200.0, 0.2), (300.0, 400.0, 0.1)],
             contrast: vec![],
+            even: false,
             most_gain: None,
         };
         ae.follow(plan, 10_000.0);
@@ -332,6 +335,7 @@ mod tests {
             most_gain: Some(4.0),
             brightness: vec![(0.0, 999.0, 0.2)],
             contrast,
+            even: false,
         };
         let used = Exposure { lines: 1000, gain: 1.0 };
         let picture = |lit: fn(usize, usize) -> bool, bright: f32| {
@@ -345,6 +349,9 @@ mod tests {
         let corner = next(&ae, &picture(|x, y| x < 16 && y < 12, 0.4));
         let middle = next(&ae, &picture(|x, y| (24..40).contains(&x) && (18..30).contains(&y), 0.4));
         assert!(corner > 0.9 * even && middle < 0.6 * even, "{corner} {middle}");
+        ae.follow(ExposurePlan { even: true, ..plan(vec![(0.0, 1.0), (1.0, 1.0)]) }, 10_000.0);
+        let whole = next(&ae, &picture(|x, y| x < 16 && y < 12, 0.4));
+        assert!((whole / even - 0.84).abs() < 0.01, "a sixteenth is four times as bright: {whole}");
         ae.follow(plan(vec![(0.0, 1.0), (1.0, 0.25)]), 10_000.0);
         let spared = next(&ae, &picture(|x, y| x < 16 && y < 12, 0.4));
         assert!((spared / corner - 0.25).abs() < 0.01, "{spared} {corner}");

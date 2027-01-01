@@ -49,6 +49,9 @@ pub struct ExposurePlan {
     /// Without it, the whole picture counts evenly.
     #[serde(default)]
     pub contrast: Vec<(f32, f32)>,
+    /// With `contrast`, the edges count as much as the middle.
+    #[serde(default)]
+    pub even: bool,
 }
 
 /// Qualcomm's measure of the light. It is higher in the dark, by 23.4 for half the light.
