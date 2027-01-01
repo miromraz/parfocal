@@ -31,7 +31,7 @@ AI assistants wrote most of the code.
 | Other raw camera receivers | Single-stream paths on sun6i-csi, imx7-csi, Unicam, rkcif, J721E, R-Car VIN and other CAMSS generations should work under [these conditions](docs/porting.md). Untested on hardware. |
 | Virtual drivers | Tested raw capture and restart with vimc, and raw video formats with vivid in QEMU. |
 | Image processing with Vulkan (demosaic, white balance, gamma, NV12, YUYV, BGRA) | Works on Adreno 618: on the Galaxy A52, all five cameras ran without a lost frame at 13 to 48 ms per picture, depending on the clock of the GPU. Every raw layout passed on Mesa lavapipe. |
-| Exposure, white balance and focus control | Work. parfocal's own control has not been judged in daylight. Android's has, see [stock tuning](#stock-tuning) |
+| Exposure, white balance and focus control | Work. On statistics recorded by day, parfocal's [own control](docs/own-control.md) differs from Android's by 0.03 to 0.16 stops on average in photos of the five A52 cameras and by about 1 % in red and blue, 4 % on the front camera. Its focus takes 23 to 28 pictures, Android's 7 to 18 |
 | Zoom, tap to focus, exposure and focus lock, manual exposure from apps | Work in Snapshot on the Galaxy A52 |
 | Metering modes, locked exposure and white balance, a place of its own to measure the light, and word when the scene under a touch has changed | Work over D-Bus on the Galaxy A52 with Android's own exposure control |
 | Noise reduction | The GPU filter needs a noise measurement for the current readout. A scalar version cut temporal noise by 50–61% on five pairs of dark A52 frames. The shader passed on software Vulkan. Adreno speed and daylight detail remain unmeasured |
@@ -192,6 +192,9 @@ With the RAW filter off, in a dark room at 720p, fine noise in the flattest part
 stock tuning and 0.7 to 1.8 with GPU processing. Only the macro camera got noisier, because its
 plan exposes for 50 instead of 66 ms. In room light, full-size photos had 0.3 to 1.0 with the photo
 processors and 0.9 to 3.9 with GPU processing.
+
+Small tables of the image processors themselves, such as the meaning of the gain codes, were
+[measured on the chip](docs/titan170-tables.md).
 
 The correction of the lens shading in photos was checked with seven photos recorded on Android,
 from the main, ultra-wide, front and macro cameras. All 1024 values are equal in each of them.
