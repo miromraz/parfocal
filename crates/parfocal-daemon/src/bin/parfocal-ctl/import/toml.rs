@@ -1,4 +1,4 @@
-//! The private part of a tuning file: colours, exposure and lens shading from stock Android.
+//! The private part of a tuning file: colours and lens shading from stock Android.
 
 use super::{chromatix::*, ipe, live, live::MESH, Camera, PREVIEW};
 use std::fmt::Write;
@@ -58,36 +58,12 @@ pub fn extended(public: &str, blob: &Blob, camera: &Camera) -> Result<String> {
         if matrices.is_empty() {
             return Err("the tuning has no colours for a lit room".into());
         }
-    } else {
-        // No colour filters: the mean of the four pixels of a square, so that noise gets no colour.
-        matrices.push((5000, [0.25, 0.5, 0.25].repeat(3)));
     }
     for (kelvin, rows) in matrices {
         let rows: Vec<_> = rows.chunks(3).collect();
         add(format_args!("[[colour_matrix]]\ntemperature_k = {kelvin}\nrows = {rows:?}\n"));
     }
 
-    let module = |name: &str| blob.module(name, blob.node(name, PREVIEW)?);
-    let plan = blob.records(module("Arbitration")?, 40, "expTables", 0)?[0];
-    let mut steps = vec![];
-    for step in blob.records(plan, 8, "expKneeEntries", 32)? {
-        steps.push((f64::from(step.f(0)?), step.u(1)? as f64, f64::from(step.f(3)?)));
-    }
-    // The third value is the same light as a number, which shows that the columns are right.
-    let light = |(gain, ns, index): &(f64, f64, f64)| (gain * ns).ln() / 1.03f64.ln() - index;
-    let first = light(&steps[0]);
-    if !steps.iter().all(|s| (light(s) - first).abs() < 0.2) {
-        return Err("the tuning has an unknown exposure plan".into());
-    }
-    let step = |(gain, ns, _): &(f64, f64, f64)| format!("[{}, {}]", digits(*gain, 4), digits(ns / 1000.0, 6));
-    let steps: Vec<_> = steps.iter().map(step).collect();
-    let zones = blob.records(module("Metering")?, 2224, "luxLumaTargetZone", 24)?;
-    let mut brightness = vec![];
-    for zone in zones {
-        let [low, high, value] = [0, 1, 2].map(|i| zone.f(i).map(f64::from));
-        brightness.push([low?, high?, decimals(value? / 255.0, 5)]);
-    }
-    add(format_args!("[exposure]\nsteps = [{}]\nbrightness = {brightness:?}\n", steps.join(", ")));
     add(format_args!(
         "[lens_shading]\ncolumns = 17\nrows = 13\nr = {red:?}\ngr = {green:?}\ngb = {green:?}\nb = {blue:?}\n"
     ));
@@ -96,10 +72,6 @@ pub fn extended(public: &str, blob: &Blob, camera: &Camera) -> Result<String> {
 
 fn decimals(value: f64, places: usize) -> f64 {
     format!("{value:.places$}").parse().expect("a number")
-}
-
-fn digits(value: f64, count: usize) -> f64 {
-    format!("{value:.*e}", count - 1).parse().expect("a number")
 }
 
 /// How much of even light is left behind a lens with this mesh of gains, which are mixed by their logarithm.

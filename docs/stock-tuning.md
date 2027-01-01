@@ -55,8 +55,8 @@ Then, on the phone:
 - **The phone model**: how its camera app uses the cameras. Which photos it merges comes from
   `com.wrapper.stats.aec.so`. The brightness steps of HDR photos, and the light in which it takes photos with
   all pixels, were recorded on a Galaxy A52 and are in parfocal's source.
-- **The sensor and its lens**: colours, noise filters, sharpening, tone curves, exposure plan and the
-  lens shading of a typical camera. They come from the file `com.samsung.tuned.*.bin` of that sensor and are the
+- **The sensor and its lens**: colours, noise filters, sharpening, tone curves and the lens shading
+  of a typical camera. They come from the file `com.samsung.tuned.*.bin` of that sensor and are the
   same in every phone with it. Two phones of one model can have different sensors.
 - **Your one camera module**: how its lens shading differs from the typical one. The factory wrote it
   into the module, so it is not in any firmware package. The command reads it from the chips:

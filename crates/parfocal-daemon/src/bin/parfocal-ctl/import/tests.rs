@@ -275,3 +275,13 @@ fn a_second_import_replaces_the_first() {
     assert_eq!(toml::public(&first), public);
     assert_eq!(toml::public(&format!("# Not measured yet: lens_shading.\n{public}")), public);
 }
+
+#[test]
+fn the_public_files_leave_room_for_the_import() {
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/tuning");
+    for camera in CAMERAS {
+        let public = toml::public(&fs::read_to_string(folder.join(format!("{}.toml", camera.tuning))).unwrap());
+        let own = Tuning::parse(&public).unwrap();
+        assert!(own.exposure.is_some() && !measured(&own, camera), "{}", camera.name);
+    }
+}

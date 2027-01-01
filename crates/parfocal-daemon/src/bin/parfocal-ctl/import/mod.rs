@@ -256,7 +256,7 @@ pub fn run(out: &mut impl Write, from: Option<&Path>, data: &Path) -> super::Res
         };
         let name = format!("{}.toml", camera.tuning);
         match additions(&folder.join(&name), &blob, camera).and_then(|text| save(&folder, &name, text.as_bytes())) {
-            Ok(()) => writeln!(out, "  {name}: colours, exposure, lens shading")?,
+            Ok(()) => writeln!(out, "  {name}: colours, lens shading")?,
             Err(e) => missing(out, &name, &e)?,
         }
         for (suffix, tree) in trees(camera, &blob, &files, lens, module.as_deref()) {
@@ -288,11 +288,15 @@ pub fn run(out: &mut impl Write, from: Option<&Path>, data: &Path) -> super::Res
     Ok(complete)
 }
 
+fn measured(own: &Tuning, camera: &Camera) -> bool {
+    (camera.indoor.is_some() && !own.colour_matrix.is_empty()) || own.shading().is_some()
+}
+
 fn additions(path: &Path, blob: &Blob, camera: &Camera) -> Result<String> {
     let file = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let public = toml::public(&file);
     let own = Tuning::parse(&public).map_err(|e| e.to_string())?;
-    if !own.colour_matrix.is_empty() || own.shading().is_some() || own.exposure.is_some() {
+    if measured(&own, camera) {
         return Err("it has your own measurements, so it stays as it is".into());
     }
     let text = toml::extended(&public, blob, camera)?;
