@@ -102,14 +102,6 @@ impl Choice {
         if limits.is_empty() {
             return Err(Refused("the choice of photos lacks its limits".into()).into());
         }
-        let picture = |node: &Tree| {
-            let [stop, count] = numbers(node)?;
-            Ok((Some(stop), count as usize))
-        };
-        let pictures = |node: &Tree| {
-            let kind = node.item(0)?.number()? as u32;
-            Ok((kind, node.item(1)?.items().iter().map(picture).collect::<Result<_>>()?))
-        };
         let frames: Vec<Row> = rows("frames")?;
         Ok(Self {
             whole: frames.iter().map(|row| row.zoom[0]).min().unwrap_or(100) as f32 / 100.0,
@@ -191,6 +183,22 @@ impl Choice {
     }
 }
 
+fn pictures(node: &Tree) -> Result<(u32, Pictures)> {
+    let picture = |node: &Tree| {
+        let [stop, count] = numbers(node)?;
+        if !stop.is_finite() || !(1.0..=5.0).contains(&count) || count.fract() != 0.0 {
+            return Err(Refused("invalid exposure or frame count for HDR".into()).into());
+        }
+        Ok((Some(stop), count as usize))
+    };
+    let kind = node.item(0)?.number()? as u32;
+    let groups = node.item(1)?.items();
+    if !(1..=4).contains(&groups.len()) {
+        return Err(Refused("the photo helper takes one to four HDR pictures".into()).into());
+    }
+    Ok((kind, groups.iter().map(picture).collect::<Result<_>>()?))
+}
+
 impl Row {
     fn read(node: &Tree) -> Result<Self> {
         let [by_gain, low, high, wide, narrow, kind] = numbers(node)?;
@@ -216,6 +224,20 @@ fn numbers<const N: usize>(node: &Tree) -> Result<[f32; N]> {
 mod tests {
     use super::*;
     use std::{env, fs};
+
+    #[test]
+    fn hdr_plans_fit_the_photo_helper() {
+        use Tree::{List, Number};
+        let plan = |counts: &[f64]| {
+            let group = |&n| List(vec![Number(0.0), Number(n)]);
+            pictures(&List(vec![Number(99.0), List(counts.iter().map(group).collect())]))
+        };
+        assert!(plan(&[1., 1., 3.]).is_ok());
+        for count in [0., 1.5, 1e30] {
+            assert!(plan(&[count, 3.]).is_err());
+        }
+        assert!(plan(&[3., 1., 1., 1., 1.]).is_err());
+    }
 
     fn choice() -> Choice {
         let row = |range, zoom, kind| Row { by_gain: false, range, zoom, kind };
