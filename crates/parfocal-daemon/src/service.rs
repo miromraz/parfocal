@@ -347,9 +347,16 @@ impl ExposureService {
                 safe_gain: fields.float(at + 24),
                 contrast: fields.float(at + 28),
             };
-            Some(photo).filter(|p| p.exposure_lines > 0)
+            if photo.exposure_lines == 0 {
+                return Ok(None);
+            }
+            let gains = [photo.gain, photo.isp_gain, photo.safe_gain];
+            if !gains.iter().all(|v| v.is_finite() && *v > 0.0) || !photo.contrast.is_finite() {
+                return Err(unknown("photo exposure"));
+            }
+            Ok(Some(photo))
         };
-        Ok((0..stops.len()).map(photo).collect())
+        (0..stops.len()).map(photo).collect()
     }
 }
 
@@ -741,6 +748,9 @@ pub(crate) mod tests {
                 answer.extend([4.0f32, 1.5, 3.5, 2.0].map(f32::to_le_bytes).concat());
             }
             client.write_all(&answer).unwrap();
+            client.read_exact(&mut request).unwrap();
+            answer[24..28].copy_from_slice(&f32::NAN.to_le_bytes());
+            client.write_all(&answer).unwrap();
         });
         let mut service = ExposureService::connect(&path, false).unwrap();
         service.submit(1, 0, 0, &statistics()).unwrap();
@@ -752,6 +762,7 @@ pub(crate) mod tests {
         let first = photos[0].unwrap();
         assert_eq!((first.gain, first.isp_gain, first.safe_gain, first.contrast), (4.0, 1.5, 3.5, 2.0));
         assert!(service.photos(&[None; 5]).is_err());
+        assert!(service.photos(&[None]).is_err());
         server.join().unwrap();
     }
 
