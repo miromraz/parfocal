@@ -114,6 +114,7 @@ impl Phase {
         // SAFETY: the driver gets the buffer back only after this.
         let whole = unsafe { self.pool.buffers()[frame.index as usize].map()? };
         let data = whole[..self.size.min(frame.bytes_used as usize)].to_vec();
+        drop(whole);
         for old in self.ready.drain(..=found) {
             self.pool.queue(old.index, None)?;
         }
