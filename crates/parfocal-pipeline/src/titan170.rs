@@ -8,6 +8,7 @@ use crate::{
     stock::{
         block::{Block, Driver, Kind},
         ife::{change_shading, ife, shading_mesh},
+        own::srgb,
         temperature, Shot, Tree,
     },
     Error, FocusWindows, IspSettings, RawStatistics, Result, ShadingMesh, FOCUS_BLOCK,
@@ -446,7 +447,8 @@ fn encode(s: &IspSettings, driver: Driver) -> Vec<Vec<u8>> {
     });
     blocks.push(Block::new(Kind::Ccm(driver)).words(coefficients).finish(40));
 
-    let knot = |i: u32| (srgb(i as f32 / 64.0) * 1023.0).round() as u32;
+    let toned = |light: f64| s.tones.map_or(light, |tones| tones.apply(light));
+    let knot = |i: u32| (srgb(toned(f64::from(i) / 64.0)) * 1023.0).round() as u32;
     let curve = (0..64).map(|i| knot(i) | ((knot(i + 1) - knot(i)) << 10));
     blocks.push(Block::new(Kind::Gamma(driver)).longs(curve.clone().chain(curve.clone()).chain(curve)).finish(776));
     blocks
@@ -470,14 +472,6 @@ fn focus_filter() -> [u32; 12] {
     words[..5].copy_from_slice(&filter);
     words[5..10].copy_from_slice(&filter);
     words
-}
-
-fn srgb(linear: f32) -> f32 {
-    if linear <= 0.003_130_8 {
-        12.92 * linear
-    } else {
-        1.055 * linear.powf(1.0 / 2.4) - 0.055
-    }
 }
 
 fn mesh(shading: &LensShading, daylight: Option<(&LensShading, f32)>, readout: (u32, u32), view: [f32; 4]) -> Vec<u8> {
@@ -634,6 +628,7 @@ mod tests {
             colour_matrix: [[1.5, -0.25, -0.25], [-0.5, 2.0, -0.5], [0.0, -1.0, 2.0]],
             lens_shading: None,
             daylight: None,
+            tones: None,
             shading_gains: None,
             crop,
             meter: None,

@@ -12,7 +12,7 @@ mod raws;
 mod stock;
 mod titan170;
 
-use parfocal_3a::{FrameStats, LensShading, Light};
+use parfocal_3a::{FrameStats, LensShading, Light, Tones};
 use parfocal_discovery::{Camera, MediaGraph};
 use parfocal_v4l2::{BayerOrder, ControlInfo, DmaBuf, Frame, PixelFormat, Rect};
 use std::{fmt, os::fd::BorrowedFd};
@@ -41,13 +41,14 @@ pub fn check_stock_tuning(data: &[u8]) -> Result<()> {
 }
 
 /// Our own settings of the image processors in the form of the manufacturer's: for live pictures, and for photos
-/// from raw frames of this size and black level.
-pub fn own_tuning(processor: &parfocal_3a::Processor, black: f64, size: (u32, u32)) -> [Vec<u8>; 2] {
-    [stock::own::live(processor), stock::own::photo(processor, black, size)].map(|tree| {
+/// from raw frames of this size. `None` without the numbers for them.
+pub fn own_tuning(tuning: &parfocal_3a::Tuning, size: (u32, u32)) -> Option<[Vec<u8>; 2]> {
+    let own = stock::own::Own::of(tuning)?;
+    Some([stock::own::live(&own), stock::own::photo(&own, size)].map(|tree| {
         let mut data = vec![];
         tree.encode(&mut data);
         data
-    })
+    }))
 }
 
 impl fmt::Display for Error {
@@ -187,6 +188,7 @@ pub struct IspSettings<'a> {
     pub colour_matrix: [[f32; 3]; 3],
     pub lens_shading: Option<&'a LensShading>,
     pub daylight: Option<(&'a LensShading, f32)>,
+    pub tones: Option<Tones>,
     pub shading_gains: Option<&'a [f32]>,
     pub crop: Rect,
     /// The part to measure instead of all that `crop` shows.

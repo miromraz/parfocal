@@ -10,6 +10,9 @@ gain_delay = 2
 # position in the EEPROM of one module, 16 bits at 0x10c. Other phones have their own.
 # Stock focuses about three metres away at 282.
 lens = { min = 187, max = 759, default = 282 }
+# Fitted on the pictures of a Galaxy A52, see docs/own-tuning.md.
+lens_falloff = [3.1, 0.45]
+tones = { contrast = 1.46, knee = 0.18 }
 # Exposure and colours follow what stock Android on the Galaxy A52 answers to computed scenes, see docs/own-control.md.
 colour_response = [1.0, 1.0]
 
@@ -50,4 +53,4 @@ even = true
 read = [0.3, 0.067]
 shot = 0.0345
 live = { luma = 1.0, chroma = 2.0, sharpness = 2.0 }
-photo = { luma = 1.0, chroma = 2.0, sharpness = 2.0 }
+photo = { luma = 1.3, chroma = 2.0, sharpness = 2.0 }
