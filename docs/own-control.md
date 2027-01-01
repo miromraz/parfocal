@@ -52,8 +52,8 @@ Single scenes differ by up to 0.3 stops in photos and 0.5 in videos, for the dep
 answer for the front camera changes by up to 15 % with the brightness alone. Ours does not follow that.
 
 In front of the cameras, with Android's picture tuning for both and 45 pictures each, ours was 0.2 stops or less from
-the mean of the runs before and after it with Android's control. These two differed by up to 0.5 stops, since it was
-cloudy. The gains for red and blue differed by up to 7 % for the front camera and 5 % for the others. Ours needed 0 to
+the mean of the runs before and after it with Android's control. These two differed by up to 0.5 stops, since the
+daylight changed. The gains for red and blue differed by up to 7 % for the front camera and 5 % for the others. Ours needed 0 to
 6 pictures until the exposure was steady, Android's 6 to 32. The focus took 23 to 28 pictures and ended within 11 steps
 of Android's, which needs 7 to 18 with the phase pixels of the sensor.
 
