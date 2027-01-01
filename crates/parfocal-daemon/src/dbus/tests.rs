@@ -145,16 +145,18 @@ async fn exercise(address: &str) -> zbus::Result<()> {
         gpu_ms: None,
         processed: false,
     };
-    let update = |status| {
-        let cameras = vec![Reading { status, ..bus.last.cameras[0].clone() }];
+    let update = |status: Option<Status>| {
+        let cameras = vec![Reading { running: true, status, ..bus.last.cameras[0].clone() }];
         let snapshot = Snapshot { cameras, ..bus.last.clone() };
         bus.updates.send(Update { snapshot, failures: vec![] }).unwrap();
     };
-    update(Some(status));
+    update(None);
     type Changes = (String, HashMap<String, OwnedValue>, Vec<String>);
     let (interface, changed, _): Changes = signals.next().await.unwrap().body().deserialize()?;
     assert_eq!(interface, Camera::name().as_str());
-    assert!(bool::try_from(&changed["Active"])?);
+    assert!(changed.len() == 1 && bool::try_from(&changed["Active"])?, "from the start on, before the first picture");
+    update(Some(status));
+    let (_, changed, _): Changes = signals.next().await.unwrap().body().deserialize()?;
     assert_eq!(f64::try_from(&changed["ExposureTime"])?, 1234.0);
     assert_eq!(i32::try_from(&changed["FocusPosition"])?, 91);
     camera.call::<_, _, ()>("TriggerAutofocus", &()).await?;
@@ -167,13 +169,13 @@ async fn exercise(address: &str) -> zbus::Result<()> {
     assert_eq!(changed.len(), 1);
     assert_eq!(f64::try_from(&changed["Gain"])?, 3.0);
     daemon.simulate_restart(&fake.id);
-    bus.last.cameras[0].status = Some(status);
+    (bus.last.cameras[0].running, bus.last.cameras[0].status) = (true, Some(status));
     bus.last.revision = bus.revision;
     bus.next = Instant::now() + INTERVAL;
     bus.publish(&mut daemon, std::iter::once(&fake));
-    assert!(bus.last.cameras[0].status.is_none());
+    assert!(bus.last.cameras[0].running && bus.last.cameras[0].status.is_none());
     let (_, changed, _): Changes = signals.next().await.unwrap().body().deserialize()?;
-    assert!(!bool::try_from(&changed["Active"])?);
+    assert!(!changed.contains_key("Active") && f64::try_from(&changed["ExposureTime"])? == 0.0);
     let mut removed = objects.receive_interfaces_removed().await?;
     let mut added = objects.receive_interfaces_added().await?;
     let (tx, rx) = mpsc::sync_channel(1);

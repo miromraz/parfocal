@@ -15,6 +15,8 @@ type Mode = (String, u32, u32, u32, u32);
 pub(super) struct Camera {
     pub incarnation: u64,
     pub description: CameraDescription,
+    pub running: bool,
+    /// Not there yet while a stream starts.
     pub status: Option<Status>,
     pub requests: Requests,
     pub manual: Manual,
@@ -48,13 +50,18 @@ impl Camera {
         Ok(())
     }
 
-    pub async fn update(&mut self, status: Option<Status>, emitter: &SignalEmitter<'_>) -> zbus::Result<()> {
+    pub async fn update(
+        &mut self,
+        running: bool,
+        status: Option<Status>,
+        emitter: &SignalEmitter<'_>,
+    ) -> zbus::Result<()> {
         let (active, exposure, gain, balance, focus) =
             (self.active(), self.exposure_time(), self.gain(), self.white_balance(), self.focus_position());
         let (state, temperature) = (self.focus_state(), self.temperature());
         let touch = self.touch_state();
         let (index, close, faces) = (self.light_index(), self.too_close(), self.face_count());
-        self.status = status;
+        (self.running, self.status) = (running, status);
         let mut changed = HashMap::new();
         if self.active() != active {
             changed.insert("Active", Value::from(self.active()));
@@ -149,9 +156,10 @@ impl Camera {
         self.description.hdr_video
     }
 
+    /// From the start of a stream on, before its first picture.
     #[zbus(property)]
     fn active(&self) -> bool {
-        self.status.is_some()
+        self.running
     }
 
     #[zbus(property)]
@@ -322,7 +330,7 @@ impl Camera {
         if !(-1..=65535).contains(&position) {
             return Err(InvalidArgs("expected -1 (auto) or focus position from 0 to 65535".into()));
         }
-        if position >= 0 && self.active() && self.focus_position() < 0 {
+        if position >= 0 && self.status.is_some() && self.focus_position() < 0 {
             return Err(fdo::Error::NotSupported("fixed focus".into()));
         }
         self.apply(Manual { focus: (position >= 0).then_some(position), ..self.manual })
@@ -374,7 +382,7 @@ impl Camera {
     }
 
     fn trigger_autofocus(&self) -> fdo::Result<()> {
-        if !self.active() {
+        if self.status.is_none() {
             return Err(fdo::Error::Failed("camera is idle".into()));
         }
         if self.focus_position() < 0 {
@@ -399,6 +407,7 @@ mod tests {
         let mut camera = Camera {
             incarnation: 1,
             description: super::super::tests::description(),
+            running: false,
             status: None,
             requests: Requests { commands, wake: wake.into() },
             manual: Manual::default(),

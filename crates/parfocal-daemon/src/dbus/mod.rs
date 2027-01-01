@@ -116,6 +116,7 @@ impl Manager {
 struct Reading {
     description: CameraDescription,
     incarnation: u64,
+    running: bool,
     status: Option<Status>,
     manual: Manual,
 }
@@ -336,8 +337,11 @@ impl Bus {
             && self.last.revision == self.revision
             && cameras
                 .clone()
-                .map(|c| (daemon.incarnation(&c.id), daemon.active(&c.id).and_then(|s| s.status()).is_some()))
-                .eq(self.last.cameras.iter().map(|c| (Some(c.incarnation), c.status.is_some())))
+                .map(|c| {
+                    let stream = daemon.active(&c.id).map(|s| s.status().is_some());
+                    (daemon.incarnation(&c.id), stream)
+                })
+                .eq(self.last.cameras.iter().map(|c| (Some(c.incarnation), c.running.then_some(c.status.is_some()))))
         {
             self.flush();
             return;
@@ -348,6 +352,7 @@ impl Bus {
                 Some(Reading {
                     description: c.clone(),
                     incarnation,
+                    running: daemon.active(&c.id).is_some(),
                     status: daemon.active(&c.id).and_then(|s| s.status()),
                     manual: daemon.camera(&c.id)?.manual(),
                 })
@@ -444,9 +449,9 @@ async fn sync(
     for current in &new.cameras {
         let path = path(&current.description.id);
         if let Some(previous) = old.cameras.iter().find(|c| c.incarnation == current.incarnation) {
-            if previous.status != current.status {
+            if (previous.running, previous.status) != (current.running, current.status) {
                 let camera = server.interface::<_, Camera>(path).await?;
-                camera.get_mut().await.update(current.status, camera.signal_emitter()).await?;
+                camera.get_mut().await.update(current.running, current.status, camera.signal_emitter()).await?;
             }
         } else {
             let camera = Camera {
@@ -454,6 +459,7 @@ async fn sync(
                 incarnation: current.incarnation,
                 requests: requests.clone(),
                 manual: current.manual,
+                running: current.running,
                 status: current.status,
             };
             let photos = Photos {
