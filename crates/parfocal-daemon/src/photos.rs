@@ -139,6 +139,7 @@ pub(crate) struct Photos {
     /// Shared while a photo with all pixels is in the works, which needs a lot of memory.
     alone: Arc<()>,
     held: VecDeque<(Frame, Processing)>,
+    unused: Vec<u32>,
     burst: VecDeque<Reply>,
     burst_frame: Option<u32>,
     pub hold: usize,
@@ -239,6 +240,9 @@ impl Photos {
             asked: None,
             lit: None,
         };
+        if let Some(previous) = self.series.take() {
+            self.unused.extend(previous.frames.into_iter().map(|(frame, _)| frame.index));
+        }
         self.series = Some(series).filter(|_| !frames.is_empty());
     }
 
@@ -258,6 +262,7 @@ impl Photos {
     /// The stream starts over with other buffers. A photo in the thread still gets finished.
     pub fn forget_frames(&mut self) {
         self.held.clear();
+        self.unused.clear();
         self.workers.iter_mut().for_each(|(_, lent)| lent.clear());
         self.burst_frame = None;
         self.away.clear();
@@ -281,7 +286,8 @@ impl Photos {
     ) -> io::Result<()> {
         let (finished, others) = mem::take(&mut self.workers).into_iter().partition(|(thread, _)| thread.is_finished());
         self.workers = others;
-        for index in Vec::into_iter(finished).flat_map(|(_, lent)| lent) {
+        let returned = Vec::into_iter(finished).flat_map(|(_, lent)| lent);
+        for index in self.unused.drain(..).chain(returned) {
             capture.give_raw(index).map_err(io::Error::other)?;
         }
         for (mut lease, indices) in mem::take(&mut self.away) {
@@ -398,7 +404,7 @@ impl Photos {
         };
         if !series.missing.is_empty() {
             control.series([]);
-            series.shorten();
+            series.shorten(&mut self.unused);
         }
         let Series { wanted, plan, frames, lit, .. } = series;
         wanted.map_or(Ok(()), |wanted| self.develop(wanted, plan, frames, lit.is_some(), &buffers, raw, &taken))
@@ -508,7 +514,7 @@ impl Series {
         self.since.elapsed() > PATIENCE && !self.frames.is_empty()
     }
 
-    fn shorten(&mut self) {
+    fn shorten(&mut self, unused: &mut Vec<u32>) {
         let usual = self.frames[0].1.series;
         let count = match self.frames.iter().take_while(|(_, used)| used.series == usual).count() {
             5.. => 5,
@@ -516,7 +522,7 @@ impl Series {
             _ => 1,
         };
         eprintln!("a photo of {count} frames, because {} others did not come", self.missing.len());
-        self.frames.truncate(count);
+        unused.extend(self.frames.drain(count..).map(|(frame, _)| frame.index));
         let wide = self.plan.wide;
         self.plan = if count > 1 { Plan::equal(Kind::Merged, count) } else { Plan::single() };
         self.plan.wide = wide;
@@ -661,6 +667,23 @@ mod tests {
     use super::*;
     use crate::service::tests::decision_for_tests;
     use parfocal_3a::SensorRange;
+
+    #[test]
+    fn discarded_raw_frames_go_back_to_the_driver() {
+        let mut photos = Photos::default();
+        photos.expose(&[decision_for_tests(); 5]);
+        let series = photos.series.as_mut().unwrap();
+        for index in 0..4 {
+            let frame = Frame { index, sequence: index, timestamp_ns: 0, bytes_used: 1, corrupt: false };
+            series.frames.push((frame, used()));
+        }
+        series.shorten(&mut photos.unused);
+        assert_eq!(photos.unused, [3]);
+        photos.expose(&[]);
+        assert_eq!(photos.unused, [3, 0, 1, 2]);
+        photos.forget_frames();
+        assert!(photos.unused.is_empty());
+    }
 
     #[test]
     fn every_line_of_a_photo_with_flash_has_the_whole_light() {
