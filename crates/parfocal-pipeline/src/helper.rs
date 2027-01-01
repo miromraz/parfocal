@@ -43,7 +43,9 @@ impl Light {
 
 impl Helper {
     pub fn connect() -> Result<Self> {
-        UnixStream::connect(SOCKET).map(Self).map_err(|e| failed("connection", e))
+        parfocal_discovery::ControlService::connect(SOCKET.as_ref(), Duration::from_secs(2))
+            .map(Self)
+            .map_err(|e| failed("connection", e))
     }
 
     /// Where the second picture shows the points of the first. Both have one byte for each pixel.

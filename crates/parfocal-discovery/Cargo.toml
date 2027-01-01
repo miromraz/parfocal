@@ -11,6 +11,7 @@ workspace = true
 
 [dependencies]
 libc.workspace = true
+rustix = { version = "1", features = ["net"] }
 parfocal-v4l2.workspace = true
 serde.workspace = true
 toml.workspace = true

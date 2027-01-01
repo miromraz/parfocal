@@ -126,9 +126,8 @@ impl Drop for Wire {
 }
 
 pub(crate) fn connect(path: &Path) -> io::Result<UnixStream> {
-    let socket = UnixStream::connect(path)?;
+    let socket = parfocal_discovery::ControlService::connect(path, TIMEOUT)?;
     socket.set_read_timeout(Some(STARTING))?;
-    socket.set_write_timeout(Some(TIMEOUT))?;
     Ok(socket)
 }
 

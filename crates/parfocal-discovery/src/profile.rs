@@ -2,8 +2,10 @@ use crate::{sysfs::io_error, Bridge, Camera, Entity, Error, Facing, MediaGraph, 
 use serde::Deserialize;
 use std::{
     cmp::Reverse,
-    fmt, fs,
+    fmt, fs, io,
+    os::unix::net::UnixStream,
     path::{Component, Path, PathBuf},
+    time::Duration,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -96,6 +98,19 @@ pub struct ControlService {
     /// Needs `shading_light` in the tuning.
     pub shading: Option<PathBuf>,
     pub faces: Option<PathBuf>,
+}
+
+impl ControlService {
+    pub fn connect(path: &Path, timeout: Duration) -> io::Result<UnixStream> {
+        use rustix::net::{connect, socket_with, AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
+        let address = SocketAddrUnix::new(path)?;
+        let fd = socket_with(AddressFamily::UNIX, SocketType::STREAM, SocketFlags::CLOEXEC, None)?;
+        let socket = UnixStream::from(fd);
+        // Linux uses the send timeout when a service's accept queue is full.
+        socket.set_write_timeout(Some(timeout))?;
+        connect(&socket, &address)?;
+        Ok(socket)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -283,6 +298,25 @@ impl Profiles {
 
 fn position(list: &[String], item: &str) -> Option<usize> {
     list.iter().position(|have| have == item)
+}
+
+#[cfg(test)]
+#[test]
+fn connecting_to_a_full_queue_times_out() {
+    use std::{os::unix::net::UnixListener, sync::mpsc, thread};
+    let path = std::env::temp_dir().join(format!("parfocal-{}-full.sock", std::process::id()));
+    let listener = UnixListener::bind(&path).unwrap();
+    rustix::net::listen(&listener, 0).unwrap();
+    let _first = UnixStream::connect(&path).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let result = thread::scope(|scope| {
+        scope.spawn(|| tx.send(ControlService::connect(&path, Duration::from_millis(50))).unwrap());
+        let result = rx.recv_timeout(Duration::from_secs(2));
+        drop(listener);
+        result
+    });
+    fs::remove_file(path).unwrap();
+    assert_eq!(result.unwrap().unwrap_err().kind(), io::ErrorKind::WouldBlock);
 }
 
 #[cfg(test)]
