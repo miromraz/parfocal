@@ -63,6 +63,8 @@ impl ContrastFocus {
     const PEAK: f32 = 0.03;
     /// The same in standard deviations of the noise. Noise alone spans three to five.
     const PEAK_OVER_NOISE: f32 = 6.0;
+    /// Relative contrast of a peak that ends a scan early.
+    const CLEAR: f32 = 0.25;
     /// Relative change that starts a new search when it lasts for `PATIENCE` frames.
     const CHANGE: f32 = 0.35;
     const PATIENCE: u32 = 15;
@@ -127,6 +129,28 @@ impl ContrastFocus {
         bends.get(bends.len() / 2).map_or(0.0, |m| m / 1.65)
     }
 
+    /// The last samples of a scan are far below an earlier peak.
+    fn passed(samples: &[(i32, f32)]) -> bool {
+        let Some((end, start)) = samples.split_last_chunk::<3>().map(|(a, b)| (b, a)) else { return false };
+        let most = start.iter().map(|s| s.1).fold(0.0, f32::max);
+        let least = samples.iter().map(|s| s.1).fold(f32::INFINITY, f32::min);
+        most - least > most * Self::CLEAR && end.iter().all(|s| s.1 < (most + least) / 2.0)
+    }
+
+    /// The top of a parabola through the best sample and its neighbours.
+    fn between(samples: &[(i32, f32)], best: usize, value: impl Fn(usize) -> f32) -> i32 {
+        let at = samples[best].0;
+        if best == 0 || best + 1 >= samples.len() {
+            return at;
+        }
+        let [a, b, c] = [best - 1, best, best + 1].map(value);
+        let (bend, step) = (a - 2.0 * b + c, (samples[best + 1].0 - samples[best - 1].0) as f32 / 2.0);
+        if bend >= 0.0 {
+            return at;
+        }
+        at + (((a - c) / bend / 2.0).clamp(-0.5, 0.5) * step).round() as i32
+    }
+
     fn evaluate(&self, samples: &[(i32, f32)], fine: bool) -> State {
         let value = |i: usize| match samples[i.saturating_sub(1)..].get(..3) {
             Some([a, b, c]) if fine && i > 0 => (a.1 + 2.0 * b.1 + c.1) / 4.0,
@@ -139,11 +163,14 @@ impl ContrastFocus {
         let contrast = sharpest - samples.iter().map(|s| s.1).fold(f32::INFINITY, f32::min);
         let step = (self.range.1 - self.range.0) / Self::COARSE_STEPS;
         let least = (sharpest * Self::PEAK).max(Self::noise(samples) * Self::PEAK_OVER_NOISE);
-        if !fine && contrast <= least {
+        // A scan that ended early had a clear peak, and too few samples to tell the noise.
+        let whole = samples.len() as i32 > Self::COARSE_STEPS;
+        if !fine && contrast <= if whole { least } else { sharpest * Self::PEAK } {
             return State::hold(self.fallback, false, Self::SETTLE);
         }
         if fine || step < 4 {
-            return State::hold(best, true, Self::SETTLE);
+            let at = samples.iter().position(|s| s.0 == best).unwrap_or(0);
+            return State::hold(Self::between(samples, at, value), true, Self::SETTLE);
         }
         let around = [-3, -2, -1, 0, 1, 2, 3].map(|i| best.saturating_add(step * i / 4));
         let inside = around.into_iter().filter(|p| (self.range.0..=self.range.1).contains(p));
@@ -164,6 +191,11 @@ impl AutoFocus for ContrastFocus {
                     Some(last) if last.0 == position => last.1 = stats.sharpness,
                     _ if positions.contains(&position) => samples.push((position, stats.sharpness)),
                     _ => {}
+                }
+                if !*fine && !*again && Self::passed(samples) {
+                    // Nothing is left to scan, the samples so far decide.
+                    positions.truncate(1);
+                    positions[0] = position;
                 }
                 if Some(&position) != positions.last() {
                     if written == positions[*next] && *next + 1 < positions.len() {
@@ -251,7 +283,8 @@ mod tests {
         for best in [0, 140, 517, 1023] {
             let mut bench = Bench::new();
             bench.run(100, peak(best));
-            assert!((bench.lens - best).abs() <= 26, "peak {best}, lens {}", bench.lens);
+            let most = if best % 1023 == 0 { 26 } else { 8 };
+            assert!((bench.lens - best).abs() <= most, "peak {best}, lens {}", bench.lens);
             let moves = bench.moves;
             bench.run(200, peak(best));
             assert_eq!(bench.moves, moves, "moved without a reason");
