@@ -232,7 +232,9 @@ pub(crate) fn rehearse(tree: &Tree, picture: Picture) -> Result<()> {
 }
 
 pub(crate) fn check(good: bool, name: &str) -> Result<()> {
-    good.then_some(()).ok_or_else(|| Error::Unsupported(format!("{name} failed")))
+    // The driver does not tell a missing file from other faults.
+    let help = "if the kernel log misses a file: sudo parfocal-ctl processor-files /lib/firmware/qcom/sm7125";
+    good.then_some(()).ok_or_else(|| Error::Unsupported(format!("{name} failed ({help})")))
 }
 
 pub(crate) fn send(to: &Converter, controls: &[(u32, Vec<u8>)]) -> Result<()> {

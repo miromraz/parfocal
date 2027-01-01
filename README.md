@@ -21,10 +21,9 @@ the kernels tested here.
 
 With the camera drivers alone you get raw capture and pictures made by the GPU, with approximate colours and no
 noise reduction. The hardware noise filter and full-size photos through the image processors also need Qualcomm's
-firmware and about 45 driver files with picture layouts. These files were made from Android's own and are not published,
-so this part runs only on our phone for now. A generator that replaces them is in the works. Samsung's tuning
-tables are optional on the Galaxy A52. Merged photos, HDR, flash and Android's own exposure control need helper
-programs that are not published.
+camera firmware from your own phone and [files that parfocal makes](docs/processor-files.md). Samsung's tuning tables
+are optional on the Galaxy A52. Merged photos, HDR, flash and Android's own exposure control need helper programs that
+are not published. Nobody has installed all of this on a fresh system yet.
 
 AI assistants wrote most of the code.
 
@@ -46,7 +45,7 @@ AI assistants wrote most of the code.
 | Android's own exposure, white balance, focus, lens shading and face detection | Work on the Galaxy A52 through a service that runs the phone's own libraries. The service is not published, its protocol is in [control services](docs/control-service.md). Without them parfocal uses its own control and does not look for faces |
 | Colour matrices and lens shading | The GPU and Titan IFE can interpolate between two measured lights. The public profiles still need flat fields and chart readings. On the A52, all cameras but the depth camera have a simple lens falloff, and the main and ultra-wide cameras one matrix fitted on photos |
 | Image processor of the Snapdragon 720G (Titan 170) | Works on all five cameras of the Galaxy A52, with a kernel driver that is not in mainline yet. Uses crop, scaling, black level, lens shading, white balance, colour matrix, gamma and the brightness and focus statistics |
-| Its noise and sharpening processor (IPE), with the motion estimator (LRME) | Works for preview and video up to 1920x1088 on all five cameras of the Galaxy A52, and for 3840x2176 on the three large ones, at 30 frames per second. The same for six sizes from 1536x864 to 3264x1840 that Samsung's library for steady video takes. Needs drivers that are not in mainline yet and their layout files. Uses the phone's [stock tuning](#stock-tuning) or [our own settings](docs/own-tuning.md#own-settings-for-bps-and-ipe) |
+| Its noise and sharpening processor (IPE), with the motion estimator (LRME) | Works for preview and video up to 1920x1088 on all five cameras of the Galaxy A52, and for 3840x2176 on the three large ones, at 30 frames per second. The same for six sizes from 1536x864 to 3264x1840 that Samsung's library for steady video takes. Needs drivers that are not in mainline yet, and [files that parfocal makes](docs/processor-files.md). Uses the phone's [stock tuning](#stock-tuning) or [our own settings](docs/own-tuning.md#own-settings-for-bps-and-ipe) |
 | Video with 60 frames per second and slow motion | On the Galaxy A52, the main and front cameras deliver 1920x1088 at 60 frames per second. For slow motion they deliver 1280x736, the main camera at 240 and the front camera at 120. Slow motion has no noise reduction by the IPE and uses parfocal's own exposure and focus |
 | The two photo processors (BPS and IPE) | Work for full-size photos of a single frame on all five cameras of the Galaxy A52, about 7 per second at 16 megapixels. Same drivers and files needed |
 | Photos beside a running stream | Work on the Galaxy A52 with these processors, over D-Bus. 0.15 to 0.3 seconds from the request to the picture, and the stream goes on |
@@ -183,8 +182,8 @@ each sensor and use, such as `samsung,s5kgw1p.tree` for the viewfinder and `sams
 photos. parfocal looks for them next to the sensor's tuning file, which is in `/etc/parfocal/tuning` if
 parfocal came as a Debian package. Without the file, parfocal sets up the first processor (IFE) itself. For the
 five cameras of the Galaxy A52 it also has [settings of its own](docs/own-tuning.md#own-settings-for-bps-and-ipe)
-for the other two (BPS and IPE). Their colours are still weaker than Android's in some light, and 4K, square video,
-60 pictures per second and slow motion still need the `.tree` files. On other phones the two stay off.
+for the other two (BPS and IPE). Their colours are still weaker than Android's in some light, and photos with 64 or
+32 megapixels and 4K on the front camera still need the `.tree` files. On other phones the two stay off.
 
 A tuning file can also have an `[exposure]` plan: how time and gain take turns, and how bright
 the picture should be in which light. Android trades noise for sharper motion there, so parfocal

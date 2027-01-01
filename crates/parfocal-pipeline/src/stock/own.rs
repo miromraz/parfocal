@@ -91,11 +91,11 @@ struct Shares {
     smaller_chroma: f64,
 }
 
-/// For IFE's pictures of 1440 columns from a sensor with so many. White noise through a bilinear demosaic and a
+/// For IFE's pictures of this width from a sensor with so many columns. White noise through a bilinear demosaic and a
 /// mean over the area, within 2 % for 1.1 to 3.2 times smaller pictures. Binning in the sensor leaves as much.
 /// Recordings of 1920 columns have up to a fifth more.
-fn live_shares(columns: u32) -> Shares {
-    let times = f64::from(columns) / 1440.0;
+fn live_shares(columns: u32, width: u32) -> Shares {
+    let times = f64::from(columns) / f64::from(width);
     let luma = 1.048 / (1.17 * times * times + 5.0).sqrt();
     Shares { luma, chroma: 0.75 * luma, smaller: 0.3, smaller_chroma: 0.0 }
 }
@@ -128,8 +128,8 @@ fn unchanged(ltm_gamma: Tree, photo: bool) -> [(&'static str, Tree); 9] {
 }
 
 /// For the viewfinder and videos of a sensor with so many columns. IFE has already applied the colours and the tones.
-pub fn live(own: &Own, columns: u32) -> Tree {
-    let shares = live_shares(columns);
+pub fn live(own: &Own, columns: u32, width: u32) -> Tree {
+    let shares = live_shares(columns, width);
     let mut all = unchanged(ramp(65, 1024.0), false).map(|(name, node)| (name.into(), node)).to_vec();
     all.extend([
         ("anr10".into(), noise_filter(own, &shares, own.processor.live)),
@@ -626,7 +626,7 @@ mod tests {
         let even = TUNING.replace("lens_falloff = [3.0, 0.5]\ntones = { contrast = 1.4, knee = 0.2 }", "");
         for tuning in [TUNING, &even].map(|text| Tuning::parse(text).unwrap()) {
             let own = Own::of(&tuning).unwrap();
-            let (live, photo) = (live(&own, 4624), photo(&own, (4624, 3468)));
+            let (live, photo) = (live(&own, 4624, 1440), photo(&own, (4624, 3468)));
             for (gain, lux) in [(1.0, 1.0), (3.8, 250.0), (200.0, 600.0)] {
                 let shot = shot(gain, lux);
                 Video::new(live.clone(), (1440, 1080), 3, 30).unwrap().controls(1, &shot, None).unwrap();
@@ -640,7 +640,7 @@ mod tests {
     fn more_noise_smooths_larger_differences() {
         let tuning = Tuning::parse(TUNING).unwrap();
         let own = Own::of(&tuning).unwrap();
-        let words = |gain| noise_words(&own, &live_shares(4624), own.processor.live, gain, 0);
+        let words = |gain| noise_words(&own, &live_shares(4624, 1440), own.processor.live, gain, 0);
         let threshold = |gain| words(gain)[anr::LUMA_THRESHOLDS[0] + 8];
         assert!(threshold(1.0) < threshold(8.0) && threshold(8.0) < threshold(64.0));
         let corners = &words(8.0)[anr::LENS_THRESHOLDS..][..17];
@@ -652,14 +652,14 @@ mod tests {
     fn noise_is_not_sharpened() {
         let tuning = Tuning::parse(TUNING).unwrap();
         let own = Own::of(&tuning).unwrap();
-        let sharpening = live(&own, 4624);
+        let sharpening = live(&own, 4624, 1440);
         let left = |gain, difference: f64| {
             let picture = Picture { width: 1440, height: 1080, passes: 3 };
             let asf = asf30(sharpening.get("asf30").unwrap(), gain, 300.0, 1.0, picture).unwrap();
             let least = f64::from(asf.tables[0][0] & 255) / 4.0;
             (own.processor.live.sharpness * difference - least).max(0.0)
         };
-        let noise = 0.08 * picture_noise(&own, &live_shares(4624), 128.0);
+        let noise = 0.08 * picture_noise(&own, &live_shares(4624, 1440), 128.0);
         assert!(noise > 0.5 && left(128.0, noise) == 0.0);
         assert!(left(1.0, noise) > 0.4 * noise);
     }

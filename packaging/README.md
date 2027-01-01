@@ -30,6 +30,9 @@ into `/etc/parfocal/tuning`, where you can also put your own. Upgrades never tou
 that the package did not bring, and ask before they replace one that you changed. Both stay when you
 remove the package, and your own files even when you purge it.
 
+On the Galaxy A52, `sudo parfocal-ctl processor-files /lib/firmware/qcom/sm7125` writes what the driver of the
+photo and video processors loads, see `docs/processor-files.md`.
+
 ## Install without a package
 
 Build and stage from the workspace root with Rust 1.85 or newer. Cargo installs executables
