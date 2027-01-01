@@ -246,6 +246,7 @@ impl Session {
         capture: &mut impl HardwareIspBackend,
         (shown, meter, light): (Rect, Option<Rect>, Option<Rect>),
     ) -> io::Result<()> {
+        self.exposure.look(shown, self.readout);
         self.wish(control, light);
         self.take_faces();
         while let Some(mut decision) = self.exposure.receive()? {

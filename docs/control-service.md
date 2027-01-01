@@ -34,6 +34,14 @@ sensor should start with. In this first decision, bit 0 of `sequence` says that 
 | u32 | length of the statistics, 302216 |
 | | the statistics: the driver's `QCIS` container with the blocks up to type 0x8004 |
 
+The exposure and the white balance follow the zoom. Stock Android measures the light only in what is
+shown, in the shape of the readout, and counts a touch and faces from the corner of this window. The
+driver of the Galaxy A52 always measures the whole readout. So while the picture is zoomed, parfocal
+makes the statistics of the window out of the driver's: the grids have as many cells as before, and
+the histograms keep their sum but lose the pixels of the cells outside. For the service the window
+is the readout. It needs to know nothing of the zoom, so this works with every service. Statistics for
+`A3Q3`, see below, stay as the driver wrote them, because such a driver measures the window itself.
+
 Frames may be left out. The answer is a decision, `A3R1`, 84 bytes:
 
 | Type | Content |
@@ -71,7 +79,8 @@ yet.
 
 `A3C1` has no answer and holds for all later statistics: `f32` brightness correction in stops,
 `u32` flags, 4 × `f32` left, top, width and height of the part that counts, as
-fractions of the readout. All zero means the whole picture.
+fractions of the readout, for `A3Q1` and `A3Q2` of the window above. All zero means the whole picture.
+parfocal sends it again when the window moves.
 
 | Flags | Meaning |
 |-|-|
@@ -217,6 +226,7 @@ the lens driver, `u32` 2 sharp, 3 nothing sharp was found, others: not finished,
 
 `A3D3` goes to the sockets for exposure and for focus, has no answer and holds for all later
 statistics. The 496 bytes behind the name are the result of the service that finds faces, see below.
+For an exposure service with `A3Q1` or `A3Q2`, parfocal counts the places in the window of a zoom.
 parfocal sends every result, also the one without faces after a face is gone. A touch wins over a
 face: the service for exposure then has the part of `A3C1`, and that for focus the one of `A3C2`.
 parfocal sends this only if the profile names a service for faces, so older services never get it.
