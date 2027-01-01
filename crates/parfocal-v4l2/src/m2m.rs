@@ -100,17 +100,17 @@ impl Converter {
     }
 
     fn stream(&self, on: bool) -> Result<()> {
-        for mut side in self.sides {
-            // SAFETY: both requests read one int, the buffer type.
-            unsafe {
-                if on {
-                    ioctl!(&self.file, IO_VIDIOC_STREAMON, &mut side)?;
-                } else {
-                    ioctl!(&self.file, IO_VIDIOC_STREAMOFF, &mut side)?;
-                }
-            }
+        let [input, output] = self.sides;
+        // SAFETY: both requests read one int, the buffer type.
+        let start = |mut side: u32| unsafe { ioctl!(&self.file, IO_VIDIOC_STREAMON, &mut side) };
+        let stop = |mut side: u32| unsafe { ioctl!(&self.file, IO_VIDIOC_STREAMOFF, &mut side) };
+        if !on {
+            return stop(input).and(stop(output));
         }
-        Ok(())
+        start(input)?;
+        start(output).inspect_err(|_| {
+            let _ = stop(input);
+        })
     }
 
     /// Applies to the next job. Four bytes mean an integer, other sizes an array.
