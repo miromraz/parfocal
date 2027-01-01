@@ -13,6 +13,7 @@ use std::{
         unix::net::UnixDatagram,
     },
     sync::{
+        atomic::{AtomicU64, Ordering},
         mpsc::{self, Receiver, SyncSender},
         Arc, Mutex, Weak,
     },
@@ -39,6 +40,7 @@ pub struct Worker {
     progress: Option<Arc<Mutex<Progress>>>,
     outputs: Arc<[DmaBuf]>,
     manual: Manual,
+    collecting: Arc<AtomicU64>,
 }
 
 impl Worker {
@@ -48,8 +50,10 @@ impl Worker {
         wake.set_nonblocking(true)?;
         socket.set_nonblocking(true)?;
         let (commands, rx) = mpsc::sync_channel(64);
-        thread::Builder::new().name("parfocal-camera".into()).spawn(move || run(camera, rx, socket))?;
-        Ok(Self { commands, wake, progress: None, outputs: [].into(), manual })
+        let collecting = Arc::<AtomicU64>::default();
+        let count = collecting.clone();
+        thread::Builder::new().name("parfocal-camera".into()).spawn(move || run(camera, rx, socket, count))?;
+        Ok(Self { commands, wake, progress: None, outputs: [].into(), manual, collecting })
     }
 
     fn send(&self, command: Command) -> io::Result<()> {
@@ -75,6 +79,11 @@ impl Worker {
 
     pub fn status(&self) -> Option<Status> {
         self.progress.as_ref()?.lock().unwrap().status
+    }
+
+    /// Odd while a photo collects frames. Counting keeps both edges of one shorter than a poll.
+    pub(crate) fn collecting(&self) -> u64 {
+        self.collecting.load(Ordering::Relaxed)
     }
 
     pub fn poll_fd(&self) -> BorrowedFd<'_> {
@@ -134,7 +143,13 @@ impl CameraStream for Worker {
     }
 }
 
-fn run(mut camera: SoftIspCamera, commands: Receiver<Command>, socket: UnixDatagram) {
+fn run(mut camera: SoftIspCamera, commands: Receiver<Command>, socket: UnixDatagram, collecting: Arc<AtomicU64>) {
+    let note = |camera: &SoftIspCamera| {
+        if camera.collecting() != (collecting.load(Ordering::Relaxed) % 2 == 1) {
+            collecting.fetch_add(1, Ordering::Relaxed);
+            let _ = socket.send(&[1]);
+        }
+    };
     let mut current: Weak<Mutex<Progress>> = Weak::new();
     let mut mapped = false;
     loop {
@@ -142,6 +157,7 @@ fn run(mut camera: SoftIspCamera, commands: Receiver<Command>, socket: UnixDatag
         for _ in 0..64 {
             let cmd = if current.strong_count() == 0 {
                 camera.stop();
+                note(&camera);
                 let Ok(command) = commands.recv() else { return };
                 command
             } else {
@@ -159,6 +175,7 @@ fn run(mut camera: SoftIspCamera, commands: Receiver<Command>, socket: UnixDatag
                 Command::Apply(change) => change(&mut camera),
                 Command::Release(buffer) => result = camera.release(buffer),
             }
+            note(&camera);
             if result.is_err() {
                 break;
             }
@@ -167,7 +184,9 @@ fn run(mut camera: SoftIspCamera, commands: Receiver<Command>, socket: UnixDatag
             continue;
         }
         let result = result.and_then(|_| {
-            let frames = camera.process()?;
+            let frames = camera.process();
+            note(&camera);
+            let frames = frames?;
             if mapped {
                 for frame in &frames {
                     // SAFETY: the picture is finished and has not been published yet.

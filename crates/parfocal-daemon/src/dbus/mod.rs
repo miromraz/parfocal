@@ -117,7 +117,6 @@ struct Reading {
     description: CameraDescription,
     incarnation: u64,
     running: bool,
-    // Preserve both edges even when one poll takes a whole photo or the bus is behind.
     transitions: u64,
     status: Option<Status>,
     manual: Manual,
@@ -296,17 +295,6 @@ impl Bus {
                 _ => {}
             }
         }
-        let mut changed = false;
-        for c in &mut self.last.cameras {
-            if c.transitions % 2 == 0 && daemon.active(&c.description.id).is_some_and(|s| s.collecting()) {
-                c.transitions += 1;
-                changed = true;
-            }
-        }
-        if changed {
-            self.pending.get_or_insert_default().snapshot = self.last.clone();
-            self.flush();
-        }
         previous != self.preferred
     }
 
@@ -357,14 +345,14 @@ impl Bus {
             && cameras
                 .clone()
                 .map(|c| {
-                    let stream = daemon.active(&c.id).map(|s| (s.status().is_some(), s.collecting()));
-                    (daemon.incarnation(&c.id), stream)
+                    let stream = daemon.active(&c.id).map(|s| s.status().is_some());
+                    (daemon.incarnation(&c.id), stream, daemon.camera(&c.id).map_or(0, |s| s.collecting()))
                 })
                 .eq(self
                     .last
                     .cameras
                     .iter()
-                    .map(|c| (Some(c.incarnation), c.running.then_some((c.status.is_some(), c.transitions % 2 == 1)))))
+                    .map(|c| (Some(c.incarnation), c.running.then_some(c.status.is_some()), c.transitions)))
         {
             self.flush();
             return;
@@ -372,11 +360,8 @@ impl Bus {
         let cameras: Vec<_> = cameras
             .filter_map(|c| {
                 let incarnation = daemon.incarnation(&c.id)?;
-                let previous = self.last.cameras.iter().find(|r| r.incarnation == incarnation);
-                let transitions = previous.map_or(0, |r| r.transitions);
-                let collecting = daemon.active(&c.id).is_some_and(|s| s.collecting());
                 Some(Reading {
-                    transitions: transitions + u64::from(collecting != (transitions % 2 == 1)),
+                    transitions: daemon.camera(&c.id)?.collecting(),
                     description: c.clone(),
                     incarnation,
                     running: daemon.active(&c.id).is_some(),
