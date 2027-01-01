@@ -5,6 +5,7 @@ use crate::{
     stock::{Refused, Tree},
     Result,
 };
+use parfocal_3a::Processor;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Wish {
@@ -47,6 +48,18 @@ impl Plan {
 
     pub fn equal(kind: Kind, count: usize) -> Self {
         Self { kind, before: false, wide: false, correction: 0.0, pictures: vec![(None, count)] }
+    }
+
+    /// Our own choice: more frames the more noise the middle grey of this gain has.
+    pub fn against_noise(processor: &Processor, gain: f32) -> Self {
+        const GREY: f64 = 0.18 * 959.0;
+        let (gain, [fixed, rising]) = (f64::from(gain), processor.read);
+        let noise = ((fixed + rising * gain).powi(2) + processor.shot * gain * GREY).sqrt() / GREY;
+        match noise {
+            ..0.02 => Self::single(),
+            0.02..0.04 => Self { before: true, ..Self::equal(Kind::Merged, 3) },
+            _ => Self { before: true, ..Self::equal(Kind::Merged, 5) },
+        }
     }
 
     /// For each raw frame, in the order to take them: a correction in stops of the exposure for photos,
