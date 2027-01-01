@@ -125,6 +125,9 @@ Idle values are zero except focus, which is −1 when idle or fixed.
 | ExposureCompensation | d | −3 to +3 stops | 0 |
 | ManualWhiteBalance | (ddd) | 0.1 to 8 per channel | (0, 0, 0) |
 | ManualFocusPosition | i | 0 to 65535 | −1 |
+| Metering | s | `matrix`, `centre` or `spot`, with a control service that knows them | `auto` |
+| ExposureLocked | b | true | false |
+| WhiteBalanceLocked | b | true | false |
 
 Settings survive stream stops. The control loop clamps requests to the
 sensor mode and lens range. When only time or only gain is set, a control
@@ -139,8 +142,10 @@ focus mode.
 
 Some apps cannot pass zoom and focus through PipeWire. `Show(dddd)` shows only
 a part of the picture, given as left, top, width and height between 0 and 1.
-`FocusOn(dddd)` focuses there and measures the light there. Four zeros end
-either. Both can come before the stream and are forgotten once it was off for
+`FocusOn(dddd)` takes a part of the picture without zoom, before the stream one of the
+sensor's whole area. It focuses there and measures the light there. `TouchState` then says
+`converging`, `done` or `changed`, when the scene there is another one, if the control service
+knows it. Four zeros end either. Both can come before the stream and are forgotten once it was off for
 two seconds.
 
 If `HdrVideo` is true, the sensor can merge several exposures to one picture for

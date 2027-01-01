@@ -3,10 +3,10 @@
 A camera stack for phones and embedded boards that run mainline Linux. It talks to the
 kernel's Media Controller and V4L2 interfaces directly and does not use libcamera.
 
-**Status on 31 December 2026**
+**Status on 1 January 2027**
 
-The phone results below predate the generic raw backend and shader changes.
-Hardware retesting of this revision is pending.
+The Galaxy A52 runs this revision. The Pixel 4a results are from before the generic raw backend and
+the shader changes.
 
 The daemon `parfocald` gives the cameras of a Pixel 4a and a
 Galaxy A52 4G to apps through PipeWire. On the A52 it has replaced libcamera for desktop apps:
@@ -21,9 +21,10 @@ AI assistants wrote most of the code.
 | Qualcomm CAMSS | Earlier builds tested on the Pixel 4a and Galaxy A52 4G. See [phone results](#tested-on). |
 | Other raw camera receivers | Single-stream paths on sun6i-csi, imx7-csi, Unicam, rkcif, J721E, R-Car VIN and other CAMSS generations should work under [these conditions](docs/porting.md). Untested on hardware. |
 | Virtual drivers | Tested raw capture and restart with vimc, and raw video formats with vivid in QEMU. |
-| Image processing with Vulkan (demosaic, white balance, gamma, NV12, YUYV, BGRA) | Earlier builds tested on Adreno 618. The current shaders passed on Mesa lavapipe. |
+| Image processing with Vulkan (demosaic, white balance, gamma, NV12, YUYV, BGRA) | Works on Adreno 618: on the Galaxy A52, all five cameras ran without a lost frame at 13 to 48 ms per picture, depending on the clock of the GPU. Every raw layout passed on Mesa lavapipe. |
 | Exposure, white balance and focus control | Work, not judged in daylight yet |
 | Zoom, tap to focus, exposure and focus lock, manual exposure from apps | Work in Snapshot on the Galaxy A52 |
+| Metering modes, locked exposure and white balance, and word when the scene under a touch has changed | Work over D-Bus on the Galaxy A52 with Android's own exposure control |
 | Noise reduction | The GPU filter needs a noise measurement for the current readout. A scalar version cut temporal noise by 50–61% on five pairs of dark A52 frames. The shader passed on software Vulkan. Adreno speed and daylight detail remain unmeasured |
 | PipeWire cameras, several apps per camera, power-down when unused | Work on both phones |
 | D-Bus control of manual settings | Works on both phones |
