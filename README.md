@@ -21,7 +21,8 @@ the kernels tested here.
 
 With the camera drivers alone you get raw capture and pictures made by the GPU, with approximate colours and no
 noise reduction. The hardware noise filter and full-size photos through the image processors also need firmware
-from your own phone, and its tuning tables too, except for the main camera of the Galaxy A52. Merged photos, HDR, flash and Android's own exposure control need
+from your own phone, [files that parfocal makes](docs/processor-files.md), and the phone's tuning tables too,
+except for the main camera of the Galaxy A52. Merged photos, HDR, flash and Android's own exposure control need
 helper programs that are not published.
 
 AI assistants wrote most of the code.
