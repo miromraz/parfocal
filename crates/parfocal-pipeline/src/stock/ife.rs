@@ -1,7 +1,7 @@
 //! All settings of the image processor (IFE) for one frame.
 
 use super::{
-    block::Block,
+    block::{Block, Driver, Kind},
     bps::{shading_gain, Grid},
     colour::{colour_matrix, gamma15},
     maths::{blend, blend_rows, pair_of, require},
@@ -14,10 +14,8 @@ const COLOURS: usize = 4;
 /// Points of a linearization curve: eight inputs, then nine outputs.
 pub(super) const CURVE: usize = 17;
 
-pub const LENS_SHADING: u16 = 0x8004;
-
 /// All blocks but crop and focus windows. `alone`: there is no second processor behind this one.
-pub fn ife(tree: &Tree, shot: &Shot, alone: bool, readout: (u32, u32)) -> Result<Vec<Vec<u8>>> {
+pub fn ife(tree: &Tree, shot: &Shot, alone: bool, readout: (u32, u32), driver: Driver) -> Result<Vec<Vec<u8>>> {
     let ife = tree.get("ife")?;
     let gain = f64::from(shot.gain as f32);
     let cct = shot.temperature_k;
@@ -29,7 +27,7 @@ pub fn ife(tree: &Tree, shot: &Shot, alone: bool, readout: (u32, u32)) -> Result
             Some(words) => words.to_vec(),
             None => global_tone(&by_contrast(gtm, shot.contrast, "lux", shot.lux)?)?,
         };
-        blocks.push(Block::new(0x8009).longs(words).finish(520));
+        blocks.push(Block::new(Kind::GlobalTone).longs(words).finish(520));
     }
 
     let levels = ife.get("bls")?;
@@ -39,7 +37,7 @@ pub fn ife(tree: &Tree, shot: &Shot, alone: bool, readout: (u32, u32)) -> Result
 
     if let Some((grid, gains)) = lens_shading(ife, shot.lux, cct, readout)? {
         let place = [grid.part, grid.start].concat().into_iter().map(|v| v as u16);
-        let block = Block::new(LENS_SHADING).words(place).words([grid.level as u16, 0, 0, 0]);
+        let block = Block::new(Kind::LensShading).words(place).words([grid.level as u16, 0, 0, 0]);
         blocks.push(block.words(gains.into_iter().map(|v| shading_gain(v) as u16)).finish(1792));
     }
 
@@ -65,7 +63,7 @@ pub fn ife(tree: &Tree, shot: &Shot, alone: bool, readout: (u32, u32)) -> Result
 
     // The hardware counts green, blue, red. Its white balance has 7 bits after the point.
     let balance = [1, 2, 0].map(|c| rounded(f64::from(shot.white_balance[c] as f32 * 128.0), 4095) as u16 * 8);
-    blocks.push(Block::new(1).words(balance).finish(32));
+    blocks.push(Block::new(Kind::Wb(driver)).words(balance).finish(32));
 
     let mut matrix = [128, 0, 0, 0, 128, 0, 0, 0, 128];
     let gamma: [Vec<u16>; 3];
@@ -86,14 +84,14 @@ pub fn ife(tree: &Tree, shot: &Shot, alone: bool, readout: (u32, u32)) -> Result
     }
     // Column by column, inputs and outputs in the hardware's order.
     let coefficients = [1, 2, 0].into_iter().flat_map(|column| [1, 2, 0].map(|row| matrix[3 * row + column]));
-    blocks.push(Block::new(3).words(coefficients.map(|c| c as u16 & 0xfff)).finish(40));
+    blocks.push(Block::new(Kind::Ccm(driver)).words(coefficients.map(|c| c as u16 & 0xfff)).finish(40));
     let mut steps = vec![];
     for (from, to) in gamma.iter().flat_map(|curve| curve.iter().zip(&curve[1..])) {
         let (from, step) = (i32::from(*from), i32::from(*to) - i32::from(*from));
         require(from <= 1023 && (-512..=511).contains(&step), "tone curve")?;
         steps.push(from as u32 | ((step as u32 & 0x3ff) << 10));
     }
-    blocks.push(Block::new(9).longs(steps).finish(776));
+    blocks.push(Block::new(Kind::Gamma(driver)).longs(steps).finish(776));
     Ok(blocks)
 }
 
@@ -155,7 +153,7 @@ fn black_level(region: &[f64]) -> Result<(u16, Vec<u8>)> {
     let (offset, scale) = black_offset(level);
     let limit = |v: f64| (v as i64).min(16383) as u16;
     let thresholds = [red, green_blue, blue, green_red].map(limit);
-    Ok((offset, Block::new(0x8002).words([offset, 0]).longs([scale]).words(thresholds).finish(32)))
+    Ok((offset, Block::new(Kind::BlackLevel).words([offset, 0]).longs([scale]).words(thresholds).finish(32)))
 }
 
 /// Brightness ratios for 64 fixed levels, then the slopes between them.
@@ -234,7 +232,7 @@ fn linearize(curves: &[f64]) -> Vec<u8> {
         bases.extend(base.iter().map(|v| rounded(*v, 16383) as u16));
     }
     let slopes = slopes.iter().map(|s: &f32| rounded((s * 2048.0).into(), 16383) as u32);
-    Block::new(0x8003).words(knees).words(bases).longs(slopes).finish(288)
+    Block::new(Kind::Linearization).words(knees).words(bases).longs(slopes).finish(288)
 }
 
 /// Digital gain, more of it for colours whose curve starts higher.
@@ -245,7 +243,7 @@ fn stretch(digital_gain: f32, curves: &[f64], black: u16) -> Vec<u8> {
     let highest = gains.into_iter().fold(0.0, f32::max);
     let limited = |gain: f32| if highest > LIMIT { gain * (LIMIT / highest) } else { gain };
     let gains = gains.map(|gain| rounded((limited(gain) * 1024.0).into(), 32767) as u16);
-    Block::new(0x8006).words(gains).words([black.min(4095)]).finish(24)
+    Block::new(Kind::Demux).words(gains).words([black.min(4095)]).finish(24)
 }
 
 fn broken_pixels(rows: &Tree, gain: f64, white_balance: [f64; 3], black: u16) -> Result<Vec<u8>> {
@@ -263,7 +261,7 @@ fn broken_pixels(rows: &Tree, gain: f64, white_balance: [f64; 3], black: u16) ->
     let ratio = |x: f32, y: f32| rounded((x / y * 4096.0).into(), 131_071).max(128) as u32;
     let switch = |v: f64| v.min(1.0) as u8;
     let word = |v: f64, high: i64| rounded(v, high) as u16;
-    Ok(Block::new(0x8007)
+    Ok(Block::new(Kind::BadPixels)
         .longs([ratio(r, g), ratio(b, g), ratio(g, r), ratio(g, b)])
         .words([black.min(4095), word(offset, 16383), word(single_offset, 16383), word(threshold, 8191)])
         .bytes([switch(hot_off), switch(cold_off), switch(same_colour)])
@@ -320,7 +318,7 @@ fn noise(region: &[f64], black: u16, readout: (u32, u32), radii: &[f64]) -> Resu
         let least = if i % 3 == 0 { 1.0 } else { 0.0 };
         region[72 + i].clamp(least, DISTANCE_LIMITS[i % 3]) as u8
     });
-    Ok(Block::new(0x8008)
+    Ok(Block::new(Kind::Noise)
         .words(levels[..64].iter().map(|v| *v as u16).chain(changes))
         .longs([corner as u32])
         .words(anchors[..4].iter().map(|v| *v as u16))
@@ -374,6 +372,6 @@ mod tests {
             tones: None,
             led: 0.0,
         };
-        super::ife(tree, &shot, input[9] == 1.0, (input[10] as u32, input[11] as u32))
+        super::ife(tree, &shot, input[9] == 1.0, (input[10] as u32, input[11] as u32), super::Driver::Sm7125)
     }
 }

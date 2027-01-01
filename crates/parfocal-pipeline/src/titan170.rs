@@ -6,8 +6,8 @@
 
 use crate::{
     stock::{
-        block::Block,
-        ife::{change_shading, ife, shading_mesh, LENS_SHADING},
+        block::{Block, Driver, Kind},
+        ife::{change_shading, ife, shading_mesh},
         temperature, Shot, Tree,
     },
     Error, FocusWindows, IspSettings, RawStatistics, Result, ShadingMesh, FOCUS_BLOCK,
@@ -122,6 +122,7 @@ impl Titan170 {
             return Ok(());
         }
         let shot = shot(settings);
+        let driver = Driver::from_whole(self.whole);
         let mut blocks = if self.whole {
             let filters = self.stock.as_ref().and_then(|stock| stock.tree.member("ife")?.member("focus"));
             let own = filters.map(|filters| focus(filters, windows.focus, self.readout)).transpose()?;
@@ -130,18 +131,15 @@ impl Titan170 {
             common(&windows, settings.focus, self.readout)
         };
         blocks.extend(match &self.stock {
-            Some(stock) => ife(&stock.tree, &shot, stock.alone, self.readout)?,
-            None => encode(settings),
+            Some(stock) => ife(&stock.tree, &shot, stock.alone, self.readout, driver)?,
+            None => encode(settings, driver),
         });
         // The manufacturer's tuning can have its own, which changes with the light.
-        let shaded = blocks.iter_mut().find(|block| block.starts_with(&LENS_SHADING.to_le_bytes()));
+        let shaded = blocks.iter_mut().find(|block| block.starts_with(&Kind::LensShading.number().to_le_bytes()));
         match (shaded, settings.shading_gains, settings.lens_shading) {
             (Some(block), Some(gains), _) => change_shading(block, gains),
             (None, _, Some(shading)) => blocks.push(mesh(shading, settings.daylight, self.readout, self.view)),
             _ => {}
-        }
-        if self.whole {
-            blocks.iter_mut().for_each(|block| renumber(block));
         }
         let changed: Vec<&Vec<u8>> = blocks.iter().filter(|b| !self.sent.contains(b)).collect();
         if !changed.is_empty() && self.settings.send(&container(&changed))? {
@@ -348,16 +346,18 @@ fn common(windows: &Windows, focus: Option<&FocusWindows>, readout: (u32, u32)) 
         _ => own(),
     };
     vec![
-        Block::new(0x800b).words(rect(windows.crop)).finish(16),
-        Block::new(0x800a).words(cells.into_iter().flatten()).longs(filter).finish(256),
+        Block::new(Kind::Crop).words(rect(windows.crop)).finish(16),
+        Block::new(Kind::FocusCells).words(cells.into_iter().flatten()).longs(filter).finish(256),
     ]
 }
 
-/// The number that the SM7150's driver has for a block, which has the same content.
-fn renumber(block: &mut [u8]) {
-    // The others count from 0x8000 in both drivers.
-    if block[1] == 0 {
-        block[1] = 0x81;
+impl Driver {
+    fn from_whole(whole: bool) -> Self {
+        if whole {
+            Self::Sm7150
+        } else {
+            Self::Sm7125
+        }
     }
 }
 
@@ -365,7 +365,7 @@ fn renumber(block: &mut [u8]) {
 fn chosen(focus: &FocusWindows, readout: (u32, u32)) -> Option<Vec<u8>> {
     let FocusWindows::Block(block) = focus else { return None };
     let word = |at: usize| u32::from(u16::from_le_bytes([block[at], block[at + 1]]));
-    let header = block[..8] == Block::new(0x800a).finish(FOCUS_BLOCK)[..8];
+    let header = block[..8] == Block::new(Kind::FocusWindow).finish(FOCUS_BLOCK)[..8];
     let [left, top, width, height] = [16, 18, 20, 22].map(word);
     let inside = left >= 152 && top >= 36 && left + width <= readout.0 - 24 && top + height <= readout.1 - 4;
     let small = (11..readout.0 / 2).contains(&width) && (7..readout.1 / 2).contains(&height);
@@ -383,7 +383,7 @@ fn focus(filters: &Tree, window: Rect, readout: (u32, u32)) -> Result<Vec<u8>> {
     let [top, height] = side(window.top, window.height, 36, readout.1, 4);
     let numbers = |name: &str| -> Result<Vec<f64>> { Ok(filters.get(name)?.numbers()?) };
     let input = numbers("input")?;
-    let mut block = Block::new(0x800a).longs([1, 0]).words([left, top, width, height]);
+    let mut block = Block::new(Kind::FocusWindow).longs([1, 0]).words([left, top, width, height]);
     // Which green, or the brightness of all colours. No tone curve.
     block = block.bytes([input.first() != Some(&1.0), false, false].map(u8::from)).bytes([0; 3]).words([0; 5]);
     let mut limits = vec![];
@@ -404,25 +404,26 @@ fn focus(filters: &Tree, window: Rect, readout: (u32, u32)) -> Result<Vec<u8>> {
 }
 
 /// Without the manufacturer's tuning. The hardware counts green, blue, red.
-fn encode(s: &IspSettings) -> Vec<Vec<u8>> {
+fn encode(s: &IspSettings, driver: Driver) -> Vec<Vec<u8>> {
     const GBR: [usize; 3] = [1, 2, 0];
     let black = (s.black_level.iter().sum::<f32>() / 4.0).clamp(0.0, 0.5);
     let scale = (2048.0 / (1.0 - black)).round() as u32;
-    let mut blocks = vec![Block::new(0x8002).words([(black * WHITE).round() as u16, 0]).longs([scale]).finish(32)];
+    let mut blocks =
+        vec![Block::new(Kind::BlackLevel).words([(black * WHITE).round() as u16, 0]).longs([scale]).finish(32)];
 
     // A gain below 1 would turn clipped highlights pink.
     let least = s.white_balance.into_iter().fold(1.0, f32::min).max(0.01);
     let gain = |c: usize| (s.white_balance[c] / least * s.digital_gain * 1024.0).round().clamp(0.0, 32763.0);
-    blocks.push(Block::new(1).words(GBR.map(|c| gain(c) as u16)).finish(32));
+    blocks.push(Block::new(Kind::Wb(driver)).words(GBR.map(|c| gain(c) as u16)).finish(32));
 
     let coefficients = GBR.into_iter().flat_map(|column| {
         GBR.map(|row| (s.colour_matrix[row][column] * 128.0).round().clamp(-2048.0, 2047.0) as i16 as u16 & 0xfff)
     });
-    blocks.push(Block::new(3).words(coefficients).finish(40));
+    blocks.push(Block::new(Kind::Ccm(driver)).words(coefficients).finish(40));
 
     let knot = |i: u32| (srgb(i as f32 / 64.0) * 1023.0).round() as u32;
     let curve = (0..64).map(|i| knot(i) | ((knot(i + 1) - knot(i)) << 10));
-    blocks.push(Block::new(9).longs(curve.clone().chain(curve.clone()).chain(curve)).finish(776));
+    blocks.push(Block::new(Kind::Gamma(driver)).longs(curve.clone().chain(curve.clone()).chain(curve)).finish(776));
     blocks
 }
 
@@ -464,7 +465,7 @@ fn mesh(shading: &LensShading, daylight: Option<(&LensShading, f32)>, readout: (
         })
     });
     let geometry = [part_x, part_y, offset_x, offset_y].map(|v| v as u16);
-    Block::new(LENS_SHADING).words(geometry).words([FACTOR as u16, 0, 0, 0]).words(gains).finish(1792)
+    Block::new(Kind::LensShading).words(geometry).words([FACTOR as u16, 0, 0, 0]).words(gains).finish(1792)
 }
 
 /// `None` when the data is not what the driver's header describes.
@@ -481,12 +482,11 @@ fn decode(data: &[u8], sequence: u32, area: Rect, whole: bool) -> Option<FrameSt
             return None;
         }
         let (block, after) = rest.split_at_checked(size)?;
-        match (word(block, 0)?, whole) {
-            // The SM7150's 0x8001 counts saturated pixels, too.
-            (0x8001, false) | (0x8007, true) => light = Some(grid(block, area)?),
-            (0x8006, false) => sharpness = contrast(block)?,
-            (0x8006, true) => sharpness = window_contrast(block)?,
-            _ => {}
+        let kind = word(block, 0)?;
+        if kind == Kind::LightStats(Driver::from_whole(whole)).number() {
+            light = Some(grid(block, area)?);
+        } else if kind == Kind::FocusStats.number() {
+            sharpness = if whole { window_contrast(block)? } else { contrast(block)? };
         }
         rest = after;
     }
@@ -598,7 +598,7 @@ mod tests {
     }
 
     fn blocks(s: &IspSettings) -> Vec<Vec<u8>> {
-        [common(&windows(s, WIDE, HD), s.focus, WIDE), encode(s)].concat()
+        [common(&windows(s, WIDE, HD), s.focus, WIDE), encode(s, Driver::Sm7125)].concat()
     }
 
     fn words(block: &[u8], from: usize, count: usize) -> Vec<u16> {
@@ -637,6 +637,18 @@ mod tests {
         assert!(all.iter().all(|b| word(b, 0) != Some(0x8004)));
         let data = container(&all.iter().collect::<Vec<_>>());
         assert_eq!((long(&data, 0), long(&data, 4)), (Some(1), Some(data.len() as u32 - 8)));
+    }
+
+    #[test]
+    fn both_drivers_take_the_same_payload() {
+        let s = settings(rect(0, 0, 2016, 1136));
+        let a = encode(&s, Driver::Sm7125);
+        let p = encode(&s, Driver::Sm7150);
+        assert_eq!(a[0], p[0]);
+        for (i, id) in [(1, 0x8101), (2, 0x8103), (3, 0x8109)] {
+            assert_eq!(word(&p[i], 0), Some(id));
+            assert_eq!(a[i][2..], p[i][2..]);
+        }
     }
 
     #[test]
@@ -729,7 +741,7 @@ mod tests {
     #[test]
     fn a_service_places_the_focus_window_inside_the_readout() {
         let block = |words: [u16; 4]| {
-            let block = Block::new(0x800a).longs([0xbaf, 0]).words(words).finish(FOCUS_BLOCK);
+            let block = Block::new(Kind::FocusWindow).longs([0xbaf, 0]).words(words).finish(FOCUS_BLOCK);
             FocusWindows::Block(block.try_into().unwrap())
         };
         let taken = |words| chosen(&block(words), (2016, 1136)).is_some();
@@ -741,13 +753,17 @@ mod tests {
     }
 
     fn statistics(cells: [([u32; 4], [u16; 4]); 4]) -> Vec<u8> {
-        let mut light = Block::new(0x8001).longs([0, 0]).words([0, 0, 2, 2, 4, 4]);
+        let mut light = Block::new(Kind::LightStats(Driver::Sm7125)).longs([0, 0]).words([0, 0, 2, 2, 4, 4]);
         light = light.words([0; 10]);
         for (sums, counts) in cells {
             light = light.longs(sums).words(counts).words([0; 12]);
         }
-        let focus = Block::new(0x8006).longs([1, 0]).longs([1000, 4 << 7, 250, 0, 0, 0, 0, 0]);
-        container(&[&Block::new(0x8004).finish(16), &light.finish(48 + 4 * 48), &focus.finish(48)])
+        let focus = Block::new(Kind::FocusStats).longs([1, 0]).longs([1000, 4 << 7, 250, 0, 0, 0, 0, 0]);
+        container(&[
+            &[0x0002_8004u32, 16, 0, 0].map(u32::to_le_bytes).concat(),
+            &light.finish(48 + 4 * 48),
+            &focus.finish(48),
+        ])
     }
 
     /// The rules of `camss_params_baf` in the driver of the SM7150.
@@ -783,7 +799,7 @@ mod tests {
         let mut data = statistics([([16383, 8192, 4 * 4096, 4 * 4096], [4; 4]); 4]);
         data[24..26].copy_from_slice(&0x8007u16.to_le_bytes());
         let sharpness = [1000, 0, 100, 0, 3000, 0, 300, 0];
-        let focus = Block::new(0x8006).longs([0; 10]).longs(sharpness).finish(80);
+        let focus = Block::new(Kind::FocusStats).longs([0; 10]).longs(sharpness).finish(80);
         data.truncate(24 + 48 + 4 * 48);
         data.extend(focus);
         let size = data.len() as u32 - 8;

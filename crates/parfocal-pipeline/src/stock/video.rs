@@ -251,6 +251,7 @@ pub(super) fn bytes(numbers: &[u32]) -> Vec<u8> {
 mod tests {
     use super::{
         super::{
+            block::Driver,
             ife::ife,
             motion::IDENTITY,
             recorded::{check, stock},
@@ -292,8 +293,8 @@ mod tests {
                 let mut stream = Video::new(tree.clone(), (1920, 1088), PASSES, 30).unwrap();
                 let settings = [
                     stream.controls(1, &light, None).map(drop),
-                    ife(&tree, &light, false, (2000, 1128)).map(drop),
-                    ife(&tree, &light, true, (2000, 1128)).map(drop),
+                    ife(&tree, &light, false, (2000, 1128), Driver::Sm7125).map(drop),
+                    ife(&tree, &light, true, (2000, 1128), Driver::Sm7125).map(drop),
                 ];
                 for (made, by) in settings.into_iter().zip(["ipe", "ife", "ife alone"]) {
                     if let Err(why) = made {

@@ -1,10 +1,61 @@
+#[derive(Clone, Copy)]
+pub enum Driver {
+    Sm7125,
+    Sm7150,
+}
+
+pub enum Kind {
+    Wb(Driver),
+    Ccm(Driver),
+    Gamma(Driver),
+    BlackLevel,
+    Linearization,
+    LensShading,
+    Demux,
+    BadPixels,
+    Noise,
+    GlobalTone,
+    FocusCells,
+    FocusWindow,
+    Crop,
+    LightStats(Driver),
+    FocusStats,
+}
+
+impl Kind {
+    // qcom-camss-config.h (SM7125) and camss-vfe-config.h (SM7150).
+    pub fn number(self) -> u16 {
+        use Driver::*;
+        match self {
+            Self::Wb(Sm7125) => 1,
+            Self::Wb(Sm7150) => 0x8101,
+            Self::Ccm(Sm7125) => 3,
+            Self::Ccm(Sm7150) => 0x8103,
+            Self::Gamma(Sm7125) => 9,
+            Self::Gamma(Sm7150) => 0x8109,
+            Self::BlackLevel => 0x8002,
+            Self::Linearization => 0x8003,
+            Self::LensShading => 0x8004,
+            Self::Demux => 0x8006,
+            Self::BadPixels => 0x8007,
+            Self::Noise => 0x8008,
+            Self::GlobalTone => 0x8009,
+            Self::FocusCells | Self::FocusWindow => 0x800a,
+            Self::Crop => 0x800b,
+            Self::LightStats(Sm7125) => 0x8001,
+            Self::LightStats(Sm7150) => 0x8007,
+            Self::FocusStats => 0x8006,
+        }
+    }
+}
+
 /// Header: `u16` kind, `u16` flags, `u32` size.
 pub struct Block(Vec<u8>);
 
 impl Block {
-    pub fn new(kind: u16) -> Self {
+    pub fn new(kind: Kind) -> Self {
         const ENABLE: u16 = 2;
-        Self(vec![]).words([kind, ENABLE, 0, 0])
+        Self(vec![]).words([kind.number(), ENABLE, 0, 0])
     }
 
     pub fn bytes(mut self, values: impl IntoIterator<Item = u8>) -> Self {
