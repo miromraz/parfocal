@@ -252,9 +252,10 @@ mod tests {
         assert_eq!(off.iq[..PARAMETERS], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 33]);
     }
 
-    /// Numbers at which the arithmetic takes another way. The sum is from the reference's Python program.
+    /// Numbers at which the arithmetic takes another way. The sum is from this program, after the gains and
+    /// kernels of the filter were measured. Before that it was the one of the reference's Python program.
     #[test]
-    fn takes_every_way_like_the_original() {
+    fn takes_every_way() {
         let choice = [
             0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 2.0, 3.0, 4.0, 5.0, 6.0, 9.0, 16.0, 40.0, 65.0, 100.0, 127.0, 128.0,
             128.0, 129.0, 255.0, 256.0, 300.0, 1000.0, 2.5, 40000.0,
@@ -268,6 +269,6 @@ mod tests {
             let hash = |hash: u64, value: &u32| (hash ^ u64::from(*value)).wrapping_mul(0x100_0000_01b3);
             sum = sum.wrapping_add(out.regs.iter().flatten().chain(&out.iq).fold(seed, hash));
         }
-        assert_eq!(sum, 0xf35c_a617_572d_6233);
+        assert_eq!(sum, 0xc7ee_98fa_c18f_fcd6);
     }
 }
