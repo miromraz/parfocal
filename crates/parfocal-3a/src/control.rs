@@ -116,7 +116,7 @@ pub struct ControlLoop {
     whole: bool,
     view: u32,
     steady: u32,
-    /// For how many more decisions a touch counts as changed.
+    /// For how many more decisions a touch counts as changed, see CHANGED_NS.
     changed: u32,
     every: u32,
     measured: u32,
@@ -153,6 +153,7 @@ impl ControlLoop {
     /// frame after the write, 97 % of the move in the second.
     const LENS_DELAY: u32 = 2;
     const WRITE_NS: f64 = 1e6;
+    const CHANGED_NS: f64 = 0.5e9;
     const HIGHEST_GAIN: f32 = 256.0;
 
     /// Meter only ISP gain and white balance. One whole frame is the exposure unit.
@@ -341,7 +342,10 @@ impl ControlLoop {
         } else {
             self.white = None;
         }
-        self.changed = if decision.touch == Touch::Changed { 15 } else { self.changed.saturating_sub(1) };
+        self.changed = match decision.touch {
+            Touch::Changed => (Self::CHANGED_NS / self.frame_ns(decision.sequence)).ceil() as u32,
+            _ => self.changed.saturating_sub(1),
+        };
         self.white_balance.gains = Some(decision.white_balance);
         self.whole = true;
         self.steady = if decision.settled { self.steady.saturating_add(1) } else { 0 };
@@ -1383,20 +1387,18 @@ mod tests {
 
     #[test]
     fn a_change_under_a_touch_stays_visible_for_a_while() {
-        let mut control = ControlLoop::new(RANGE, Some(&tuning(2, 2)), FRAME_NS, None).unwrap();
-        for (sequence, touch, seen) in [
-            (1, Touch::Done, Touch::Done),
-            (2, Touch::Changed, Touch::Changed),
-            (3, Touch::Done, Touch::Changed),
-            (17, Touch::None, Touch::None),
-        ] {
-            control.follow(Decision { touch, ..decision(sequence, 1500) });
-            assert_eq!(control.touch(), seen, "{sequence}");
+        for (frame_lines, frames) in [(5000, 15), (14_760, 5)] {
+            let mut control = ControlLoop::new(RANGE, Some(&tuning(2, 2)), FRAME_NS, None).unwrap();
+            let mut seen = |sequence, touch| {
+                control.follow(Decision { touch, frame_lines, ..decision(sequence, 1500) });
+                control.touch()
+            };
+            assert_eq!(seen(1, Touch::Done), Touch::Done);
+            assert_eq!(seen(2, Touch::Changed), Touch::Changed);
+            assert_eq!(seen(3, Touch::None), Touch::None);
+            let held = (4..60).take_while(|n| seen(*n, Touch::Done) == Touch::Changed).count();
+            assert_eq!(held, frames - 2, "{frame_lines}");
         }
-        for sequence in 18..40 {
-            control.follow(Decision { touch: Touch::Done, ..decision(sequence, 1500) });
-        }
-        assert_eq!(control.touch(), Touch::Done);
     }
 
     #[test]
