@@ -1887,6 +1887,8 @@ pub(crate) mod tests {
         let path = dir.join("test.toml");
         fs::write(dir.join("test.tree"), b"d\0\0\0\0").unwrap();
         fs::write(dir.join("test-videohdr.tree"), b"d\x01").unwrap();
+        fs::write(dir.join("test-video60.tree"), b"n").unwrap();
+        fs::write(dir.join("test-video4k.tree"), b"d\0\0\0\0trailing").unwrap();
         fs::File::create(dir.join("test-photo.tree")).unwrap().set_len(4 * 1024 * 1024 + 1).unwrap();
         fs::create_dir(dir.join("test-video.tree")).unwrap();
         let mut warnings = Vec::new();
@@ -1894,8 +1896,9 @@ pub(crate) mod tests {
         fs::remove_dir_all(dir).unwrap();
         assert!(stock.pictures.is_some() && stock.slow.is_none());
         assert!(stock.hdr.is_none() && stock.photos.is_none() && stock.video.is_none());
-        assert_eq!(warnings.len(), 3);
-        for what in ["video", "videohdr", "photo"] {
+        assert!(stock.fast.is_none() && stock.uhd.is_none());
+        assert_eq!(warnings.len(), 5);
+        for what in ["video", "video60", "video4k", "videohdr", "photo"] {
             assert!(warnings.iter().any(|w| w.contains(&format!("test-{what}.tree: "))));
         }
     }

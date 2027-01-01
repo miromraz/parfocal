@@ -15,7 +15,11 @@ pub enum Tree {
 
 impl Tree {
     pub fn parse(mut data: &[u8]) -> Result<Self> {
-        Self::node(&mut data, 0)
+        let tree = Self::node(&mut data, 0)?;
+        if !data.is_empty() {
+            return Err(Refused("extra bytes after the tuning tree".into()));
+        }
+        Ok(tree)
     }
 
     fn node(data: &mut &[u8], depth: u32) -> Result<Self> {
