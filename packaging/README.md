@@ -224,8 +224,9 @@ at once. Send new ones for as long as the series goes on.
 The control service first looks at the scene in the light of the LED as a torch, and the lens
 searches in it. That takes about two seconds. Then comes the main flash for one frame, which is the photo.
 It never has several frames, and with `Full` it is a normal photo that was enlarged.
-The fact `Flash` says whether the photo was lit. Without an LED that parfocal may use, a control
-service that can plan it, or with an exposure that somebody has set, it is an ordinary photo.
+The fact `Flash` says whether the photo was lit. Without an LED that parfocal may
+use, or without a control service that can plan it, it is an ordinary photo. With an exposure time set by hand,
+`auto` counts as `off`.
 The camera's property `Flash` (b) says whether the LED is there. After a failure and after ten
 seconds the LED goes off, and the photo is an ordinary one. The main flash also has a time limit in the driver,
 at most 1.28 seconds. If parfocald gets killed while the LED is a torch, it
