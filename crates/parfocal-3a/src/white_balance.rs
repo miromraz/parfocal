@@ -85,6 +85,25 @@ impl AutoWhiteBalance for GreyWorld {
     }
 }
 
+/// Android leaves the light of lamps a little warm.
+#[derive(Clone, Copy)]
+pub(crate) struct Warmth {
+    pub amount: f32,
+    pub response: [f32; 2],
+}
+
+impl Warmth {
+    /// Stops of blue for a stop of red.
+    const BLUE: f32 = -0.7;
+
+    /// From the gains that make grey things grey.
+    pub fn keep(&self, [red, green, blue]: [f32; 3]) -> [f32; 3] {
+        let warmer = (blue * self.response[1] / (red * self.response[0])).log2().max(0.0);
+        let stops = self.amount * warmer;
+        [red * stops.exp2(), green, blue * (Self::BLUE * stops).exp2()]
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct LightLine {
     gains: [[f32; 2]; 2],
@@ -156,6 +175,18 @@ mod tests {
         // All clipped: no answer.
         let white = FrameStats { cells: Cells { columns: 1, rgb: vec![[1.0; 3]; 9] }, ..stats([0.9; 3]) };
         assert_eq!(GreyWorld { response: Some([1.0; 2]), ..Default::default() }.update(&white).gains, [1.0; 3]);
+    }
+
+    #[test]
+    fn only_warm_light_stays_warm() {
+        let warmth = Warmth { amount: 0.2, response: [0.8, 1.0] };
+        for daylight in [[2.0, 1.0, 1.6], [2.4, 1.0, 1.5]] {
+            assert_eq!(warmth.keep(daylight), daylight);
+        }
+        // Two stops warmer than daylight.
+        let [red, green, blue] = warmth.keep([1.25, 1.0, 4.0]);
+        assert!((red / 1.25 - 0.4f32.exp2()).abs() < 1e-4 && (blue / 4.0 - (-0.28f32).exp2()).abs() < 1e-4);
+        assert_eq!(green, 1.0);
     }
 
     #[test]
