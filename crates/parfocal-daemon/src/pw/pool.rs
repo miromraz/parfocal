@@ -182,7 +182,7 @@ impl Pool {
                 self.suspending = true;
             }
             if !self.suspending && self.last_frame.elapsed() > Duration::from_millis(50) {
-                stream.trigger_process().map_err(io::Error::other)?;
+                trigger(stream)?;
                 self.cycle += 1;
                 self.last_frame = Instant::now();
             }
@@ -244,8 +244,17 @@ impl Pool {
         self.cycle += 1;
         self.last_frame = Instant::now();
         slot.sent = Some(self.cycle);
-        stream.trigger_process().map_err(io::Error::other)?;
+        trigger(stream)?;
         Ok(true)
+    }
+}
+
+/// The server can stop the node before it says so. If nothing starts it again, the pool's own timeout applies.
+fn trigger(stream: &Stream) -> io::Result<()> {
+    // SAFETY: the stream is live.
+    match unsafe { pipewire::sys::pw_stream_trigger_process(stream.as_raw_ptr()) } {
+        res if res < 0 && res != -libc::EIO => Err(io::Error::from_raw_os_error(-res)),
+        _ => Ok(()),
     }
 }
 
