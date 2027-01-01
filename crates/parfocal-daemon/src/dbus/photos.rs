@@ -231,7 +231,7 @@ mod tests {
         let (last, c) = request();
         let finish = |reply: crate::Reply, timestamp_ns| {
             let (fd, mut peer) = UnixStream::pair().unwrap();
-            peer.set_nonblocking(true).unwrap();
+            peer.set_read_timeout(Some(std::time::Duration::from_secs(1))).unwrap();
             reply(Ok(Photo {
                 picture: fd.into(),
                 timestamp_ns,
@@ -248,17 +248,21 @@ mod tests {
                 faces: vec![],
                 flash: false,
             }));
-            assert_eq!(peer.read(&mut [0]).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+            std::io::Write::write_all(&mut peer, &[timestamp_ns as u8]).unwrap();
             peer
         };
-        let mut third = finish(last, 3);
+        let third = finish(last, 3);
         middle(Err(io::ErrorKind::TimedOut.into()));
-        let mut first = finish(first, 1);
+        let first = finish(first, 1);
         assert!(matches!(block_on(b), Err(fdo::Error::Failed(_))));
-        assert_eq!(block_on(c).unwrap().1["Timestamp"], Value::I64(3));
-        assert_eq!(third.read(&mut [0]).unwrap(), 0);
-        assert_eq!(block_on(a).unwrap().1["Timestamp"], Value::I64(1));
-        assert_eq!(first.read(&mut [0]).unwrap(), 0);
+        for (answer, mut peer, expected) in [(c, third, 3), (a, first, 1)] {
+            let (fd, facts) = block_on(answer).unwrap();
+            assert_eq!(facts["Timestamp"], Value::I64(expected));
+            let mut byte = [0];
+            UnixStream::from(OwnedFd::try_from(fd).unwrap()).read_exact(&mut byte).unwrap();
+            assert_eq!(byte, [expected as u8]);
+            assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+        }
     }
 
     #[test]
