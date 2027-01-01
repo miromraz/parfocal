@@ -469,6 +469,11 @@ fn mesh(shading: &LensShading, daylight: Option<(&LensShading, f32)>, readout: (
     Block::new(Kind::LensShading).words(geometry).words([FACTOR as u16, 0, 0, 0]).words(gains).finish(1792)
 }
 
+/// What our own control gets from the driver's statistics of the whole readout, for replays.
+pub fn light_statistics(data: &[u8], sequence: u32, readout: (u32, u32)) -> Option<FrameStats> {
+    decode(data, sequence, Rect { left: 0, top: 0, width: readout.0, height: readout.1 }, false)
+}
+
 /// `None` when the data is not what the driver's header describes.
 fn decode(data: &[u8], sequence: u32, area: Rect, whole: bool) -> Option<FrameStats> {
     let (header, data) = data.split_at_checked(8)?;
