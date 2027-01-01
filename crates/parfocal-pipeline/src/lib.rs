@@ -8,6 +8,7 @@ mod helper;
 mod ipe;
 mod phase;
 mod photo;
+mod programs;
 mod raws;
 mod stock;
 mod titan170;
@@ -19,6 +20,7 @@ use std::{fmt, os::fd::BorrowedFd};
 
 pub use camss::{CaptureBackend, CaptureDevice};
 pub use ipe::WHOLE_WIDTH;
+pub use programs::programs;
 pub use stock::{ShadingMesh, Tree};
 pub use titan170::light_statistics;
 
