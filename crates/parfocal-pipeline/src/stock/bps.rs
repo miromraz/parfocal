@@ -34,6 +34,8 @@ const GIC_SCALE_BLOCK: u32 = 1 << 14;
 const GIC_RADIUS_BLOCK: u32 = 1 << 15;
 /// In `MODULES_OFF`: the noise filter that is part of the green balance.
 const GIC_NOISE: u32 = 1 << 14;
+/// In `MODULES_OFF`: the curves against the sensor's own and for the contrast.
+const CURVES: u32 = (1 << 5) | (1 << 9);
 
 const WHITE: f64 = 16383.0;
 /// Points of the lens shading in each direction, in the tuning and in the hardware.
@@ -122,8 +124,12 @@ pub(super) fn bps_of(tree: &Tree, shot: &Shot, exposures: f64) -> Result<Control
         | if scale.is_some() { GIC_SCALE_BLOCK } else { 0 }
         | if radius.is_some() { GIC_RADIUS_BLOCK } else { 0 };
 
-    let off_by_gain = noise_on.map(|[on]| (MODULES_OFF, longs([if on as i64 == 0 { GIC_NOISE } else { 0 }])));
-    let mut controls: Controls = off_by_gain.into_iter().collect();
+    let quiet = noise_on.is_some_and(|[on]| on as i64 == 0);
+    let stopped = off & CURVES | if quiet { GIC_NOISE } else { 0 };
+    let mut controls: Controls = Vec::new();
+    if noise_on.is_some() || stopped != 0 {
+        controls.push((MODULES_OFF, longs([stopped])));
+    }
     controls.extend([
         (WB, white_balance(shot)?),
         (DEMUX, stretch(digital_gain as f32, &curves, &numbers(tree, "reserve")?, black)?),
@@ -258,7 +264,7 @@ fn gamma(knots: &[f64; 3 * 65]) -> Vec<u8> {
 
 /// The distance of the points is a multiple of a power of two, so they reach beyond the picture.
 /// All distances are in pixels of one colour, half as many as the sensor has.
-pub(super) struct Grid {
+pub(crate) struct Grid {
     size: [i64; 2],
     /// The distance of the points is `part << level`.
     pub part: [i64; 2],
