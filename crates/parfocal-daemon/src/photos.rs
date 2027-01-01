@@ -164,6 +164,7 @@ pub(crate) struct Photos {
 }
 
 pub(crate) struct Taken<'a> {
+    pub recording: bool,
     pub tuning: Option<&'a Tuning>,
     pub line_ns: f64,
     pub shown: Rect,
@@ -394,7 +395,7 @@ impl Photos {
         let lent = self.lent.len();
         let room = buffers.len().saturating_sub(CAPTURING + lent + away);
         if let Some(wanted) = self.wanted.take() {
-            self.begin(wanted, control, expose);
+            self.begin(wanted, taken.recording, control, expose);
         }
         let short = |s: &mut Series| s.wanted.is_some() && s.frames.len() + s.missing.len() > room + lent;
         if let Some(series) = self.series.take_if(short) {
@@ -560,6 +561,7 @@ impl Photos {
     fn begin(
         &mut self,
         wanted: Wanted,
+        recording: bool,
         control: &mut ControlLoop,
         expose: impl FnOnce(&[f32]) -> io::Result<Vec<Decision>>,
     ) {
@@ -581,7 +583,10 @@ impl Photos {
             }
         }
         let mut exposures = vec![];
-        if !stops.is_empty() {
+        // The stream hides frames with a photo's exposure. A recording needs them all.
+        if recording && !stops.is_empty() {
+            chosen = plan(Wish::Plain);
+        } else if !stops.is_empty() {
             match expose(&stops) {
                 Ok(found) => exposures = found,
                 Err(e) => {
@@ -596,7 +601,7 @@ impl Photos {
             all if exposures.is_empty() => all.iter().map(|_| None).collect(),
             all => all.into_iter().map(number).collect(),
         };
-        if let Some(long) = control.long() {
+        if let Some(long) = control.long().filter(|_| !recording) {
             (exposures, missing) = (vec![long], [Some(0)].into());
         }
         let mut series = Series {

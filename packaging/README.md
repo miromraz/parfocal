@@ -201,6 +201,9 @@ what photos are made of, if the tuning is there and the phone can do it:
 
 `Kind` says what the photo became: `single`, `merged`, `hdr` or `night`, and
 `Frames` from how many frames. An app that sets the exposure gets one frame.
+At recording sizes ordinary photos keep the exposure of the stream, so the
+video loses no frames to exposure bracketing. An HDR plan then falls back
+to `plain`. Check `Kind` and `Frames` on each reply.
 
 `LightIndex` (d) is that of the camera. `Contrast` (d) is how many times longer Android would expose the shadows than the
 highlights in this light, and `WideRange` (b) whether the scene has more range than one

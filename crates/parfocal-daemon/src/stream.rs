@@ -1484,7 +1484,7 @@ impl<C: HardwareIspBackend, I: SoftIsp<Error = io::Error> + Send + 'static> Runn
             self.photos.look(session.as_ref().map_or_else(own, |s| service(s.decision())));
         }
         let shading = session.as_ref().and_then(Session::photo_shading);
-        let taken = Taken { tuning, line_ns, shown, shading };
+        let taken = Taken { tuning, line_ns, shown, shading, recording: records(self.mode) };
         self.photos.advance(capture, &mut started.control, taken, |stops| {
             let session = session.as_mut().ok_or_else(|| io::Error::other("no control service"))?;
             session.series(stops)
