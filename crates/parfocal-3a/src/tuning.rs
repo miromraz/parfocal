@@ -29,6 +29,11 @@ pub struct Tuning {
     /// all of the picture, and from the second one only what is not too dark.
     pub shading_light: Option<(f32, f32)>,
     pub exposure: Option<ExposurePlan>,
+    /// Instead of `exposure` for videos.
+    pub video_exposure: Option<ExposurePlan>,
+    /// How strongly the sensor sees red and blue against green, compared with the Samsung GW1P.
+    /// With this, white balance looks for the colours of usual lights. Without it, it makes the mean grey.
+    pub colour_response: Option<[f32; 2]>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -36,8 +41,14 @@ pub struct Tuning {
 pub struct ExposurePlan {
     /// Gain and microseconds, from bright to dark. In between only the value that differs changes.
     pub steps: Vec<(f32, f32)>,
+    /// Above this gain, the picture stays dark.
+    pub most_gain: Option<f32>,
     /// Mean brightness from 0 to 1 between two values of [`light_index`].
     pub brightness: Vec<(f32, f32, f32)>,
+    /// Factor for the brightness by how many stops the brightest parts are above the middle of the picture.
+    /// Without it, the whole picture counts evenly.
+    #[serde(default)]
+    pub contrast: Vec<(f32, f32)>,
 }
 
 /// Qualcomm's measure of the light. It is higher in the dark, by 23.4 for half the light.
@@ -260,14 +271,23 @@ impl Tuning {
                 }
             }
         }
-        if let Some(e) = &t.exposure {
+        if t.colour_response.iter().flatten().any(|c| !(0.25..=4.0).contains(c)) {
+            return fail("colour_response needs factors around 1");
+        }
+        for e in t.exposure.iter().chain(&t.video_exposure) {
             let steps = e.steps.iter().all(|(gain, us)| gain.is_finite() && us.is_finite() && *gain > 0.0 && *us > 0.0);
             if !steps || e.steps.is_empty() || !e.steps.is_sorted_by(|a, b| a.0 <= b.0 && a.1 <= b.1) {
                 return fail("exposure.steps have to rise");
             }
+            if e.most_gain.is_some_and(|g| !(1.0..=1000.0).contains(&g)) {
+                return fail("exposure.most_gain has to be at least 1");
+            }
             let ranges = e.brightness.iter().all(|(from, to, mean)| from <= to && *mean > 0.0 && *mean < 1.0);
             if !ranges || e.brightness.is_empty() || !e.brightness.is_sorted_by(|a, b| a.1 <= b.0) {
                 return fail("exposure.brightness needs ranges in order and values between 0 and 1");
+            }
+            if !e.contrast.is_sorted_by(|a, b| a.0 < b.0) || e.contrast.iter().any(|c| !(0.1..=2.0).contains(&c.1)) {
+                return fail("exposure.contrast needs rising stops and factors around 1");
             }
         }
         Ok(t)
@@ -275,6 +295,15 @@ impl Tuning {
 }
 
 impl ExposurePlan {
+    pub(crate) fn contrast_at(&self, stops: f32) -> f32 {
+        let after = self.contrast.partition_point(|c| c.0 < stops);
+        match (after.checked_sub(1).map(|i| self.contrast[i]), self.contrast.get(after)) {
+            (Some(a), Some(b)) => a.1 + (b.1 - a.1) * (stops - a.0) / (b.0 - a.0),
+            (Some(a), None) => a.1,
+            (None, b) => b.map_or(1.0, |b| b.1),
+        }
+    }
+
     pub(crate) fn brightness_at(&self, light: f32) -> f32 {
         let next = self.brightness.iter().position(|(_, to, _)| light <= *to);
         let Some(next) = next else { return self.brightness[self.brightness.len() - 1].2 };

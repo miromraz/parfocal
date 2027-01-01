@@ -296,6 +296,7 @@ fn measure(raw: &[u8], stride: usize, order: BayerOrder, meter: &Meter, sequence
         luma_histogram: histogram,
         mean_rgb: sums.map(|sum| sum as f32 / (valid.max(1) as f32 * 1023.0)),
         sharpness: edges as f32 / level.max(1) as f32,
+        cells: Default::default(),
     })
 }
 

@@ -1,4 +1,4 @@
-use crate::{light_index, AutoExposure, ExposurePlan, FrameStats};
+use crate::{light_index, AutoExposure, Cells, ExposurePlan, FrameStats};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Exposure {
@@ -63,6 +63,13 @@ impl MeanLumaExposure {
     /// Clipped and black frames say which way to go but not how far.
     const MAX_STEP: f32 = 8.0;
     const TOLERANCE: f32 = 0.05;
+    /// Cells count by exp(-(distance / RADIUS)^2) and a little everywhere, in parts of the picture.
+    /// These and BRIGHTEST fitted to what stock Android on the Galaxy A52 answers to random scenes, see docs/own-control.md.
+    const RADIUS: f32 = 0.24;
+    const MIDDLE: f32 = 0.02;
+    const EVERYWHERE: f32 = 0.01;
+    /// Share of the cells that shows how bright the highlights are.
+    const BRIGHTEST: f32 = 0.04;
 
     /// `target` is the wanted linear mean, between 0 and 1. 0.18 is mid-grey.
     pub fn new(limits: ExposureLimits, target: f32) -> Option<Self> {
@@ -94,10 +101,34 @@ impl MeanLumaExposure {
         self.compensation = factor;
     }
 
-    fn target(&self, used: Exposure) -> f32 {
-        let light = |line_ns| light_index(f64::from(used.lines) * line_ns, used.gain.into()) as f32;
-        let target = self.plan.as_ref().map_or(self.target, |(plan, line_ns)| plan.brightness_at(light(*line_ns)));
+    fn target(&self, total: f64, contrast: f32) -> f32 {
+        let target = self.plan.as_ref().map_or(self.target, |(plan, line_ns)| {
+            plan.brightness_at(light_index(total * line_ns, 1.0) as f32) * plan.contrast_at(contrast)
+        });
         (target * self.compensation).min(0.9)
+    }
+
+    /// Brightness, and how many stops the highlights are above it.
+    fn meter(&self, stats: &FrameStats) -> Option<(f32, f32)> {
+        let Cells { columns, rgb } = &stats.cells;
+        if rgb.is_empty() || self.plan.as_ref().is_none_or(|(plan, _)| plan.contrast.is_empty()) {
+            return stats.mean_luma().map(|mean| (mean, 0.0));
+        }
+        let rows = rgb.len().div_ceil(*columns);
+        let place = |i: usize, n: usize| (i as f32 + 0.5) / n as f32 - 0.5;
+        let mut levels: Vec<f32> = rgb.iter().map(|[r, g, b]| 0.299 * r + 0.587 * g + 0.114 * b).collect();
+        let (mut sum, mut weights) = (0.0, 0.0);
+        for (i, level) in levels.iter().enumerate() {
+            let (x, y) = (place(i % columns, *columns), place(i / columns, rows) - Self::MIDDLE);
+            let weight = Self::EVERYWHERE + (-(x * x + y * y) / (Self::RADIUS * Self::RADIUS)).exp();
+            sum += weight * level;
+            weights += weight;
+        }
+        let mean = sum / weights;
+        levels.sort_by(|a, b| b.total_cmp(a));
+        let brightest = &levels[..((levels.len() as f32 * Self::BRIGHTEST) as usize).max(1)];
+        let highlights = brightest.iter().sum::<f32>() / brightest.len() as f32;
+        Some((mean, (highlights.max(1e-6) / mean.max(1e-6)).log2()))
     }
 
     pub(crate) fn split(&self, total: f64) -> Exposure {
@@ -108,11 +139,16 @@ impl MeanLumaExposure {
         let flashes = f64::from(e.lines) / flash;
         let whole = [flashes.round(), flashes.floor()].map(|n| {
             let lines = (n * flash).round() as u32;
-            Exposure { lines, gain: (total / f64::from(lines)) as f32 }
+            Exposure { lines, gain: ((total / f64::from(lines)) as f32).min(self.most_gain()) }
         });
         let fits =
             |e: &Exposure| (l.min_lines..=longest).contains(&e.lines) && (l.min_gain..=l.max_gain).contains(&e.gain);
         whole.into_iter().find(fits).unwrap_or(e)
+    }
+
+    fn most_gain(&self) -> f32 {
+        let most = self.plan.as_ref().and_then(|(plan, _)| plan.most_gain);
+        most.map_or(f32::INFINITY, |gain| gain.max(self.limits.min_gain))
     }
 
     fn split_with_bands(&self, total: f64) -> Exposure {
@@ -120,6 +156,7 @@ impl MeanLumaExposure {
         let Some((plan, line_ns)) = &self.plan else { return l.split(total) };
         let steps = plan.steps.iter().map(|&(gain, us)| (f64::from(gain), f64::from(us) * 1000.0 / line_ns));
         let last = [(f64::from(l.min_gain), l.max_lines.into()), (f64::from(l.max_gain), l.max_lines.into())];
+        let total = total.min(f64::from(l.max_lines) * f64::from(self.most_gain()));
         let (mut gain, mut lines) = (f64::from(l.min_gain), f64::from(l.min_lines));
         for (most_gain, most_lines) in steps.chain(last) {
             let longest = most_lines.clamp(lines, l.max_lines.into());
@@ -145,19 +182,25 @@ impl MeanLumaExposure {
         held
     }
 
-    pub(crate) fn update_mean(&self, mean: f32, used: Exposure) -> Exposure {
-        // A black frame gives infinity here, and the clamp turns it into one full step.
-        let ratio = (self.target(used) / mean).clamp(1.0 / Self::MAX_STEP, Self::MAX_STEP);
-        if (ratio - 1.0).abs() <= Self::TOLERANCE {
-            return if self.limits.nearest(used) == used { used } else { self.split(used.total()) };
+    pub(crate) fn next(&self, stats: &FrameStats, used: Exposure) -> Option<Exposure> {
+        let (mean, contrast) = self.meter(stats)?;
+        let mut ratio = 1.0;
+        // The target changes with the exposure. It does so slowly, hence a few rounds are enough.
+        for _ in 0..4 {
+            // A black frame gives infinity here, and the clamp turns it into one full step.
+            ratio = (self.target(used.total() * f64::from(ratio), contrast) / mean)
+                .clamp(1.0 / Self::MAX_STEP, Self::MAX_STEP);
         }
-        self.split(used.total() * f64::from(ratio))
+        if (ratio - 1.0).abs() <= Self::TOLERANCE {
+            return Some(if self.limits.nearest(used) == used { used } else { self.split(used.total()) });
+        }
+        Some(self.split(used.total() * f64::from(ratio)))
     }
 }
 
 impl AutoExposure for MeanLumaExposure {
     fn update(&mut self, stats: &FrameStats, used: Exposure) -> Exposure {
-        stats.mean_luma().map_or(used, |mean| self.update_mean(mean, used))
+        self.next(stats, used).unwrap_or(used)
     }
 }
 
@@ -179,7 +222,7 @@ mod tests {
     fn measure(scene: f64, e: Exposure) -> FrameStats {
         let mut luma_histogram = vec![0; 256];
         luma_histogram[(scene * e.total() * 255.0).round().min(255.0) as usize] = 1000;
-        FrameStats { sequence: 0, luma_histogram, mean_rgb: [0.0; 3], sharpness: 0.0 }
+        FrameStats { sequence: 0, luma_histogram, mean_rgb: [0.0; 3], sharpness: 0.0, cells: Default::default() }
     }
 
     fn run(scene: f64, start: Exposure, delay: usize, frames: usize) -> Vec<Exposure> {
@@ -233,6 +276,8 @@ mod tests {
         let plan = ExposurePlan {
             steps: vec![(1.0, 10_000.0), (3.0, 10_000.0), (3.0, 20_000.0), (6.0, 20_000.0)],
             brightness: vec![(0.0, 200.0, 0.2), (300.0, 400.0, 0.1)],
+            contrast: vec![],
+            most_gain: None,
         };
         ae.follow(plan, 10_000.0);
         let split = |ae: &MeanLumaExposure, total| {
@@ -257,6 +302,36 @@ mod tests {
         let plan = &ae.plan.as_ref().unwrap().0;
         assert_eq!([0.0, 200.0, 250.0, 300.0, 999.0].map(|i| plan.brightness_at(i)), [0.2, 0.2, 0.15, 0.1, 0.1]);
         assert!((light_index(2e7, 3.0) - light_index(1e7, 3.0) - 23.45).abs() < 0.01);
+    }
+
+    #[test]
+    fn meters_the_middle_and_spares_highlights() {
+        let mut ae = MeanLumaExposure::new(LIMITS, TARGET).unwrap();
+        let plan = |contrast| ExposurePlan {
+            steps: vec![(1.0, 30_000.0)],
+            most_gain: Some(4.0),
+            brightness: vec![(0.0, 999.0, 0.2)],
+            contrast,
+        };
+        let used = Exposure { lines: 1000, gain: 1.0 };
+        let picture = |lit: fn(usize, usize) -> bool, bright: f32| {
+            let rgb = (0..48 * 64).map(|i| [if lit(i % 64, i / 64) { bright } else { 0.1 }; 3]).collect();
+            FrameStats { cells: Cells { columns: 64, rgb }, ..measure(0.0001, used) }
+        };
+        let next = |ae: &MeanLumaExposure, stats: &FrameStats| ae.next(stats, used).unwrap().total();
+        ae.follow(plan(vec![(0.0, 1.0), (1.0, 1.0)]), 10_000.0);
+        let even = next(&ae, &picture(|_, _| false, 0.1));
+        assert!((even - 2000.0).abs() < 2.0, "{even}");
+        let corner = next(&ae, &picture(|x, y| x < 16 && y < 12, 0.4));
+        let middle = next(&ae, &picture(|x, y| (24..40).contains(&x) && (18..30).contains(&y), 0.4));
+        assert!(corner > 0.9 * even && middle < 0.6 * even, "{corner} {middle}");
+        ae.follow(plan(vec![(0.0, 1.0), (1.0, 0.25)]), 10_000.0);
+        let spared = next(&ae, &picture(|x, y| x < 16 && y < 12, 0.4));
+        assert!((spared / corner - 0.25).abs() < 0.01, "{spared} {corner}");
+        assert_eq!(ae.split(1e6), Exposure { lines: 6000, gain: 4.0 });
+        ae.avoid_bands(50, 10_000.0);
+        ae.limits.max_lines = 5500;
+        assert_eq!(ae.split(1e6), Exposure { lines: 5000, gain: 4.0 });
     }
 
     #[test]
@@ -321,7 +396,13 @@ mod tests {
     #[test]
     fn holds_without_a_measurement() {
         let mut ae = MeanLumaExposure::new(LIMITS, TARGET).unwrap();
-        let empty = FrameStats { sequence: 0, luma_histogram: vec![0; 256], mean_rgb: [0.0; 3], sharpness: 0.0 };
+        let empty = FrameStats {
+            sequence: 0,
+            luma_histogram: vec![0; 256],
+            mean_rgb: [0.0; 3],
+            sharpness: 0.0,
+            cells: Default::default(),
+        };
         let used = Exposure { lines: 77, gain: 1.5 };
         assert_eq!(ae.update(&empty, used), used);
     }

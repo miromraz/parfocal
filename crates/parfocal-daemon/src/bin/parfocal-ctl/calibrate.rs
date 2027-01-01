@@ -351,7 +351,8 @@ fn save(path: &Path, command: &str, measure: impl FnOnce(&mut Tuning) -> Result<
     if current.bit_depth != 10 || current.black_level.is_none() {
         return Err("calibration needs 10-bit tuning with a nominal black_level".into());
     }
-    if path.with_extension("tree").exists() || current.exposure.is_some() {
+    // Plans taken from stock tuning have no contrast, the public ones do.
+    if path.with_extension("tree").exists() || current.exposure.as_ref().is_some_and(|e| e.contrast.is_empty()) {
         return Err("select a writable copy of the public profile with --data, without stock tuning".into());
     }
     if command == "calibrate-shading" && current.calibration.is_some() {

@@ -12,7 +12,7 @@ use crate::{
     },
     Error, FocusWindows, IspSettings, RawStatistics, Result, ShadingMesh, FOCUS_BLOCK,
 };
-use parfocal_3a::{light_index, FrameStats, LensShading};
+use parfocal_3a::{light_index, Cells, FrameStats, LensShading};
 use parfocal_v4l2::{BayerOrder, FourCc, MbusFormat, MetaQueue, Rect};
 use std::{collections::VecDeque, path::Path, sync::Arc};
 
@@ -491,8 +491,8 @@ fn decode(data: &[u8], sequence: u32, area: Rect, whole: bool) -> Option<FrameSt
         }
         rest = after;
     }
-    let (luma_histogram, mean_rgb) = light?;
-    Some(FrameStats { sequence, luma_histogram, mean_rgb, sharpness })
+    let (luma_histogram, mean_rgb, cells) = light?;
+    Some(FrameStats { sequence, luma_histogram, mean_rgb, sharpness, cells })
 }
 
 fn word(data: &[u8], at: usize) -> Option<u16> {
@@ -506,7 +506,7 @@ fn long(data: &[u8], at: usize) -> Option<u32> {
 /// Finer than for single pixels, because the mean of a dark cell is not rounded.
 const STEPS: usize = 1024;
 
-fn grid(block: &[u8], area: Rect) -> Option<(Vec<u32>, [f32; 3])> {
+fn grid(block: &[u8], area: Rect) -> Option<(Vec<u32>, [f32; 3], Cells)> {
     let field = |i: usize| Some(i64::from(word(block, 16 + 2 * i)?));
     let [left, top, columns, rows, width, height] = [field(0)?, field(1)?, field(2)?, field(3)?, field(4)?, field(5)?];
     if columns < 1 || rows < 1 || width < 2 || height < 2 {
@@ -521,8 +521,10 @@ fn grid(block: &[u8], area: Rect) -> Option<(Vec<u32>, [f32; 3])> {
     let samples = (width * height / 4) as f32;
     let mut histogram = vec![0; STEPS];
     let (mut sum, mut usable) = ([0.0; 3], 0.0);
+    let across = touched(area.left, area.width, left, width, columns);
+    let mut cells = Cells { columns: across.clone().count(), rgb: vec![] };
     for row in touched(area.top, area.height, top, height, rows) {
-        for column in touched(area.left, area.width, left, width, columns) {
+        for column in across.clone() {
             let cell = block.get(48 + 48 * (row * columns + column) as usize..)?;
             let mut clipped = false;
             let mut level = [0.0; 4];
@@ -534,6 +536,7 @@ fn grid(block: &[u8], area: Rect) -> Option<(Vec<u32>, [f32; 3])> {
             }
             let [r, b, green_r, green_b] = level;
             let rgb = [r, (green_r + green_b) / 2.0, b];
+            cells.rgb.push(rgb);
             let luma = (54.0 * rgb[0] + 183.0 * rgb[1] + 19.0 * rgb[2]) / 256.0;
             histogram[((luma * (STEPS - 1) as f32).round() as usize).min(STEPS - 1)] += 1;
             if !clipped {
@@ -542,7 +545,7 @@ fn grid(block: &[u8], area: Rect) -> Option<(Vec<u32>, [f32; 3])> {
             }
         }
     }
-    Some((histogram, sum.map(|s| s / f32::max(usable, 1.0))))
+    Some((histogram, sum.map(|s| s / f32::max(usable, 1.0)), cells))
 }
 
 fn contrast(block: &[u8]) -> Option<f32> {
@@ -834,6 +837,8 @@ mod tests {
         assert!((top.mean_rgb[0] - 0.25).abs() < 1e-3 && (top.mean_rgb[2] - 0.125).abs() < 1e-3);
         assert!((top.mean_luma().unwrap() - 0.241).abs() < 2e-3, "{:?}", top.mean_luma());
         assert_eq!(top.sharpness, 0.25);
+        assert_eq!((top.cells.columns, top.cells.rgb.len()), (2, 2));
+        assert!((top.cells.rgb[1][2] - 0.125).abs() < 1e-3);
         // Saturated pixels are missing in the sums, but count as white.
         let bottom = decode(&data, 7, rect(1, 5, 2, 2), false).unwrap();
         assert!((bottom.mean_luma().unwrap() - 237.0 / 256.0).abs() < 1e-2);

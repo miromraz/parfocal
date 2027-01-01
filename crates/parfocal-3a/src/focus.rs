@@ -230,6 +230,7 @@ mod tests {
                     luma_histogram: vec![],
                     mean_rgb: [0.1; 3],
                     sharpness: sharpness(self.lens),
+                    cells: Default::default(),
                 };
                 let [_, newer, newest] = self.commands;
                 let command = self.focus.update(&stats, self.lens, newest).unwrap_or(newest);

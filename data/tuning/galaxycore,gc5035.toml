@@ -8,3 +8,20 @@ exposure_delay = 2
 gain_delay = 2
 # With the shortest frames of 1280x720 it takes three, although they have a pause of 21 ms.
 takes_settings_early = true
+# Exposure and colours follow what stock Android on the Galaxy A52 answers to computed scenes, see docs/own-control.md.
+colour_response = [0.81, 1.06]
+
+[exposure]
+steps = [[1.23, 10000.0], [1.23, 40000.0], [15.0, 40000.0], [15.0, 60000.0]]
+most_gain = 53.3
+brightness = [
+    [180.0, 180.0, 0.212],
+    [220.0, 220.0, 0.201],
+    [260.0, 260.0, 0.200],
+    [300.0, 300.0, 0.184],
+    [340.0, 340.0, 0.174],
+    [380.0, 380.0, 0.125],
+    [420.0, 420.0, 0.103],
+    [460.0, 460.0, 0.108],
+]
+contrast = [[0.0, 1.0], [0.5, 0.78], [1.0, 0.72], [1.5, 0.71], [2.0, 0.69], [3.0, 0.6], [5.0, 0.43]]

@@ -247,7 +247,7 @@ impl ControlLoop {
             line: tuning.and_then(|t| t.calibration.as_ref()).map(LightLine::new),
             matrix,
             exposure,
-            white_balance: GreyWorld { gains },
+            white_balance: GreyWorld { gains, response: tuning.and_then(|t| t.colour_response) },
             focus,
             manual: Manual::default(),
             want,
@@ -776,9 +776,9 @@ impl ControlLoop {
     }
 
     pub fn measured(&mut self, stats: &FrameStats, used: &Processing) {
-        let Some(mean) = stats.mean_luma() else {
+        if stats.mean_luma().is_none() {
             return;
-        };
+        }
         if used.view != self.view || used.series.is_some() {
             return;
         }
@@ -787,7 +787,7 @@ impl ControlLoop {
             return;
         }
         if self.outside().is_none() {
-            self.expose(mean, used);
+            self.expose(stats, used);
         }
         if self.decision.is_none() && (!self.manual.spot || !self.whole) {
             if !(self.manual.lock_white && self.whole) {
@@ -807,7 +807,7 @@ impl ControlLoop {
         }
     }
 
-    fn expose(&mut self, mean: f32, used: &Processing) {
+    fn expose(&mut self, stats: &FrameStats, used: &Processing) {
         let manual = &self.manual;
         let hold_time = manual.lock_time || manual.exposure_us.is_some();
         let hold_gain = manual.lock_gain || manual.gain.is_some();
@@ -816,7 +816,7 @@ impl ControlLoop {
         } else {
             let control =
                 self.exposure.holding(hold_time.then_some(self.want.lines), hold_gain.then_some(self.want.gain));
-            let new = control.update_mean(mean, used.exposure);
+            let Some(new) = control.next(stats, used.exposure) else { return };
             let change = (new.total() / self.want.total() - 1.0).abs();
             self.steady = if change < 0.1 { self.steady.saturating_add(1) } else { 0 };
             // `used` can mix settings of two writes while their delays differ.
@@ -884,7 +884,13 @@ mod tests {
             let output = raw * f64::from(used.digital_gain);
             let mut luma_histogram = vec![0; 1024];
             luma_histogram[(raw * 1023.0).round() as usize] = 1000;
-            let stats = FrameStats { sequence, luma_histogram, mean_rgb: [0.1, 0.2, 0.1], sharpness: 0.1 };
+            let stats = FrameStats {
+                sequence,
+                luma_histogram,
+                mean_rgb: [0.1, 0.2, 0.1],
+                sharpness: 0.1,
+                cells: Default::default(),
+            };
             if let Some((stats, used)) = late.replace((stats, used)) {
                 control.measured(&stats, &used);
             }
@@ -941,7 +947,13 @@ mod tests {
             let raw = if n < 40 { 2.2e-6 } else { 3e-6 } * real.total();
             let mut luma_histogram = vec![0; 1024];
             luma_histogram[(raw.min(1.0) * 1023.0).round() as usize] = 1;
-            let stats = FrameStats { sequence: n as u32, luma_histogram, mean_rgb: [0.1, 0.2, 0.1], sharpness: 0.1 };
+            let stats = FrameStats {
+                sequence: n as u32,
+                luma_histogram,
+                mean_rgb: [0.1, 0.2, 0.1],
+                sharpness: 0.1,
+                cells: Default::default(),
+            };
             seen.push(raw * f64::from(used.digital_gain));
             if let Some((stats, used)) = late.replace((stats, used)) {
                 control.measured(&stats, &used);
@@ -1178,7 +1190,13 @@ mod tests {
     }
 
     fn stats(sequence: u32, percent: u32) -> FrameStats {
-        FrameStats { sequence, luma_histogram: vec![100 - percent, percent], mean_rgb: [0.1, 0.2, 0.1], sharpness: 0.1 }
+        FrameStats {
+            sequence,
+            luma_histogram: vec![100 - percent, percent],
+            mean_rgb: [0.1, 0.2, 0.1],
+            sharpness: 0.1,
+            cells: Default::default(),
+        }
     }
 
     #[test]
@@ -1217,7 +1235,7 @@ mod tests {
         }
         let tail = &seen[68..];
         assert!(tail.windows(2).all(|pair| (pair[0] - pair[1]).abs() < 0.001), "{tail:.6?}");
-        assert!(tail.iter().all(|v| (v - 0.16).abs() < 0.005), "{tail:.6?}");
+        assert!(tail.iter().all(|v| (v - 0.212).abs() < 0.005), "{tail:.6?}");
     }
 
     #[test]
