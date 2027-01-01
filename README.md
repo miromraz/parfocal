@@ -101,7 +101,7 @@ since, the Pixel 4a on kernel 7.4.0-sm7150-sunfish-loom17.
 | Phone | Kernel | Result |
 |-|-|-|
 | Google Pixel 4a | 7.4.0-sm7150-sunfish-review17 | Both cameras, also at the same time |
-| Samsung Galaxy A52 4G | 7.4.0-sm7125-a52q-review27, review32 and review33 | All five cameras, two of them at the same time |
+| Samsung Galaxy A52 4G | 7.4.0-sm7125-a52q-review27, review32, review33 and review34 | All five cameras, two of them at the same time |
 
 On 29 December 2026 `parfocald` delivered every frame that the sensors sent in runs of 25 to
 130 frames, at 1280x720 and 1920x1080. It used 7 to 8% of one processor core. The GPU needed
