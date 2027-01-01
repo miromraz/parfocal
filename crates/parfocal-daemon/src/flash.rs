@@ -17,7 +17,7 @@ use std::{
     os::unix::fs::FileExt,
     path::{Path, PathBuf},
     sync::{
-        mpsc::{self, RecvTimeoutError, Sender},
+        mpsc::{self, Sender},
         Arc,
     },
     thread,
@@ -129,8 +129,8 @@ impl Led {
         let (files, (on, off)) = (self.files()?, mpsc::channel());
         let same = files.clone();
         thread::Builder::new().name("parfocal-flash".into()).spawn(move || {
-            if off.recv_timeout(longest) == Err(RecvTimeoutError::Timeout) {
-                eprintln!("the flash was on for too long");
+            if off.recv_timeout(longest).is_err() {
+                eprintln!("the flash did not switch off");
                 let _ = same.off();
             }
         })?;
@@ -166,9 +166,12 @@ impl Led {
     }
 
     pub fn off(&mut self) {
-        let (Some(files), true) = (&self.files, self.on.is_some()) else { return };
+        let (Some(files), Some(on)) = (&self.files, &self.on) else { return };
         match files.off() {
-            Ok(()) => self.on = None,
+            Ok(()) => {
+                let _ = on.send(());
+                self.on = None;
+            }
             // The other thread tries again.
             Err(e) => {
                 eprintln!("the flash does not go off: {e}");
@@ -352,6 +355,18 @@ mod tests {
         on();
         thread::sleep(Duration::from_millis(100));
         assert_eq!(light(), ["1", "1"]);
+        let mut lost = Led::new(Some(led.clone()));
+        let guard = lost.guard(PATIENCE).unwrap();
+        let mut failed = Files::open(&led).unwrap();
+        failed.0[3].1 = File::open(led.join(TORCH)).unwrap();
+        lost.files = Some(Arc::new(failed));
+        drop(lost);
+        let begin = Instant::now();
+        while Arc::strong_count(&guard) > 1 {
+            assert!(begin.elapsed() < Duration::from_secs(5));
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(light(), ["0", "0"]);
         assert!(usable(&led));
         fs::remove_file(led.join(TIMEOUT)).unwrap();
         assert!(!usable(&led), "it has no main flash");
