@@ -18,7 +18,7 @@ AI assistants wrote most of the code.
 
 | Part | State |
 |-|-|
-| Qualcomm CAMSS | Earlier builds tested on the Pixel 4a and Galaxy A52 4G. See [phone results](#tested-on). |
+| Qualcomm CAMSS | Current build tested on all five cameras of the Galaxy A52 4G, an earlier one on the Pixel 4a. See [phone results](#tested-on). If a driver lacks the nodes or controls for the image processor, the GPU makes the pictures. Tested without a phone, on recorded media graphs |
 | Other raw camera receivers | Single-stream paths on sun6i-csi, imx7-csi, Unicam, rkcif, J721E, R-Car VIN and other CAMSS generations should work under [these conditions](docs/porting.md). Untested on hardware. |
 | Virtual drivers | Tested raw capture and restart with vimc, and raw video formats with vivid in QEMU. |
 | Image processing with Vulkan (demosaic, white balance, gamma, NV12, YUYV, BGRA) | Works on Adreno 618: on the Galaxy A52, all five cameras ran without a lost frame at 13 to 48 ms per picture, depending on the clock of the GPU. Every raw layout passed on Mesa lavapipe. |
@@ -39,7 +39,7 @@ AI assistants wrote most of the code.
 | The two photo processors (BPS and IPE) | Work for full-size photos of a single frame on all five cameras of the Galaxy A52, about 7 per second at 16 megapixels. Same drivers and tuning needed |
 | Photos beside a running stream | Work on the Galaxy A52 with these processors, over D-Bus. 0.15 to 0.3 seconds from the request to the picture, and the stream goes on |
 | Photos with 64 and 32 megapixels | Work on the main and front cameras of the Galaxy A52, over D-Bus, with 1 to 1.7 seconds from the request to the picture. In little light they are normal photos that the image processor enlarges, as in Android, after 0.3 to 0.45 seconds. Not compared with Android's yet |
-| Photos with flash | Works on the main camera of the Galaxy A52, over D-Bus, with Android's own exposure control. Tested with real light on 1 January 2027: photos, 64 MP, and exposure time or gain or both by hand. `auto` stays off in a lit room. If parfocal is killed while the LED is on, the restarted service switches it off after 2.5 s. Not compared with an Android photo in a dark room yet |
+| Photos with flash | Works on the main camera of the Galaxy A52, over D-Bus, with Android's own exposure control. Tested with real light on 1 January 2027: photos, 64 MP, and exposure time or gain or both by hand. `auto` stays off in a lit room. If parfocal is killed while the LED is on, the restarted service switches it off after 2.5 s. From the raw data, white balance and lens shading of one recorded Samsung flash photo, parfocal makes the same brightness in all 16 million pixels. Exposure and colour it chooses itself in a dark room are not compared yet |
 
 ## Try it
 
