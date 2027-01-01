@@ -34,6 +34,7 @@ use zbus::{connection::Builder, fdo, object_server::Interface, Connection};
 
 const ROOT: &str = "/local/parfocal/Parfocal1";
 const INTERVAL: Duration = Duration::from_millis(250);
+const SOON: Duration = Duration::from_millis(30);
 const RETRY: Duration = Duration::from_secs(2);
 const CAPACITY: usize = 32;
 
@@ -340,19 +341,15 @@ impl Bus {
         cameras: impl Iterator<Item = &'a CameraDescription> + Clone,
     ) {
         let now = Instant::now();
-        if now < self.next
-            && self.last.revision == self.revision
-            && cameras
-                .clone()
-                .map(|c| {
-                    let stream = daemon.active(&c.id).map(|s| s.status().is_some());
-                    (daemon.incarnation(&c.id), stream, daemon.camera(&c.id).map_or(0, |s| s.collecting()))
-                })
-                .eq(self
-                    .last
-                    .cameras
-                    .iter()
-                    .map(|c| (Some(c.incarnation), c.running.then_some(c.status.is_some()), c.transitions)))
+        if self.last.revision == self.revision
+            && self.last.cameras.len() == cameras.clone().count()
+            && cameras.clone().zip(&self.last.cameras).all(|(c, last)| {
+                let stream = daemon.active(&c.id).map(|s| s.status());
+                daemon.incarnation(&c.id) == Some(last.incarnation)
+                    && stream.as_ref().map(Option::is_some) == last.running.then_some(last.status.is_some())
+                    && daemon.camera(&c.id).map_or(0, |s| s.collecting()) == last.transitions
+                    && now + INTERVAL < self.next + pause(last.status.as_ref(), stream.flatten().as_ref())
+            })
         {
             self.flush();
             return;
@@ -387,6 +384,25 @@ impl Drop for Bus {
     fn drop(&mut self) {
         // Close the LED to new requests before switching it off, even if the bus stalls.
         self.torch.lock().unwrap().take();
+    }
+}
+
+/// The time between two reports. A program that waits for the light of a flash to settle has little of it.
+fn pause(old: Option<&Status>, new: Option<&Status>) -> Duration {
+    let (old, new) = match (old, new) {
+        (Some(old), Some(new)) => (old, new),
+        (None, None) => return INTERVAL,
+        _ => return Duration::ZERO,
+    };
+    let near = |a: f64, b: f64| (a - b).abs() <= 0.01 * b.abs();
+    let steady = old.focus_state == new.focus_state
+        && near(old.exposure_us, new.exposure_us)
+        && near(old.gain.into(), new.gain.into())
+        && near(old.temperature_k.unwrap_or(0.0).into(), new.temperature_k.unwrap_or(0.0).into());
+    if steady {
+        INTERVAL
+    } else {
+        SOON
     }
 }
 
