@@ -58,23 +58,30 @@ float linear(ivec2 pos) {
     return filterRaw ? v : shade(v, xy);
 }
 
-// Every RAW10 group fits in two words, including when a line is unaligned.
+// Every group of four fits in two words, for packed RAW10 also when a line is unaligned.
 vec4 four(ivec2 pos) {
     if (pos.x < 0 || pos.x >= int(src.x)) {
         return vec4(linear(pos), linear(pos + ivec2(1,0)),
                     linear(pos + ivec2(2,0)), linear(pos + ivec2(3,0)));
     }
     uint y = uint(max(0,min(abs(pos.y), 2 * int(src.y) - 2 - abs(pos.y))));
-    uint base = y * src.z + uint(pos.x >> 2) * 5u;
-    uint lo = packedRaw[base >> 2];
-    uint hi = packedRaw[(base >> 2) + 1u];
-    uint shift = (base & 3u) * 8u;
-    uint msb = shift == 0 ? lo : (lo >> shift) | (hi << (32u - shift));
-    uvec4 high = (uvec4(msb) >> uvec4(0,8,16,24)) & 255u;
-    uvec4 low = (uvec4(hi >> shift) >> uvec4(0,2,4,6)) & 3u;
+    uvec4 code;
+    if (packing >= 3u) {
+        uint i = y * (src.z >> 2) + uint(pos.x >> 1);
+        code = uvec4(packedRaw[i], packedRaw[i] >> 16, packedRaw[i+1u], packedRaw[i+1u] >> 16) & white();
+    } else {
+        uint base = y * src.z + uint(pos.x >> 2) * 5u;
+        uint lo = packedRaw[base >> 2];
+        uint hi = packedRaw[(base >> 2) + 1u];
+        uint shift = (base & 3u) * 8u;
+        uint msb = shift == 0 ? lo : (lo >> shift) | (hi << (32u - shift));
+        uvec4 high = (uvec4(msb) >> uvec4(0,8,16,24)) & 255u;
+        uvec4 low = (uvec4(hi >> shift) >> uvec4(0,2,4,6)) & 3u;
+        code = high * 4u + low;
+    }
     vec4 blackRow = ((y ^ (src.w >> 1)) & 1u) == 0u ? vec4(offsets().xyxy) : vec4(offsets().zwzw);
     if ((src.w & 1u) != 0u) blackRow = blackRow.yxwz;
-    return max(vec4(0.), vec4(high * 4u + low) - blackRow) / (1023. - blackRow);
+    return max(vec4(0.), vec4(code) - blackRow) / (float(white()) - blackRow);
 }
 
 // Local Wiener estimate (Lee, 1980) on samples of the same Bayer phase.

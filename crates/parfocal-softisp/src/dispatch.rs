@@ -113,7 +113,9 @@ impl Slot {
             8
         };
         let meter = [src, [step, u32::from(window.is_some()), 0, 0], area, black];
-        let aligned = src[3] < 4 && src[0] % 4 == 0 && stride % 4 == 0 && (code != 0 || width % 4 == 0);
+        // Bayer as packed RAW10 or in 16-bit words.
+        let readable = src[3] < 4 || (src[3] >= 24 && src[3] & 4 == 0 && src[2] % 4 == 0);
+        let aligned = readable && src[0] % 4 == 0 && stride % 4 == 0 && (code != 0 || width % 4 == 0);
         let unshaded = frame.params[5][3] == 0;
         let native = (width, height) == (crop_w, crop_h);
         let mode = match frame.demosaic {

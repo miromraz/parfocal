@@ -49,9 +49,24 @@ fn input(isp: &mut VulkanIsp, f: PixelFormat, bayer: BayerOrder, bytes: &[u8], c
                 b
             })
             .collect();
-        isp.raw = Some(Pool { buffers, format: f, code: bayer as u32 });
+        isp.raw = Some(Pool { buffers, format: f, code: raw_code(f, Some(bayer)).unwrap() });
         isp.crop = None;
     }
+}
+
+/// The same samples in 16-bit words.
+fn words(f: PixelFormat, bayer: BayerOrder, packed: &[u8]) -> (PixelFormat, Vec<u8>) {
+    let code = [b"RG10", b"BA10", b"GB10", b"BG10"][bayer as usize];
+    let stride = f.width * 2 + 4;
+    let to = PixelFormat { stride, size: stride * f.height, fourcc: FourCc(u32::from_le_bytes(*code)), ..f };
+    let mut bytes = vec![0; to.size as usize];
+    for (line, out) in packed.chunks_exact(f.stride as usize).zip(bytes.chunks_exact_mut(stride as usize)) {
+        for x in 0..f.width {
+            let v = Packing::Packed10.sample(line, x as usize);
+            out[x as usize * 2..][..2].copy_from_slice(&v.to_le_bytes());
+        }
+    }
+    (to, bytes)
 }
 
 fn output(isp: &mut VulkanIsp, f: PixelFormat, count: u32, import: bool) {
@@ -281,10 +296,15 @@ fn gpu_matches_scalar() {
         b: vec![1.4, 1.1, 1.3, 1.2, 1., 1.3],
     };
     let mut seq = 0;
-    for order in BayerOrder::ALL {
+    for (order, wide) in BayerOrder::ALL.into_iter().flat_map(|o| [(o, false), (o, true)]) {
         let f = raw_format(68, 48, 4, order);
         let scene = reference::Scene::new(f, order);
-        input(&mut isp, f, order, &scene.packed, 1);
+        if wide {
+            let (f, bytes) = words(f, order, &scene.packed);
+            input(&mut isp, f, order, &bytes, 1);
+        } else {
+            input(&mut isp, f, order, &scene.packed, 1);
+        }
         let full = Rect { left: 0, top: 0, width: 68, height: 48 };
         let crop = Rect { left: 3, top: 5, width: 61, height: 41 };
         for demosaic in [Demosaic::Bilinear, Demosaic::Malvar] {
@@ -330,7 +350,7 @@ fn gpu_matches_scalar() {
                             let j = (row * o.stride + i) as usize;
                             assert!(
                                 got[j].abs_diff(want[j]) <= 1,
-                                "frame {seq} {order:?} {demosaic:?} {o:?} row {row} byte {i}: {} vs {}",
+                                "frame {seq} {order:?} words {wide} {demosaic:?} {o:?} row {row} byte {i}: {} vs {}",
                                 got[j],
                                 want[j]
                             );
@@ -340,7 +360,7 @@ fn gpu_matches_scalar() {
             }
         }
     }
-    assert_eq!(seq, 168);
+    assert_eq!(seq, 336);
 }
 
 #[test]
