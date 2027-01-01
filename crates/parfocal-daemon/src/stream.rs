@@ -1761,11 +1761,9 @@ impl CameraStream for SoftIspCamera {
 
     fn release(&mut self, buffer: u32) -> io::Result<()> {
         let Some(r) = &mut self.running else { return Ok(()) };
-        let known = (buffer as usize) < r.outputs.len() && !r.processing.iter().any(|p| p.output == buffer);
-        if !known || r.free.contains(&buffer) {
+        if buffer as usize >= r.outputs.len() || !r.lent.remove(&buffer) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "a client returned a buffer it does not have"));
         }
-        r.lent.remove(&buffer);
         r.free.push_back(buffer);
         Ok(())
     }
@@ -2566,6 +2564,20 @@ pub(crate) mod tests {
         let large = [(3840, 2176, 30), (4032, 2272, 30), (1920, 1088, 60), (1280, 736, 240)];
         assert!(large.iter().all(|&(w, h, fps)| count(w, h, fps) == MORE_BUFFERS));
         assert!([(4032, 3024, 15), (2016, 1136, 30)].iter().all(|&(w, h, fps)| count(w, h, fps) == OUTPUT_BUFFERS));
+    }
+
+    #[test]
+    fn a_direct_output_already_back_at_the_processor_cannot_be_returned_twice() {
+        let mut camera = camera();
+        let output = DmaBuf::from_fd(fs::File::open("/proc/self/exe").unwrap().into()).unwrap();
+        camera.starting(output_modes(&[(1280, 720)])[0], [output].into());
+        let r = camera.running.as_mut().unwrap();
+        r.free.clear();
+        r.lent.insert(0);
+        camera.release(0).unwrap();
+        camera.running.as_mut().unwrap().free.clear();
+        assert_eq!(camera.release(0).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert!(camera.running.as_ref().unwrap().free.is_empty());
     }
 
     #[test]
