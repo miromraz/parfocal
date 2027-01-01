@@ -3,7 +3,7 @@ use serde::Deserialize;
 use std::{
     cmp::Reverse,
     fmt, fs,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -205,6 +205,13 @@ impl Profiles {
             if m.rotation.is_some_and(|r| !matches!(r, 0 | 90 | 180 | 270)) {
                 return Err(format!("module {}: rotation has to be 0, 90, 180 or 270", m.sensor));
             }
+            if let Some(path) = m.tuning.as_deref().map(Path::new) {
+                if path.file_name().is_none()
+                    || path.components().any(|c| matches!(c, Component::ParentDir | Component::RootDir))
+                {
+                    return Err(format!("module {}: expected a file in the tuning directory", m.sensor));
+                }
+            }
             let fits = |n: u32| (2..=16384).contains(&n) && n % 2 == 0;
             if m.service.iter().flat_map(|s| &s.sizes).any(|&(w, h)| !fits(w) || !fits(h)) {
                 return Err(format!("module {}: NV12 dimensions must be even and between 2 and 16384", m.sensor));
@@ -276,6 +283,16 @@ impl Profiles {
 
 fn position(list: &[String], item: &str) -> Option<usize> {
     list.iter().position(|have| have == item)
+}
+
+#[cfg(test)]
+#[test]
+fn module_tuning_stays_below_the_tuning_directory() {
+    let add = |name| Profiles::default().add(&format!("[[module]]\nsensor='x'\ntuning='{name}'"));
+    assert!(add("a/lens.toml").is_ok());
+    for name in ["/dev/zero", "a/../../other", ""] {
+        assert!(add(name).is_err());
+    }
 }
 
 #[cfg(test)]
