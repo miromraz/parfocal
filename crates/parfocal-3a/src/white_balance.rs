@@ -30,6 +30,38 @@ impl AutoWhiteBalance for GreyWorld {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct LightLine {
+    gains: [[f32; 2]; 2],
+    matrices: [[[f32; 3]; 3]; 2],
+}
+
+impl LightLine {
+    pub fn new(c: &[crate::Calibration; 2]) -> Self {
+        Self { gains: [c[0].gains, c[1].gains], matrices: [c[0].matrix, c[1].matrix] }
+    }
+
+    // Orthogonal projection in log chromaticity removes the scale of the exposure.
+    pub fn position(&self, [r, g, b]: [f32; 3]) -> f32 {
+        let [a, b0] = self.gains.map(|p| p.map(f32::ln));
+        let [u, v] = [b0[0] - a[0], b0[1] - a[1]];
+        ((((r / g).ln() - a[0]) * u + ((b / g).ln() - a[1]) * v) / (u * u + v * v)).clamp(0., 1.)
+    }
+
+    pub fn balance(&self, gains: [f32; 3]) -> [f32; 3] {
+        let t = self.position(gains);
+        let [a, b] = self.gains;
+        let gain = |i: usize| a[i] * (b[i] / a[i]).powf(t);
+        let rgb = [gain(0), 1., gain(1)];
+        let least = rgb.into_iter().fold(1., f32::min);
+        rgb.map(|g| g / least)
+    }
+
+    pub fn matrix(&self, t: f32) -> [[f32; 3]; 3] {
+        let [a, b] = self.matrices;
+        std::array::from_fn(|i| std::array::from_fn(|j| a[i][j] + t * (b[i][j] - a[i][j])))
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -56,4 +88,14 @@ mod tests {
         let before = awb.update(&stats([0.1, 0.2, 0.1])).gains;
         assert_eq!(awb.update(&stats([0.0, 0.0, f32::NAN])).gains, before);
     }
+}
+
+#[test]
+fn computed_light_line_rejects_a_green_cast() {
+    let line = LightLine { gains: [[1., 4.], [4., 1.]], matrices: [[[1.; 3]; 3], [[3.; 3]; 3]] };
+    let t = line.position([3., 1., 3.]);
+    assert!((t - 0.5).abs() < 0.0001);
+    assert_eq!(line.balance([3., 1., 3.]), [2., 1., 2.]);
+    assert_eq!(line.matrix(t), [[2.; 3]; 3]);
+    assert_eq!(line.balance([1., 1., 8.]), [1., 1., 4.]);
 }

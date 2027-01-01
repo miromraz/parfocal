@@ -294,7 +294,7 @@ fn gpu_matches_scalar() {
                 white_balance: [1.52, 1., 1.37],
                 colour_matrix: [[1.12, -0.05, -0.07], [-0.06, 1.14, -0.08], [-0.1, -0.04, 1.14]],
                 demosaic,
-                meter: None,
+                ..Default::default()
             };
             for code in [NV12, YUYV, ARGB8888] {
                 for (area, w, h, shading, padding) in [
@@ -551,6 +551,75 @@ fn raw_layouts_and_monochrome() {
                     let gamma = ((1.055 * v.powf(1. / 2.4) - 0.055) * 255.).round() as u8;
                     assert!(image.chunks_exact(4).all(|p| p[2 - i].abs_diff(gamma) <= 1), "{fourcc}");
                 }
+            }
+        }
+    }
+}
+
+#[test]
+fn mixes_two_flats_per_frame() {
+    let mut isp = device();
+    let f = raw_format(64, 48, 0, BayerOrder::RGGB);
+    input(&mut isp, f, BayerOrder::RGGB, &vec![32; f.size as usize], 1);
+    output(&mut isp, output_format(64, 48, ARGB8888).unwrap(), 1, false);
+    let grid = |gain| LensShading {
+        columns: 2,
+        rows: 2,
+        r: vec![gain; 4],
+        gr: vec![gain; 4],
+        gb: vec![gain; 4],
+        b: vec![gain; 4],
+    };
+    isp.set_shading_pair(Some(&grid(1.)), Some(&grid(3.)), [0., 0., 1., 1.]).unwrap();
+    isp.submit(0, 0, 0, &IspParams { shading_mix: 0.5, ..Default::default() }).unwrap();
+    finish(&mut isp);
+    let mixed = pixels(&isp, 0);
+    isp.set_lens_shading(Some(&grid(2.))).unwrap();
+    isp.submit(1, 0, 0, &IspParams::default()).unwrap();
+    finish(&mut isp);
+    assert_eq!(mixed, pixels(&isp, 0));
+    let slope = |a, b| LensShading { r: vec![a, a, b, b], ..grid(1.) };
+    isp.set_shading_pair(Some(&slope(1., 3.)), None, [0., 0.125, 1., 0.75]).unwrap();
+    isp.submit(2, 0, 0, &IspParams::default()).unwrap();
+    finish(&mut isp);
+    let cropped = pixels(&isp, 0);
+    isp.set_lens_shading(Some(&slope(1.25, 2.75))).unwrap();
+    isp.submit(3, 0, 0, &IspParams::default()).unwrap();
+    finish(&mut isp);
+    assert_eq!(cropped, pixels(&isp, 0));
+}
+
+#[test]
+fn computed_noise_filter_matches_scalar_at_tile_edges() {
+    let mut isp = device();
+    let f = raw_format(68, 48, 4, BayerOrder::GRBG);
+    let scene = reference::Scene::new(f, BayerOrder::GRBG);
+    input(&mut isp, f, BayerOrder::GRBG, &scene.packed, 1);
+    let full = Rect { left: 0, top: 0, width: 68, height: 48 };
+    let grid = LensShading {
+        columns: 2,
+        rows: 2,
+        r: vec![1.5; 4],
+        gr: vec![1.; 4],
+        gb: vec![1.; 4],
+        b: vec![1.4, 1.1, 1.2, 1.3],
+    };
+    for (w, h, shading) in [(68, 48, None), (36, 24, None), (36, 24, Some(&grid)), (12, 8, None), (6, 4, None)] {
+        isp.set_lens_shading(shading).unwrap();
+        let o = output_format(w, h, ARGB8888).unwrap();
+        output(&mut isp, o, 1, false);
+        for demosaic in [Demosaic::Bilinear, Demosaic::Malvar] {
+            let p = IspParams {
+                black_level: reference::BLACK.map(|b| b as f32 / 1023.),
+                noise: [0.0001, 0.002],
+                demosaic,
+                ..Default::default()
+            };
+            isp.submit(1, 0, 0, &p).unwrap();
+            assert_eq!(finish(&mut isp), scene.stats(full, 1, 2, false));
+            let want = scene.render(full, o, &p, shading);
+            for (i, (a, b)) in pixels(&isp, 0).iter().zip(want).enumerate() {
+                assert!(a.abs_diff(b) <= 1, "{w} {demosaic:?} byte {i}: {a} versus {b}");
             }
         }
     }

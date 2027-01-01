@@ -6,36 +6,56 @@ layout(local_size_x = 16, local_size_y = 8) in;
 // 0/1: general bilinear/Malvar. 2/3/4: aligned and unshaded at 1x,
 // bilinear enlargement or up to 2x reduction, or Malvar 1x.
 layout(constant_id = 0) const int mode = 0;
+layout(constant_id = 2) const bool filterRaw = false;
 const bool malvar = mode == 1 || mode == 4;
 const bool nativeSize = mode == 2 || mode == 4;
 const bool fast = mode >= 2;
 layout(binding = 1, std430) buffer Image { uint outWords[]; };
 layout(binding = 3, std430) readonly buffer Grid { vec4 shading[]; };
 
-// One tile covers up to 4x downscaling with a two-sample halo on each side.
+// The filter needs two more pixels of the same Bayer phase on each side.
 const int limit = nativeSize ? 1 : (mode == 3 ? 2 : 4);
-const int pitch = 16 * limit + 12;
-shared float tile[pitch * (8 * limit + 6)];
+const int halo = filterRaw ? 4 : 2;
+const int pitch = 16 * limit + (filterRaw && fast ? 16 : 12);
+shared float tile[pitch * (8 * limit + 2 * halo + 2)];
 shared vec3 yuv[128];
 
-float linear(ivec2 pos) {
+uvec4 offsets() {
+    if (!filterRaw) return black;
+    return uvec4(black.x & 65535u, black.x >> 16, black.y & 65535u, black.y >> 16);
+}
+
+float lens(uint i, uint c) {
+    return mix(shading[i][c], shading[i + uint(red.w * green.w)][c], blue.w);
+}
+
+uvec2 reflectEdge(ivec2 pos) {
     // Reflect at the sensor edge. Clamping would change the Bayer phase.
     // Unused lanes may extend past the reflected region on very small sensors.
-    uvec2 xy = uvec2(max(ivec2(0), min(abs(pos), 2 * ivec2(src.xy) - 2 - abs(pos))));
-    uint channel = mono() ? 0u : phase(xy);
-    float b = float(black[channel]);
-    float v = max(0., float(sampleAt(xy)) - b) / (float(white()) - b);
+    return uvec2(max(ivec2(0), min(abs(pos), 2 * ivec2(src.xy) - 2 - abs(pos))));
+}
+
+float shade(float v, uvec2 xy) {
     if (!fast && red.w > 0.) {
+        uint channel = mono() ? 0u : phase(xy);
         vec2 last = vec2(red.w, green.w) - 1.;
         vec2 loc = vec2(xy) * last / vec2(src.xy - 1u);
         uvec2 base = uvec2(min(floor(loc), last - 1.));
         vec2 f = loc - vec2(base);
         uint i = base.y * uint(red.w) + base.x;
         uint j = i + uint(red.w);
-        v *= mix(mix(shading[i][channel], shading[i+1][channel], f.x),
-                 mix(shading[j][channel], shading[j+1][channel], f.x), f.y);
+        v *= mix(mix(lens(i,channel), lens(i+1,channel), f.x),
+                 mix(lens(j,channel), lens(j+1,channel), f.x), f.y);
     }
     return v;
+}
+
+float linear(ivec2 pos) {
+    uvec2 xy = reflectEdge(pos);
+    float b = float(offsets()[mono() ? 0u : phase(xy)]);
+    float v = max(0., float(sampleAt(xy)) - b) / (float(white()) - b);
+    // The noise model describes the signal before lens correction.
+    return filterRaw ? v : shade(v, xy);
 }
 
 // Every RAW10 group fits in two words, including when a line is unaligned.
@@ -44,7 +64,7 @@ vec4 four(ivec2 pos) {
         return vec4(linear(pos), linear(pos + ivec2(1,0)),
                     linear(pos + ivec2(2,0)), linear(pos + ivec2(3,0)));
     }
-    uint y = uint(min(abs(pos.y), 2 * int(src.y) - 2 - pos.y));
+    uint y = uint(max(0,min(abs(pos.y), 2 * int(src.y) - 2 - abs(pos.y))));
     uint base = y * src.z + uint(pos.x >> 2) * 5u;
     uint lo = packedRaw[base >> 2];
     uint hi = packedRaw[(base >> 2) + 1u];
@@ -52,9 +72,23 @@ vec4 four(ivec2 pos) {
     uint msb = shift == 0 ? lo : (lo >> shift) | (hi << (32u - shift));
     uvec4 high = (uvec4(msb) >> uvec4(0,8,16,24)) & 255u;
     uvec4 low = (uvec4(hi >> shift) >> uvec4(0,2,4,6)) & 3u;
-    vec4 blackRow = ((y ^ (src.w >> 1)) & 1u) == 0u ? vec4(black.xyxy) : vec4(black.zwzw);
+    vec4 blackRow = ((y ^ (src.w >> 1)) & 1u) == 0u ? vec4(offsets().xyxy) : vec4(offsets().zwzw);
     if ((src.w & 1u) != 0u) blackRow = blackRow.yxwz;
     return max(vec4(0.), vec4(high * 4u + low) - blackRow) / (1023. - blackRow);
+}
+
+// Local Wiener estimate (Lee, 1980) on samples of the same Bayer phase.
+float filtered(int i, vec2 noise) {
+    float sum = 0., square = 0.;
+    for (int y = -2; y <= 2; y += 2)
+        for (int x = -2; x <= 2; x += 2) {
+            float v = tile[i + y * pitch + x];
+            sum += v;
+            square += v * v;
+        }
+    float mean = sum / 9.;
+    float variance = max(square / 9. - mean * mean, 1.e-10);
+    return mix(tile[i], mean, min(1., (noise.x + noise.y * mean) / variance));
 }
 
 vec3 demosaic(int i, uint cfa) {
@@ -122,8 +156,8 @@ void main() {
     uvec2 first = gl_WorkGroupID.xy * block;
     uvec2 id = first + lane;
     vec2 scale = nativeSize ? vec2(1.) : vec2(crop.zw) / vec2(dst.xy);
-    ivec2 origin = ivec2(floor(vec2(first) * scale)) - 2;
-    ivec2 end = ivec2(ceil(vec2(min(first + block, dst.xy)) * scale)) + 3;
+    ivec2 origin = ivec2(floor(vec2(first) * scale)) - halo;
+    ivec2 end = ivec2(ceil(vec2(min(first + block, dst.xy)) * scale)) + halo + 1;
     if (fast) {
         origin.x -= (origin.x + int(crop.x)) & 3;
         int groups = (end.x - origin.x + 3) / 4;
@@ -143,6 +177,23 @@ void main() {
                 tile[y * pitch + x] = linear(ivec2(crop.xy) + origin + ivec2(x, y));
     }
     barrier();
+
+    if (filterRaw) {
+        ivec2 size = end - origin - 4;
+        const int slots = filterRaw ? (pitch * (8 * limit + 6) + 127) / 128 : 1;
+        float values[slots];
+        int laneIndex = int(gl_LocalInvocationIndex);
+        for (int n = laneIndex; n < size.x * size.y; n += 128) {
+            int k = (2 + n / size.x) * pitch + 2 + n % size.x;
+            values[n / 128] = filtered(k, uintBitsToFloat(black.zw));
+        }
+        barrier();
+        for (int n = laneIndex; n < size.x * size.y; n += 128) {
+            ivec2 pos = ivec2(n % size.x, n / size.x) + 2;
+            tile[pos.y * pitch + pos.x] = shade(values[n / 128], reflectEdge(ivec2(crop.xy) + origin + pos));
+        }
+        barrier();
+    }
 
     bool inside = all(lessThan(lane, block)) && all(lessThan(id, dst.xy));
     uint i = gl_LocalInvocationIndex;

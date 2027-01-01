@@ -79,6 +79,8 @@ pub struct StreamConfig {
     pub format: PixelFormat,
     /// None for monochrome and processed frames. Check the fourcc to distinguish them.
     pub bayer: Option<BayerOrder>,
+    /// Left, top, width, height as fractions of the full sensor.
+    pub view: [f32; 4],
     pub sensor: Option<SensorMode>,
 }
 
@@ -164,6 +166,7 @@ pub struct IspSettings<'a> {
     /// White-balanced sensor RGB to linear sRGB.
     pub colour_matrix: [[f32; 3]; 3],
     pub lens_shading: Option<&'a LensShading>,
+    pub daylight: Option<(&'a LensShading, f32)>,
     pub shading_gains: Option<&'a [f32]>,
     pub crop: Rect,
     /// The part to measure instead of all that `crop` shows.

@@ -113,10 +113,14 @@ impl Scene {
         }
     }
 
-    fn linear(&self, x: i32, y: i32, grid: Option<&LensShading>) -> f32 {
+    fn linear(&self, x: i32, y: i32) -> f32 {
         let (c, v) = self.sample(x, y);
-        let value = v as f32 / (1023 - BLACK[c]) as f32;
-        let Some(g) = grid else { return value };
+        v as f32 / (1023 - BLACK[c]) as f32
+    }
+
+    fn shade(&self, x: i32, y: i32, grid: Option<&LensShading>) -> f32 {
+        let Some(g) = grid else { return 1. };
+        let c = self.sample(x, y).0;
         let coord = |i: i32, n: u32, len: usize| {
             let i = i.abs().min(2 * n as i32 - 2 - i);
             let u = i as f32 / (n - 1) as f32 * (len - 1) as f32;
@@ -127,11 +131,24 @@ impl Scene {
         let (j, t) = coord(y, self.format.height, g.rows);
         let plane = [&g.r, &g.gr, &g.gb, &g.b][c];
         let row = |r: usize| plane[r * g.columns + i] * (1. - u) + plane[r * g.columns + i + 1] * u;
-        value * (row(j) * (1. - t) + row(j + 1) * t)
+        row(j) * (1. - t) + row(j + 1) * t
     }
 
-    fn demosaic(&self, x: i32, y: i32, filter: Demosaic, grid: Option<&LensShading>) -> Rgb {
-        let v = |i, j| self.linear(x + i, y + j, grid);
+    fn demosaic(&self, x: i32, y: i32, params: &IspParams, grid: Option<&LensShading>) -> Rgb {
+        let filter = params.demosaic;
+        let v = |i, j| {
+            let at = |u, v| self.linear(x + i + u, y + j + v);
+            let gain = self.shade(x + i, y + j, grid);
+            let centre = at(0, 0);
+            let [read, shot] = params.noise;
+            if [read, shot] == [0.; 2] {
+                return centre * gain;
+            }
+            let values: [f32; 9] = std::array::from_fn(|k| at((k % 3) as i32 * 2 - 2, (k / 3) as i32 * 2 - 2));
+            let mean = values.iter().sum::<f32>() / 9.;
+            let variance = values.iter().map(|n| (n - mean).powi(2)).sum::<f32>() / 9.;
+            gain * (mean + (centre - mean) * (1. - (read + shot * mean) / variance.max(1e-10)).max(0.))
+        };
         let c = self.sample(x, y).0;
         let centre = v(0, 0);
         let (g, other, h, vert) = if filter == Demosaic::Bilinear {
@@ -181,8 +198,7 @@ impl Scene {
                         if fx * fy == 0. {
                             continue;
                         }
-                        let v =
-                            self.demosaic(crop.left + left + dx as i32, crop.top + top + dy as i32, p.demosaic, grid);
+                        let v = self.demosaic(crop.left + left + dx as i32, crop.top + top + dy as i32, p, grid);
                         for (a, b) in s.iter_mut().zip(v) {
                             *a += b * (fx * fy) as f32;
                         }

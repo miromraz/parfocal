@@ -465,6 +465,7 @@ impl CaptureBackend {
         let missing = |what: &str| Error::Unsupported(format!("{what} node is missing"));
         let node = route.last().and_then(|l| graph.entities.get(&l.sink.entity)?.devnode.as_ref());
         let node = VideoNode::open(node.ok_or_else(|| missing("video"))?)?;
+        let view = whole.map_or([0.0, 0.0, 1.0, 1.0], |whole| share(crop, whole, (format.width, format.height)));
         let (pixels, bayer) = if let StreamUse::Processed { size } = stream {
             program = program.or(of_whole(format, size));
             let (width, height) = (last.width, last.height);
@@ -474,7 +475,6 @@ impl CaptureBackend {
                 let found = graph.entities.values().find(|e| e.name == name);
                 found.and_then(|e| e.devnode.as_deref()).ok_or_else(|| missing(what))
             };
-            let view = whole.map_or([0.0, 0.0, 1.0, 1.0], |whole| share(crop, whole));
             let nodes = (open("params")?, open("stats")?);
             let stock = self.tuning.clone().map(|tree| Stock { tree, alone: program.is_none() });
             let readout = (format.width, format.height);
@@ -535,7 +535,7 @@ impl CaptureBackend {
         }
         (active.sensor, active.lens, active.node) = (Some(sensor), lens, Some(node));
         let size = (format.width, format.height);
-        Ok(StreamConfig { format: pixels, bayer, sensor: Some(SensorMode { size, crop, line_ns }) })
+        Ok(StreamConfig { format: pixels, bayer, view, sensor: Some(SensorMode { size, crop, line_ns }) })
     }
 
     fn pool(&mut self) -> Result<&mut BufferPool> {
@@ -572,7 +572,7 @@ fn speed_up(sensor: &Subdev, format: MbusFormat, fps: u32) -> Result<()> {
     Err(Error::Unsupported(format!("the sensor has no {fps} frames per second in {format}")))
 }
 
-fn around(a: Rect, b: Rect) -> Rect {
+pub(crate) fn around(a: Rect, b: Rect) -> Rect {
     let side = |a: (i32, u32), b: (i32, u32)| {
         let start = a.0.min(b.0);
         let end = (i64::from(a.0) + i64::from(a.1)).max(i64::from(b.0) + i64::from(b.1));
@@ -583,10 +583,16 @@ fn around(a: Rect, b: Rect) -> Rect {
     Rect { left, top, width, height }
 }
 
-fn share(part: Rect, whole: Rect) -> [f32; 4] {
+pub(crate) fn share(part: Rect, whole: Rect, size: (u32, u32)) -> [f32; 4] {
+    if whole.width == u32::MAX || part.width == u32::MAX {
+        return [0., 0., 1., 1.];
+    }
     let (width, height) = (whole.width.max(1) as f32, whole.height.max(1) as f32);
     let (left, top) = ((part.left - whole.left) as f32, (part.top - whole.top) as f32);
-    [left / width, top / height, part.width as f32 / width, part.height as f32 / height]
+    // IMX363 reports the whole array even for centred wide readouts.
+    let rows = (part.width as f32 * size.1 as f32 / size.0 as f32).min(part.height as f32);
+    let offset = (part.height as f32 - rows) / 2.;
+    [left / width, (top + offset) / height, part.width as f32 / width, rows / height]
 }
 
 pub(crate) fn open(graph: &MediaGraph, id: u32) -> Result<Subdev> {
@@ -915,4 +921,15 @@ impl Drop for CaptureBackend {
     fn drop(&mut self) {
         let _ = self.teardown();
     }
+}
+
+#[test]
+fn shading_uses_the_centre_of_a_wide_readout() {
+    let full = Rect { left: 0, top: 0, width: 4032, height: 3024 };
+    let actual = Rect { top: 376, height: 2272, ..full };
+    assert_eq!(share(full, full, (4032, 3024)), [0., 0., 1., 1.]);
+    let wide = share(actual, full, (4032, 2272));
+    assert_eq!(wide, [0., 376. / 3024., 1., 2272. / 3024.]);
+    assert_eq!(share(full, full, (2016, 1136)), wide);
+    assert_eq!(share(full, full, (4032, 2272)), wide);
 }

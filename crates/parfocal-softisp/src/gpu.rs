@@ -44,8 +44,8 @@ pub struct Gpu {
     pub bindings: vk::DescriptorSetLayout,
     pub layout: vk::PipelineLayout,
     // Five packings, Bayer or mono. Compile only the formats used.
-    raw: [[vk::Pipeline; 3]; 10],
-    pub fast: [vk::Pipeline; 3],
+    raw: [[[vk::Pipeline; 5]; 10]; 2],
+    stats: [vk::Pipeline; 10],
     pub convert: vk::Pipeline,
 }
 
@@ -159,7 +159,7 @@ impl Gpu {
                 bindings: Default::default(),
                 layout: Default::default(),
                 raw: Default::default(),
-                fast: Default::default(),
+                stats: Default::default(),
                 convert: Default::default(),
             };
             result.init().map_err(vk_err)?;
@@ -199,30 +199,40 @@ impl Gpu {
                 None,
             )?;
         }
-        self.raw_pipelines(0)?;
-        self.convert = self.pipeline(include_bytes!("../shaders/convert.spv"), 0, 0)?;
-        for i in 0..3 {
-            self.fast[i] = self.pipeline(include_bytes!("../shaders/isp.spv"), 2 + i as u32, 0)?;
+        self.convert = self.pipeline(include_bytes!("../shaders/convert.spv"), 0, 0, false)?;
+        for mode in 0..5 {
+            self.raw_pipelines(0, mode, false)?;
         }
         Ok(())
     }
 
-    pub fn raw_pipelines(&mut self, format: u32) -> std::result::Result<[vk::Pipeline; 3], vk::Result> {
+    pub fn raw_pipelines(
+        &mut self,
+        format: u32,
+        mode: usize,
+        filter: bool,
+    ) -> std::result::Result<(vk::Pipeline, vk::Pipeline), vk::Result> {
         let i = format as usize;
-        let stats = include_bytes!("../shaders/stats.spv").as_slice();
-        let isp = include_bytes!("../shaders/isp.spv").as_slice();
-        for (j, (shader, mode)) in [(stats, 0), (isp, 0), (isp, 1)].into_iter().enumerate() {
-            if self.raw[i][j] == vk::Pipeline::null() {
-                self.raw[i][j] = self.pipeline(shader, mode, format)?;
-            }
+        let f = usize::from(filter);
+        if self.stats[i] == vk::Pipeline::null() {
+            self.stats[i] = self.pipeline(include_bytes!("../shaders/stats.spv"), 0, format, false)?;
         }
-        Ok(self.raw[i])
+        if self.raw[f][i][mode] == vk::Pipeline::null() {
+            self.raw[f][i][mode] = self.pipeline(include_bytes!("../shaders/isp.spv"), mode as u32, format, filter)?;
+        }
+        Ok((self.stats[i], self.raw[f][i][mode]))
     }
 
-    fn pipeline(&self, bytes: &[u8], mode: u32, format: u32) -> std::result::Result<vk::Pipeline, vk::Result> {
+    fn pipeline(
+        &self,
+        bytes: &[u8],
+        mode: u32,
+        format: u32,
+        filter: bool,
+    ) -> std::result::Result<vk::Pipeline, vk::Result> {
         let code = ash::util::read_spv(&mut Cursor::new(bytes)).map_err(|_| vk::Result::ERROR_INITIALIZATION_FAILED)?;
-        let entries = [0, 1].map(|i| vk::SpecializationMapEntry::default().constant_id(i).offset(i * 4).size(4));
-        let data = [mode.to_ne_bytes(), format.to_ne_bytes()];
+        let entries = [0, 1, 2].map(|i| vk::SpecializationMapEntry::default().constant_id(i).offset(i * 4).size(4));
+        let data = [mode.to_ne_bytes(), format.to_ne_bytes(), u32::from(filter).to_ne_bytes()];
         let spec = vk::SpecializationInfo::default().map_entries(&entries).data(data.as_flattened());
         // SAFETY: checked-in modules match layout. Vulkan ignores unused specialization IDs.
         unsafe {
@@ -248,7 +258,7 @@ impl Drop for Gpu {
             let d = &self.dev;
             d.destroy_command_pool(self.commands, None);
             d.destroy_descriptor_pool(self.descriptors, None);
-            for p in self.raw.into_iter().flatten().chain([self.convert]).chain(self.fast) {
+            for p in self.raw.into_iter().flatten().flatten().chain([self.convert]).chain(self.stats) {
                 d.destroy_pipeline(p, None);
             }
             d.destroy_pipeline_layout(self.layout, None);

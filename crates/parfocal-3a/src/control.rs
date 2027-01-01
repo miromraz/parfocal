@@ -1,3 +1,4 @@
+use crate::white_balance::LightLine;
 use crate::{
     light_index, AutoFocus, AutoWhiteBalance, ContrastFocus, Decision, Exposure, ExposureLimits, FocusState,
     FrameStats, GainModel, GreyWorld, Light, MeanLumaExposure, Tuning,
@@ -40,6 +41,7 @@ pub struct Processing {
     pub focus: Option<i32>,
     pub digital_gain: f32,
     pub white_balance: [f32; 3],
+    pub shading_mix: f32,
     pub colour_matrix: [[f32; 3]; 3],
     pub light: Option<Light>,
     pub decided_from: Option<u32>,
@@ -100,6 +102,7 @@ pub struct ControlLoop {
     delays: (u32, u32),
     /// How long before the next frame the sensor takes new settings.
     early_ns: f64,
+    line: Option<LightLine>,
     matrix: [[f32; 3]; 3],
     exposure: MeanLumaExposure,
     white_balance: GreyWorld,
@@ -231,6 +234,7 @@ impl ControlLoop {
             } else {
                 0.0
             },
+            line: tuning.and_then(|t| t.calibration.as_ref()).map(LightLine::new),
             matrix,
             exposure,
             white_balance: GreyWorld { gains },
@@ -684,13 +688,18 @@ impl ControlLoop {
         let focus = self.visible(sequence, Self::LENS_DELAY).settings.focus;
         let exposure = self.used(sequence);
         let Written { decision, series, .. } = self.visible(sequence, self.delays.0);
+        let white_balance = decision
+            .map_or_else(|| self.gains(), |d| self.manual_gains().unwrap_or(d.white_balance).map(|g| g * d.predictive));
+        let shading_mix = self.line.map_or(0., |l| l.position(white_balance));
+        let colour_matrix = self.line.map_or(self.matrix, |l| l.matrix(shading_mix));
         if let Some(d) = decision {
             return Processing {
                 exposure: Exposure { gain: d.gain, ..exposure },
                 focus,
                 digital_gain: d.isp_gain,
-                white_balance: self.manual_gains().unwrap_or(d.white_balance).map(|g| g * d.predictive),
-                colour_matrix: self.matrix,
+                white_balance,
+                shading_mix,
+                colour_matrix,
                 light: Some(d.light),
                 decided_from: Some(d.sequence),
                 series,
@@ -705,8 +714,9 @@ impl ControlLoop {
             exposure,
             focus,
             digital_gain: missing.clamp(1.0, Self::DIGITAL_GAIN),
-            white_balance: self.gains(),
-            colour_matrix: self.matrix,
+            white_balance,
+            shading_mix,
+            colour_matrix,
             light: None,
             decided_from: None,
             series,
@@ -730,6 +740,9 @@ impl ControlLoop {
         }
         if self.decision.is_none() && (!self.manual.spot || !self.whole) {
             self.white_balance.update(stats);
+            if let Some(line) = self.line {
+                self.white_balance.gains = self.white_balance.gains.map(|g| line.balance(g));
+            }
             self.whole |= !self.manual.spot && self.white_balance.gains.is_some();
         }
         let written = self.requested.map_or(self.written[0].settings.focus, |r| r.focus);

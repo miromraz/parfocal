@@ -171,7 +171,7 @@ fn find_cameras(profiles: &Profiles, mains_hz: Option<u32>, devices: &mut Device
             if generic {
                 camera.use_generic();
             }
-            camera.stock = stock;
+            camera.set_stock(stock);
             camera.services = resolved.services;
             camera.mains_hz = mains_hz;
             camera.flash = flash;

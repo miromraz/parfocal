@@ -591,7 +591,9 @@ impl Raw {
         let whole = Rect { left: 0, top: 0, width: raw.width, height: raw.height };
         let mut raws: Vec<_> = frames
             .iter()
-            .map(|(_, buffer, used)| (buffer, isp_settings(tuning.as_ref(), used, line_ns, (whole, None))))
+            .map(|(_, buffer, used)| {
+                (buffer, isp_settings(tuning.as_ref(), used, (raw.width, raw.height), line_ns, (whole, None)))
+            })
             .collect();
         let last = plan.before || plan.kind == Kind::Single;
         let (frame, _, used) = if last { frames.last() } else { frames.first() }.ok_or(io::ErrorKind::NotFound)?;

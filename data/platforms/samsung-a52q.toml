@@ -102,6 +102,7 @@ board = "samsung,a52q"
 sensor = "galaxycore,gc5035"
 at = { of_node = "camera@3f" }
 label = "Macro Camera"
+tuning = "galaxycore,gc5035-macro.toml"
 
 [[module.service]]
 readout = [2576, 1932]
