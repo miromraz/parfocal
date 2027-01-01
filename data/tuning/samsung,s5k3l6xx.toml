@@ -50,5 +50,5 @@ even = true
 [processor]
 read = [0.35, 0.27]
 shot = 0.145
-live = { luma = 1.5, chroma = 4.0, sharpness = 2.0 }
-photo = { luma = 1.3, chroma = 2.0, sharpness = 2.0 }
+live = { luma = 0.7, chroma = 2.0, sharpness = 2.0 }
+photo = { luma = 1.0, chroma = 3.0, sharpness = 2.0 }

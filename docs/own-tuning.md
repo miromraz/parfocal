@@ -211,7 +211,25 @@ that is not listed here leaves the picture as it is.
   follows from the gain, the brightness, the curves and the correction of the lens shading, so it grows towards the corners.
 * The filter over time keeps up to 3/4 of the earlier picture where a place in the quarter-size picture
   has changed by less than 1.5 levels plus two standard deviations of its noise.
-* The sharpening adds `sharpness` times the difference from a Gaussian mean of one pixel. 2 is the most.
+* The sharpening adds `sharpness` times the difference from a Gaussian mean of one pixel. 2 is the most. Before that,
+  9 % of the standard deviation of the noise is taken off each difference, so what is left of the noise stays as it is.
+  Edges lose next to nothing. More than that cost detail and hardly removed noise.
+
+The noise of live pictures also depends on how much IFE shrinks them. Parfocal calculates this for white noise, a
+bilinear demosaic and the mean over the area. A new sensor therefore needs its measured noise and a
+strength, which is 1 or less for live pictures. Measured on IFE's own pictures, the share of the noise of one raw pixel is:
+
+|Camera|Calculated|Measured in the dark|Measured with light|
+|---|---:|---:|---:|
+|Main|0.38|0.25 to 0.26|0.44 to 0.48|
+|Ultra-wide|0.41|0.29 to 0.30|0.44 to 0.56|
+|Front|0.32|0.31 to 0.34|0.46 to 0.47|
+|Macro|0.35|0.34 to 0.36|0.49 to 0.50|
+|Depth|0.35|0.40|—|
+
+The first two contain their colour matrix, which strengthens the noise 1.5 times. In the dark IFE cuts off a part of it
+at black. With light there is up to 1.45 times as much noise as calculated. The reason is not known yet, and the
+strengths make up for it.
 
 Three more settings stand at the top of the file and also work without `[processor]`:
 
@@ -222,7 +240,7 @@ Three more settings stand at the top of the file and also work without `[process
 * `colours` is one colour matrix for all lights, from balanced sensor colours to sRGB. Each row adds up to 1, so grey
   stays grey. Entries under `[[colour_matrix]]` from `calibrate-colour` replace it.
 
-The noise of the main camera comes from raw frames of a Galaxy A52. The other numbers were fitted on 1 January 2027
+The noise of each camera comes from raw frames of a Galaxy A52. The other numbers were fitted on 1 January 2027
 on pictures: our result against the Android picture of the same raw frame. No value was taken from the
 manufacturer's tuning. All numbers below are for brightness from 0 to 255.
 
@@ -248,36 +266,61 @@ local tone mapping by Android, so there is none here either. In daylight from a 
 The first four columns are from gain 60.8, the others from 31.75. "Before" is the GPU path, calculated on a PC. Very dark
 parts come out too bright because BPS cuts off the noise below black, which raises the mean.
 
+The other cameras, fitted in the same way. Every scene was weighted equally, the rest is the median in stops:
+
+|Camera|Scenes|Rest|Mean of one photo before|ours|Android|
+|---|---:|---:|---:|---:|---:|
+|Ultra-wide|3|-0.11 to +0.09|63.4|119.2|118.1|
+|Front|2|0.00 and +0.02|62.5|113.0|112.6|
+|Macro|2|-0.01 and +0.02|64.3|98.1|98.4|
+
+There is no Android picture of the depth camera, so it has neither a falloff nor a curve.
+
 ### Noise and detail
 
-|Main camera|Gain|Noise, darker / brighter flat parts|Colour noise U, V|Flicker|Detail, coarse to fine|Overshoot|
-|---|---:|---:|---:|---:|---:|---:|
-|Live 1440x1080, before the filters|31.75|2.55 / 2.10|8.3, 4.9|2.31|.21 .08 .04 .02|3 %|
-|ours|31.75|1.01 / 0.73|1.0, 0.7|0.49|.28 .14 .08 .04|14 %|
-|Android|31.75|4.02 / 2.89|1.7, 0.8|2.01|.29 .17 .13 .06|28 %|
-|Live, before the filters|60.8|3.86 / 3.98|9.2, 7.9|4.03|.21 .13 .11 .09|8 %|
-|ours|60.8|1.31 / 1.59|1.0, 0.9|0.73|.19 .09 .08 .06|6 %|
-|Android|60.8|3.10 / 3.48|1.0, 1.1|2.37|.22 .09 .07 .06|10 %|
-|Photo 4624x3468, GPU path|27|2.66 / 2.24|3.4, 2.1|—|.19 .06 .01 .01|6 %|
-|ours|27|2.65 / 1.77|0.3, 0.2|—|.24 .12 .07 .05|11 %|
-|Android|27|2.43 / 1.48|0.1, 0.2|—|.33 .17 .10 .05|23 %|
-|Photo, GPU path|31.75|2.78 / 2.33|4.0, 2.3|—|.16 .04 .01 .00|6 %|
-|ours|31.75|2.30 / 1.55|0.4, 0.1|—|.20 .08 .04 .00|9 %|
-|Android|31.75|3.32 / 1.60|0.2, 0.0|—|.33 .14 .06 .04|36 %|
-|Photo, GPU path|60.8|4.93 / 3.76|4.7, 3.3|—|.22 .17 .09 .04|—|
-|ours|60.8|2.06 / 3.74|0.4, 0.3|—|.24 .14 .11 .07|—|
-|Android|60.8|3.11 / 2.56|0.2, 0.1|—|.20 .17 .12 .06|—|
+Photos, each from a recorded raw frame of which the Android picture is known, as "GPU path → ours (Android)":
 
-* The live rows start from recorded inputs of IPE. Brightness and colours were first fitted to the Android
-  picture, in place of our own IFE. The photos are as they come out. The GPU path was calculated on a PC and stays
-  darker, which also makes its noise smaller.
-* Detail is the amplitude in textured blocks for four bands up to half a cycle per pixel, against a coarser band.
+|Camera|Gain|Noise, darker / brighter flat parts|Colour noise U, V|Detail, coarse to fine|Overshoot|
+|---|---:|---:|---:|---:|---:|
+|Main|31.8|2.78 → 1.77 (3.32) / 2.33 → 1.27 (1.60)|4.0, 2.3 → 0.4, 0.2 (0.2, 0.0)|.16 .04 .01 .00 → .21 .09 .02 .00 (.33 .14 .06 .04)|6 → 9 (36) %|
+|Ultra-wide|12.1|3.62 → 2.11 (2.53) / 3.04 → 1.83 (1.56)|4.7, 3.0 → 0.5, 0.4 (0.2, 0.2)|.17 .09 .05 .04 → .21 .11 .08 .04 (.19 .06 .02 .01)|6 → 7 (8) %|
+|Front|39.2|3.58 → 3.68 (3.22) / 2.87 → 1.76 (1.58)|3.8, 3.1 → 0.4, 0.3 (0.2, 0.1)|.26 .08 .03 .01 → .35 .16 .09 .06 (.42 .16 .06 .02)|— → 19 (11) %|
+|Macro|16.9|4.86 → 3.31 (5.95) / 3.93 → 1.96 (4.71)|7.9, 4.0 → 0.4, 0.2 (0.6, 0.4)|.40 .33 .23 .14 → .37 .36 .32 .19 (.45 .38 .31 .19)|—|
+|Depth|16|6.31 → 2.87 / 4.67 → 1.66|—|.15 .05 .03 .02 → .18 .08 .06 .04|—|
+
+Live pictures of 1440x1080, recorded from our own IFE, as "before → after the filters":
+
+|Camera, scene|Gain|Noise, middle / outside|Colour noise U, V|Flicker|Detail, coarse to fine|
+|---|---:|---:|---:|---:|---:|
+|Main, dark|128|4.65 → 1.09 / 6.18 → 1.20|5.3, 5.4 → 0.4, 0.4|4.96 → 0.65|—|
+|Main, lit|8.2|1.81 → 1.12 / 2.22 → 1.35|2.1, 2.0 → 0.3, 0.3|2.04 → 0.74|1.19 1.61 1.92 1.92|
+|Ultra-wide, dark|64|8.44 → 1.08 / 11.95 → 1.10|9.2, 10.2 → 0.7, 0.7|8.91 → 0.63|—|
+|Ultra-wide, lit|23.1|5.94 → 1.06 / 8.45 → 1.19|8.2, 8.8 → 0.9, 1.0|7.67 → 0.83|1.04 1.14 1.33 1.02|
+|Front, dark|114.6|5.68 → 0.93 / 7.68 → 1.10|5.4, 4.4 → 0.5, 0.5|6.38 → 0.66|—|
+|Front, lit|42.7|6.11 → 2.50 / 7.54 → 3.19|6.7, 3.6 → 1.0, 0.6|7.76 → 2.10|1.36 1.92 2.42 2.59|
+|Macro, dark|28.9|7.27 → 1.48 / 8.67 → 1.63|4.8, 5.3 → 0.4, 0.5|7.27 → 0.97|—|
+|Macro, lit|2.9|2.86 → 1.41 / 3.27 → 1.65|1.9, 1.8 → 0.4, 0.4|3.31 → 0.95|1.08 1.39 1.59 1.56|
+|Depth, dark|53.3|11.99 → 3.24 / 11.94 → 3.17|—|10.76 → 2.02|—|
+
+* The live rows used to start from what Android's IFE gives to IPE. That one smooths the noise already, which hid two
+  faults: the filters did not know of the digital gain, and sharpening made what was left of the noise stronger. In a
+  dark room the main camera was noisier with the filters than without.
+* In the same measure, Android's live pictures have noise of 2.9 to 4.0 on the main camera, 0.6 to 1.2 on the
+  ultra-wide and 1.3 to 2.2 on the macro camera, but in other scenes.
+* The GPU path was calculated on a PC and stays darker, which also makes its noise smaller.
+* Detail of photos is the amplitude in textured blocks for four bands up to half a cycle per pixel, against a coarser band.
   The noise of the 16 flat blocks nearest in brightness and distance from the centre is subtracted. An average over all
   flat blocks left nothing of a known texture at high gain.
-* The matrix below is not in these rows. It makes the noise before the filters 1.45 times as strong in brightness and 1.95 times
-  in colour, measured behind BPS.
+* `luma` of the live pictures is the lowest of 0.5, 0.7, 0.85 and 1 that left little noise and kept the detail of the
+  lit scene: 0.5 for the main camera, 0.7 for the ultra-wide, 0.85 for front and macro and 1 for the depth camera.
+* Detail of live pictures is what the picture has in common with the mean of eight later frames, in the same bands. 1 is
+  the detail of IFE's picture, and sharpening makes it more.
+* The depth camera is nearly grey and has no Android picture. Its frames are our own.
 
 ### Colours
+
+Only the main and the ultra-wide camera have a matrix. The one of the ultra-wide camera was fitted like the one below and goes 0.78 of
+the way. For the macro and the front camera, the recordings of today showed no gain from a matrix.
 
 The matrix of the main camera comes from eight photos: four under warm lamps (2300 to 2700 K), three with flash and one
 in daylight from a window. They mostly show beige and grey, hardly any red or blue and no green, which is too little for
@@ -304,7 +347,7 @@ which come from Android.
 
 ## Hardware limits
 
-This section is from before the settings above and still holds for the other cameras.
+This section is from before the settings above.
 
 The tree-free IFE already accepts a black offset, gains, matrix, sRGB and
 lens grid. It now receives interpolated grids. The public BPS and IPE paths
