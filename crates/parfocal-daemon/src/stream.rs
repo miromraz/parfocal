@@ -140,6 +140,8 @@ pub struct StockTuning {
     photos: Option<Arc<[u8]>>,
     merged: Option<Arc<[u8]>>,
     all_pixels: Option<Arc<[u8]>>,
+    /// Nothing of this is the manufacturer's.
+    own: bool,
 }
 
 fn read_tree(path: &Path) -> io::Result<Arc<[u8]>> {
@@ -190,7 +192,17 @@ impl StockTuning {
             photos: read("-photo"),
             merged: read("-photo-merged"),
             all_pixels: read("-photo-full"),
+            own: false,
         }
+    }
+
+    /// Our own settings, unless there is something from the manufacturer.
+    pub fn or_own(self, tuning: Option<&Tuning>, raw: (u32, u32)) -> Self {
+        let none = self.pictures.is_none() && self.video.is_none() && self.photos.is_none();
+        let own = tuning.filter(|_| none).and_then(|t| Some((t.processor?, t.black_level?[0].into())));
+        let Some((processor, black)) = own else { return self };
+        let [pictures, photos] = parfocal_pipeline::own_tuning(&processor, black, raw).map(|tree| Some(tree.into()));
+        Self { pictures, photos, own: true, ..self }
     }
 
     pub fn merges(&self, raw: &[(u32, u32)], services: &[ControlService]) -> bool {
@@ -357,7 +369,7 @@ impl SoftIspCamera {
     }
 
     pub fn set_stock(&mut self, stock: StockTuning) {
-        if stock.pictures.is_some() || stock.video.is_some() || stock.photos.is_some() {
+        if !stock.own && (stock.pictures.is_some() || stock.video.is_some() || stock.photos.is_some()) {
             if let Some(t) = &mut self.tuning {
                 t.noise = None;
                 t.calibration = None;
@@ -1956,6 +1968,7 @@ pub(crate) mod tests {
             photos: tree("photos"),
             merged: None,
             all_pixels: None,
+            own: false,
         };
         let plan =
             |stock: &StockTuning, w, h| stock.plan(Mode { format: output_format(w, h, NV12).unwrap(), fps: (30, 1) });
@@ -1985,6 +1998,20 @@ pub(crate) mod tests {
         let size = (4608, 3456);
         assert_eq!(plan(&all, 4608, 3456), (Some(StreamUse::Photo { size }), all.photos.clone()));
         assert_eq!(plan(&StockTuning { photos: None, ..all }, 4608, 3456).0, None);
+    }
+
+    #[test]
+    fn own_settings_fill_in_for_missing_ones() {
+        let tuning = Tuning::parse(include_str!("../../../data/tuning/samsung,s5kgw1p.toml")).unwrap();
+        let filled = |stock: StockTuning| stock.or_own(Some(&tuning), (4624, 3468));
+        let own = filled(StockTuning::default());
+        for tree in [&own.pictures, &own.photos] {
+            parfocal_pipeline::check_stock_tuning(tree.as_ref().unwrap()).unwrap();
+        }
+        assert!(own.own && own.video.is_none());
+        let imported = filled(StockTuning { video: Some(Arc::from(&b"video"[..])), ..Default::default() });
+        assert!(!imported.own && imported.pictures.is_none());
+        assert!(StockTuning::default().or_own(None, (4624, 3468)).pictures.is_none());
     }
 
     #[test]
