@@ -205,6 +205,10 @@ impl Profiles {
             if m.rotation.is_some_and(|r| !matches!(r, 0 | 90 | 180 | 270)) {
                 return Err(format!("module {}: rotation has to be 0, 90, 180 or 270", m.sensor));
             }
+            let fits = |n: u32| (2..=16384).contains(&n) && n % 2 == 0;
+            if m.service.iter().flat_map(|s| &s.sizes).any(|&(w, h)| !fits(w) || !fits(h)) {
+                return Err(format!("module {}: NV12 dimensions must be even and between 2 and 16384", m.sensor));
+            }
             if self.modules.iter().any(|q| {
                 (&q.board, &q.soc, &q.family, &q.sensor, &q.at) == (&m.board, &m.soc, &m.family, &m.sensor, &m.at)
             }) {
@@ -272,6 +276,15 @@ impl Profiles {
 
 fn position(list: &[String], item: &str) -> Option<usize> {
     list.iter().position(|have| have == item)
+}
+
+#[cfg(test)]
+#[test]
+fn service_sizes_have_to_fit_an_nv12_frame() {
+    for size in ["4294967295, 720", "641, 480", "640, 481", "0, 480"] {
+        let text = format!("[[module]]\nsensor='x'\n[[module.service]]\nreadout=[1280,720]\nsizes=[[{size}]]");
+        assert!(Profiles::default().add(&text).is_err(), "{size}");
+    }
 }
 
 impl ModuleSelector {
