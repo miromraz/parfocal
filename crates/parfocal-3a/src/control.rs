@@ -113,6 +113,8 @@ pub struct ControlLoop {
     whole: bool,
     view: u32,
     steady: u32,
+    /// For how many more decisions a touch counts as changed.
+    changed: u32,
     every: u32,
     measured: u32,
     /// Separate, so that a driver adjustment does not cause a retry.
@@ -245,6 +247,7 @@ impl ControlLoop {
             whole: gains.is_some(),
             view: 0,
             steady: 0,
+            changed: 0,
             every: ((1e9 / 30.0 / frame_ns.0).round() as u32).max(1),
             measured: 0,
             requested: None,
@@ -327,6 +330,7 @@ impl ControlLoop {
 
     /// Manual values still win. A decision before `initial` is in force from the start.
     pub fn follow(&mut self, decision: Decision) -> Decision {
+        self.changed = if decision.touch == Touch::Changed { 15 } else { self.changed.saturating_sub(1) };
         self.white_balance.gains = Some(decision.white_balance);
         self.whole = true;
         self.steady = if decision.settled { self.steady.saturating_add(1) } else { 0 };
@@ -559,8 +563,13 @@ impl ControlLoop {
         Some(self.guided.unwrap_or_else(|| own.state()))
     }
 
+    /// `Changed` lasts for some frames, so that readers that come only now and then see it.
     pub fn touch(&self) -> Touch {
-        self.decision.map_or(Touch::None, |d| d.touch)
+        let touch = self.decision.map_or(Touch::None, |d| d.touch);
+        if touch != Touch::None && self.changed > 0 {
+            return Touch::Changed;
+        }
+        touch
     }
 
     pub fn trigger_focus(&mut self) {
@@ -1339,6 +1348,24 @@ mod tests {
             touch: Touch::None,
             merge: None,
         }
+    }
+
+    #[test]
+    fn a_change_under_a_touch_stays_visible_for_a_while() {
+        let mut control = ControlLoop::new(RANGE, Some(&tuning(2, 2)), FRAME_NS, None).unwrap();
+        for (sequence, touch, seen) in [
+            (1, Touch::Done, Touch::Done),
+            (2, Touch::Changed, Touch::Changed),
+            (3, Touch::Done, Touch::Changed),
+            (17, Touch::None, Touch::None),
+        ] {
+            control.follow(Decision { touch, ..decision(sequence, 1500) });
+            assert_eq!(control.touch(), seen, "{sequence}");
+        }
+        for sequence in 18..40 {
+            control.follow(Decision { touch: Touch::Done, ..decision(sequence, 1500) });
+        }
+        assert_eq!(control.touch(), Touch::Done);
     }
 
     #[test]
