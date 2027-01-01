@@ -224,9 +224,8 @@ impl ControlLoop {
         if delays.0 == 0 || delays.1 == 0 {
             return None;
         }
-        let matrices = tuning.map_or(&[][..], |t| &t.colour_matrix);
         let identity = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-        let matrix = matrices.get(matrices.len() / 2).map_or(identity, |m| m.rows);
+        let matrix = tuning.and_then(Tuning::matrix).unwrap_or(identity);
         let first = Exposure { lines: limits.fast_lines / 3, gain: limits.min_gain * 2.0 };
         let want = start.map_or(limits.nearest(first), |s| exposure.split(limits.nearest(s.exposure).total()));
         let mut focus = match range.focus {

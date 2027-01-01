@@ -27,6 +27,8 @@ pub struct Tuning {
     /// of a sensor of 4:3.
     #[serde(default, deserialize_with = "falloff")]
     pub lens_falloff: Option<LensShading>,
+    /// Instead of a measured `colour_matrix`: one matrix for all lights.
+    pub colours: Option<[[f32; 3]; 3]>,
     /// Without it, light is shown with the sRGB curve alone.
     pub tones: Option<Tones>,
     pub calibration: Option<[Calibration; 2]>,
@@ -268,6 +270,11 @@ impl Tuning {
         [n.read / (span * span), n.shot / span]
     }
 
+    /// The matrix in use without `calibration`. Of the measured ones, that of the middle light.
+    pub fn matrix(&self) -> Option<[[f32; 3]; 3]> {
+        self.colour_matrix.get(self.colour_matrix.len() / 2).map(|m| m.rows).or(self.colours)
+    }
+
     pub fn shading(&self) -> Option<&LensShading> {
         self.measured_shading().or(self.lens_falloff.as_ref())
     }
@@ -334,6 +341,9 @@ impl Tuning {
         }
         if t.tones.is_some_and(|t| !(0.5..=3.0).contains(&t.contrast) || !(0.01..=100.0).contains(&t.knee)) {
             return fail("tones needs a contrast of 0.5 to 3 and a knee of 0.01 to 100");
+        }
+        if t.colours.iter().flatten().any(|row| !(0.99..=1.01).contains(&row.iter().sum::<f32>())) {
+            return fail("each row of colours needs the sum 1, so that grey stays grey");
         }
         if let Some([a, b]) = &t.calibration {
             if t.lens_shading.is_some() || !t.colour_matrix.is_empty() {
@@ -482,6 +492,15 @@ mod tests {
     }
 
     #[test]
+    fn measured_matrices_come_first() {
+        let fitted = "colours = [[1.5, -0.25, -0.25], [-0.5, 2.0, -0.5], [0.0, -1.0, 2.0]]";
+        let measured = "[[colour_matrix]]\ntemperature_k = 4000\nrows = [[1, 0, 0], [0, 1, 0], [0, 0, 1]]";
+        let matrix = |text: String| Tuning::parse(&format!("{MINIMAL}{text}")).unwrap().matrix().unwrap();
+        assert_eq!(matrix(fitted.into())[1], [-0.5, 2.0, -0.5]);
+        assert_eq!(matrix(format!("{fitted}\n{measured}"))[1], [0.0, 1.0, 0.0]);
+    }
+
+    #[test]
     fn computed_noise_model() {
         let mut t = Tuning::parse(MINIMAL).unwrap();
         let size = (4032, 3024);
@@ -525,6 +544,7 @@ mod tests {
             format!("{MINIMAL}lens = {{ min = 9, max = 5, default = 7 }}"),
             format!("{MINIMAL}lens = {{ min = 5, max = 9, default = 0 }}"),
             MINIMAL.replace("bit_depth", "bit_dept"),
+            format!("{MINIMAL}colours = [[1.5, 0, 0], [0, 1, 0], [0, 0, 1]]"),
             include_str!("../../../data/tuning/samsung,s5kgw1p.toml").replace("sharpness = 2.0", "sharpness = 2.1"),
             format!("{MINIMAL}[lens_shading]\ncolumns = 2\nrows = 2\nr = [1.0]\ngr = []\ngb = []\nb = []\n"),
         ];
