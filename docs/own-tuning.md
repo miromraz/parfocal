@@ -287,17 +287,17 @@ of imx219, imx296, imx477, imx708 and ov5647), at 4300 K. The fit sets one numbe
 Leaving out all photos of one light changes their error by at most 0.3 levels, and neither more free numbers nor one
 matrix per light gained more than that.
 
-|Photo|Distance from grey: before|ours|Android|Error in U and V: GPU path|before|ours|ours with Android's cast|
-|---|---:|---:|---:|---:|---:|---:|---:|
-|Lamp, gain 31.75|9.0|15.8|28.3|23.6|19.4|13.0|3.5|
-|Lamp, gain 27|8.6|15.5|19.4|15.2|11.5|6.6|7.8|
-|Lamp, gain 60.8|3.9|6.0|13.4|10.5|10.3|8.9|4.0|
-|Flash|2.8|4.9|5.7|6.5|7.3|8.7|2.1|
-|Window|2.0|3.6|2.7|2.5|2.4|3.1|1.7|
+|Photo|Distance from grey: before|matrix|complete|Android|Error in U and V: before|matrix|complete|GPU path|
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+|Lamp, gain 31.75|9.0|15.8|26.1|28.3|19.4|13.0|6.2|15.1|
+|Lamp, gain 27|8.6|15.5|25.5|19.4|11.5|6.6|7.6|6.9|
+|Lamp, gain 60.8, over 2 stops too dark|3.9|6.0|13.6|13.4|10.3|8.9|11.6|8.5|
+|Flash|2.8|4.9|4.6|5.7|7.3|8.7|2.3|3.7|
+|Window|2.0|3.6|3.0|2.7|2.4|3.1|1.6|1.7|
 
-Most of what is left is not saturation. Android leaves a warm cast on grey: under lamps about +0.27 stops of red and -0.15 of blue,
-with flash +0.12 and -0.11, in daylight almost none. It also differs between photos: at gain 27 the mean is too strong. A matrix that keeps grey cannot do that, the white balance would
-have to. Without it, grey and nearly grey scenes come out slightly further from Android than before the matrix.
+"Before" and "matrix" use Android's white balance for the same frame. "Complete" and the GPU path have the matrix and our
+own white balance with its warmth, see [own control](own-control.md#warm-light). Most of what the matrix left was not
+saturation but this warmth.
 
 The programs of both photo processors and of the filter over time still need the driver's template files,
 which come from Android.

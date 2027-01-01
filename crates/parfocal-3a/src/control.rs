@@ -1,4 +1,4 @@
-use crate::white_balance::LightLine;
+use crate::white_balance::{LightLine, Warmth};
 use crate::{
     light_index, AutoFocus, AutoWhiteBalance, ContrastFocus, Decision, Exposure, ExposureLimits, FocusState,
     FrameStats, GainModel, GreyWorld, Light, MeanLumaExposure, Touch, Tuning,
@@ -107,6 +107,7 @@ pub struct ControlLoop {
     /// White balance, temperature and colour matrix while they are locked.
     white: Option<([f32; 3], f32, Option<[f32; 9]>)>,
     matrix: [[f32; 3]; 3],
+    warmth: Option<Warmth>,
     exposure: MeanLumaExposure,
     white_balance: GreyWorld,
     focus: Option<ContrastFocus>,
@@ -250,6 +251,7 @@ impl ControlLoop {
             white: None,
             line: tuning.and_then(|t| t.calibration.as_ref()).map(LightLine::new),
             matrix,
+            warmth: tuning.and_then(Tuning::warmth),
             exposure,
             white_balance: GreyWorld { gains, response: tuning.and_then(|t| t.colour_response) },
             focus,
@@ -333,7 +335,8 @@ impl ControlLoop {
     }
 
     fn gains(&self) -> [f32; 3] {
-        self.manual_gains().or(self.white_balance.gains).unwrap_or([1.0; 3])
+        let automatic = || self.white_balance.gains.map(|g| self.warmth.map_or(g, |w| w.keep(g)));
+        self.manual_gains().or_else(automatic).unwrap_or([1.0; 3])
     }
 
     fn manual_gains(&self) -> Option<[f32; 3]> {
@@ -1045,6 +1048,39 @@ mod tests {
         let seen = run(&mut control, &mut sensor, std::iter::repeat_n(5e-4, 40));
         assert!((seen[39] / f64::from(ControlLoop::TARGET) - 1.0).abs() < 0.12, "{seen:.3?}");
         assert_eq!(control.gains(), gains, "one object changed the white balance");
+    }
+
+    #[test]
+    fn only_our_automatic_white_balance_leaves_lamps_warm() {
+        let (day, lamp) = ([2.0, 1.0, 1.6], [1.0, 1.0, 2.8]);
+        let warm = Tuning { colour_response: Some([1.0; 2]), warmth: Some(0.2), ..tuning(2, 2) };
+        let started = |tuning: &Tuning, gains| {
+            let start = Reached { white_balance: Some(gains), ..Exposure { lines: 1000, gain: 2.0 }.into() };
+            ControlLoop::new(RANGE, Some(tuning), FRAME_NS, Some(start)).unwrap()
+        };
+        let used = |control: &ControlLoop| control.processing(9).white_balance;
+        assert_eq!(used(&started(&warm, day)), day);
+
+        let mut control = started(&warm, lamp);
+        let shown = used(&control);
+        assert!(shown[0] > 1.1 && shown[2] < 2.6, "{shown:?}");
+        assert_eq!(control.reached().white_balance, Some(lamp), "the next stream would be warmer");
+        for lock_white in [true, false] {
+            control.set_manual(Manual { lock_white, ..Default::default() });
+            assert_eq!(used(&control), shown);
+        }
+        // A colour that the user chose, and one that an app read back.
+        for gains in [lamp, shown] {
+            control.set_manual(Manual { white_balance: Some(gains), ..Default::default() });
+            assert_eq!(used(&control), gains);
+        }
+
+        let measured =
+            crate::ColourMatrix { temperature_k: 4000, rows: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]] };
+        assert_eq!(used(&started(&Tuning { colour_matrix: vec![measured], ..warm.clone() }, lamp)), lamp);
+        let mut control = started(&warm, lamp);
+        control.follow(Decision { white_balance: lamp, predictive: 1.0, ..decision(0, 1000) });
+        assert_eq!(control.processing(0).white_balance, lamp, "the service decides itself");
     }
 
     #[test]

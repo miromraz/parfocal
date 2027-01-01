@@ -1,3 +1,4 @@
+use crate::white_balance::Warmth;
 use serde::{Deserialize, Deserializer};
 use std::fmt;
 
@@ -42,6 +43,9 @@ pub struct Tuning {
     /// How strongly the sensor sees red and blue against green, compared with the Samsung GW1P.
     /// With this, white balance looks for the colours of usual lights. Without it, it makes the mean grey.
     pub colour_response: Option<[f32; 2]>,
+    /// How many stops of red automatic white balance leaves in the picture for each stop that red is stronger
+    /// against blue than in daylight. Needs `colour_response`. Not used with measured matrices.
+    pub warmth: Option<f32>,
     /// For the image processors of Titan 170, where the manufacturer's tuning is missing.
     pub processor: Option<Processor>,
 }
@@ -275,6 +279,12 @@ impl Tuning {
         self.colour_matrix.get(self.colour_matrix.len() / 2).map(|m| m.rows).or(self.colours)
     }
 
+    pub(crate) fn warmth(&self) -> Option<Warmth> {
+        let measured = self.calibration.is_some() || !self.colour_matrix.is_empty();
+        let amount = self.warmth.filter(|_| !measured)?;
+        Some(Warmth { amount, response: self.colour_response? })
+    }
+
     pub fn shading(&self) -> Option<&LensShading> {
         self.measured_shading().or(self.lens_falloff.as_ref())
     }
@@ -370,6 +380,9 @@ impl Tuning {
         }
         if t.colour_response.iter().flatten().any(|c| !(0.25..=4.0).contains(c)) {
             return fail("colour_response needs factors around 1");
+        }
+        if t.warmth.is_some_and(|w| !(0.0..=0.5).contains(&w) || t.colour_response.is_none()) {
+            return fail("warmth needs colour_response and 0 to 0.5 stops");
         }
         for e in t.exposure.iter().chain(&t.video_exposure) {
             let steps = e.steps.iter().all(|(gain, us)| gain.is_finite() && us.is_finite() && *gain > 0.0 && *us > 0.0);
@@ -546,6 +559,8 @@ mod tests {
             MINIMAL.replace("bit_depth", "bit_dept"),
             format!("{MINIMAL}colours = [[1.5, 0, 0], [0, 1, 0], [0, 0, 1]]"),
             include_str!("../../../data/tuning/samsung,s5kgw1p.toml").replace("sharpness = 2.0", "sharpness = 2.1"),
+            format!("{MINIMAL}warmth = 0.1"),
+            format!("{MINIMAL}colour_response = [1, 1]\nwarmth = 1"),
             format!("{MINIMAL}[lens_shading]\ncolumns = 2\nrows = 2\nr = [1.0]\ngr = []\ngb = []\nb = []\n"),
         ];
         for text in bad {
