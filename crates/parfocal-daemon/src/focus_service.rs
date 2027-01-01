@@ -497,14 +497,15 @@ fn unpack_quickly(_: &[u8], _: &mut [u8]) -> usize {
 
 fn greeting(socket: &mut UnixStream) -> io::Result<([u8; GREETING], Option<File>)> {
     let mut data = [0; GREETING];
-    // Aligned for `cmsghdr`, and room for one descriptor.
-    let mut control = [0u64; 8];
+    let mut control = [0u64; 3];
     let mut part = libc::iovec { iov_base: data.as_mut_ptr().cast(), iov_len: data.len() };
     // SAFETY: all zero is a valid msghdr. Its pointers are set to memory that outlives the
     // call, with the right lengths.
     let mut message: libc::msghdr = unsafe { mem::zeroed() };
     (message.msg_iov, message.msg_iovlen) = (&mut part, 1);
-    (message.msg_control, message.msg_controllen) = (control.as_mut_ptr().cast(), mem::size_of_val(&control) as _);
+    // CMSG_SPACE includes padding that Linux can fill with a second descriptor.
+    let length = unsafe { libc::CMSG_LEN(size_of::<libc::c_int>() as u32) } as usize;
+    (message.msg_control, message.msg_controllen) = (control.as_mut_ptr().cast(), length as _);
     // SAFETY: see above.
     let got = unsafe { libc::recvmsg(socket.as_raw_fd(), &mut message, libc::MSG_CMSG_CLOEXEC) };
     let got = usize::try_from(got).map_err(|_| io::Error::last_os_error())?;
@@ -517,9 +518,12 @@ fn greeting(socket: &mut UnixStream) -> io::Result<([u8; GREETING], Option<File>
         let header = libc::CMSG_FIRSTHDR(&message);
         let carries = !header.is_null()
             && ((*header).cmsg_level, (*header).cmsg_type) == (libc::SOL_SOCKET, libc::SCM_RIGHTS)
-            && (*header).cmsg_len as usize == libc::CMSG_LEN(mem::size_of::<libc::c_int>() as u32) as usize;
+            && (*header).cmsg_len as usize == length;
         carries.then(|| File::from_raw_fd(libc::CMSG_DATA(header).cast::<libc::c_int>().read_unaligned()))
     };
+    if message.msg_flags & libc::MSG_CTRUNC != 0 {
+        return Err(unknown("phase descriptors"));
+    }
     socket.read_exact(&mut data[got..])?;
     Ok((data, file))
 }
@@ -535,22 +539,39 @@ pub(crate) mod tests {
         time::{Duration, Instant},
     };
 
-    fn send_with_file(socket: &UnixStream, data: &[u8], file: &File) {
+    fn send_with_files(socket: &UnixStream, data: &[u8], files: &[&File]) {
         let mut control = [0u64; 3];
+        assert!((1..=2).contains(&files.len()));
+        let size = (4 * files.len()) as u32;
         let mut part = libc::iovec { iov_base: data.as_ptr().cast_mut().cast(), iov_len: data.len() };
         // SAFETY: as in `greeting`.
         unsafe {
             let mut message: libc::msghdr = mem::zeroed();
             (message.msg_iov, message.msg_iovlen) = (&mut part, 1);
             message.msg_control = control.as_mut_ptr().cast();
-            message.msg_controllen = libc::CMSG_SPACE(4) as _;
+            message.msg_controllen = libc::CMSG_SPACE(size) as _;
             let header = libc::CMSG_FIRSTHDR(&message);
             (*header).cmsg_level = libc::SOL_SOCKET;
             (*header).cmsg_type = libc::SCM_RIGHTS;
-            (*header).cmsg_len = libc::CMSG_LEN(4) as _;
-            libc::CMSG_DATA(header).cast::<libc::c_int>().write_unaligned(file.as_fd().as_raw_fd());
+            (*header).cmsg_len = libc::CMSG_LEN(size) as _;
+            for (i, file) in files.iter().enumerate() {
+                libc::CMSG_DATA(header).cast::<libc::c_int>().add(i).write_unaligned(file.as_fd().as_raw_fd());
+            }
             assert_eq!(libc::sendmsg(socket.as_raw_fd(), &message, 0), data.len() as isize);
         }
+    }
+
+    #[test]
+    fn extra_phase_descriptors_are_closed() {
+        let (sender, mut receiver) = UnixStream::pair().unwrap();
+        let (writer, mut reader) = UnixStream::pair().unwrap();
+        let file = File::from(std::os::fd::OwnedFd::from(writer));
+        send_with_files(&sender, &[0; GREETING], &[&file, &file]);
+        drop(file);
+        let answer = greeting(&mut receiver);
+        reader.set_nonblocking(true).unwrap();
+        assert_eq!(reader.read(&mut [0]).unwrap(), 0);
+        assert!(answer.is_err());
     }
 
     fn statistics(sharpness: u64) -> Vec<u8> {
@@ -642,7 +663,7 @@ pub(crate) mod tests {
             (299, REST | CONTRAST, 298, 378, 2),
         ];
         let (path, server) = serve("focus", move |mut client| {
-            send_with_file(&client, &[&b"A3H3"[..], &[0; 92]].concat(), &shared);
+            send_with_files(&client, &[&b"A3H3"[..], &[0; 92]].concat(), &[&shared]);
             let mut view = [0; 40];
             client.read_exact(&mut view).unwrap();
             assert_eq!((&view[..4], Fields(&view).long(20), Fields(&view).long(36)), (&b"A3C2"[..], 100, 1));
@@ -702,7 +723,7 @@ pub(crate) mod tests {
         let script = [(1u32, 2100u32, 1u32), (0, 9000, 2), (0x10, 2000, 2), (0x20, 2000, 2), (0x30, 2050, 3)];
         let (path, server) = serve("focus-whole", move |mut client| {
             let greeting = [&b"A3H4"[..], &[0, 1995u32].map(u32::to_le_bytes).concat(), &[0; 84]].concat();
-            send_with_file(&client, &greeting, &shared);
+            send_with_files(&client, &greeting, &[&shared]);
             for (i, (flags, code, state)) in (1..).zip(script) {
                 let mut request = [0; 48 + 11];
                 client.read_exact(&mut request).unwrap();
