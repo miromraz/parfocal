@@ -2,7 +2,7 @@
 
 use crate::{raws::Numbers, Error, PhaseFrame, Result};
 use parfocal_discovery::MediaGraph;
-use parfocal_v4l2::{function, BayerOrder, BufferPool, FourCc, Frame, Link, MbusFormat, Subdev, VideoNode, Which};
+use parfocal_v4l2::{BayerOrder, BufferPool, FourCc, Frame, Link, MbusFormat, Subdev, VideoNode, Which};
 use std::{
     collections::HashSet,
     os::fd::{AsFd, BorrowedFd},
@@ -33,17 +33,9 @@ fn size(readout: (u32, u32)) -> Option<(u32, u32)> {
 }
 
 pub(crate) fn links(graph: &MediaGraph, route: &[Link], busy: &HashSet<u32>) -> Option<Vec<Link>> {
-    let name = |id: u32| graph.entities.get(&id).map(|e| e.name.as_str());
-    let (csid, vfe) = route.iter().find_map(|l| {
-        let vfe = name(l.sink.entity)?.strip_suffix("_pix")?;
-        name(l.source.entity)?.starts_with("msm_csid").then_some((l.source.entity, vfe))
-    })?;
-    let wanted = format!("{vfe}_rdi1");
-    let first = graph.outgoing(csid).find(|l| l.source.index == 2 && name(l.sink.entity) == Some(&wanted))?;
-    let is_video = |l: &&Link| graph.entities.get(&l.sink.entity).is_some_and(|e| e.function == function::VIDEO_IO);
-    let second = graph.outgoing(first.sink.entity).find(is_video)?;
-    let free = [first, second].iter().all(|l| !busy.contains(&l.sink.entity));
-    free.then(|| vec![*first, *second])
+    let pixels = route.iter().rev().nth(1)?;
+    let links = crate::camss::line(graph, pixels.source.entity, 2)?;
+    links.iter().all(|l| !busy.contains(&l.sink.entity)).then(|| links.to_vec())
 }
 
 impl Phase {

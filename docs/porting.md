@@ -26,7 +26,7 @@ The queues above allow MMAP. The camera exports those buffers with EXPBUF,
 so it need not import DMA-BUFs. No dependency on FRAME_SYNC events (available
 on some R-Car VIN and NXP CSIS paths). Use the dequeued sequence and timestamp.
 Video-only cameras with no sensor graph need different discovery and controls.
-The phone paths assume named CSID and VFE pads, packed RAW10, known readout
+The phone paths assume CAMSS pad roles, packed RAW10, known readout
 timing and, optionally, Titan 170. None of those identifies a general receiver.
 
 ## Bring up a camera

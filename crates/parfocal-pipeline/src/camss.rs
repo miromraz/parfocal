@@ -88,29 +88,76 @@ pub enum Output {
 }
 
 pub fn route(graph: &MediaGraph, sensor: u32, output: Output, busy: &HashSet<u32>) -> Option<Vec<Link>> {
+    if graph.entities.get(&sensor)?.function != function::SENSOR {
+        return None;
+    }
     walk(graph, sensor, output, busy, 8)
 }
 
 fn walk(graph: &MediaGraph, entity: u32, output: Output, busy: &HashSet<u32>, depth: u32) -> Option<Vec<Link>> {
     let depth = depth.checked_sub(1)?;
-    let name = &graph.entities.get(&entity)?.name;
+    if busy.contains(&entity) || graph.entities.get(&entity)?.devnode.is_none() {
+        return None;
+    }
+    // CSID has one source pad per VFE line. Pad 4 can also feed a fourth RDI on a lite VFE.
+    if graph.entities[&entity].function == function::FORMATTER
+        && graph.pads.iter().any(|p| p.id.entity == entity && p.is_source && p.id.index > 1)
+    {
+        let pad = if output == Output::Raw { 1 } else { 4 };
+        let links = line(graph, entity, pad)?;
+        return links.iter().all(|l| !busy.contains(&l.sink.entity)).then(|| links.to_vec());
+    }
     graph.outgoing(entity).find_map(|link| {
         let sink = graph.entities.get(&link.sink.entity)?;
-        let fits = match (name.strip_prefix("msm_csid"), output) {
-            // Source pad 1 of CSID n carries virtual channel 0 to the first RDI of VFE n.
-            (Some(n), Output::Raw) => link.source.index == 1 && sink.name == format!("msm_vfe{n}_rdi0"),
-            (Some(n), Output::Processed) => sink.name == format!("msm_vfe{n}_pix"),
-            (None, _) => !name.starts_with("msm_vfe") || sink.name.contains("_video"),
-        };
-        if busy.contains(&sink.id) || !fits {
+        if !matches!(sink.function, function::MUX | function::BRIDGE | function::FORMATTER) {
             return None;
         }
-        let rest = match sink.function {
-            function::VIDEO_IO => vec![],
-            _ => walk(graph, sink.id, output, busy, depth)?,
-        };
+        let rest = walk(graph, sink.id, output, busy, depth)?;
         Some([vec![*link], rest].concat())
     })
+}
+
+pub(crate) fn line(graph: &MediaGraph, csid: u32, pad: u16) -> Option<[Link; 2]> {
+    let lines: Vec<_> = graph
+        .outgoing(csid)
+        .filter(|l| {
+            let vfe = &graph.entities[&l.sink.entity];
+            l.source.index == pad
+                && l.sink.index == 0
+                && vfe.function == function::FORMATTER
+                && graph.pads.iter().any(|p| p.id.entity == vfe.id && p.id.index > 1) == (pad == 4)
+        })
+        .collect();
+    let mut input = *lines.first()?;
+    // The SM7125 graph links every CSID to every VFE, but only equal indices work.
+    if lines.len() > 1 && lines.iter().any(|l| graph.entities[&l.sink.entity].name.contains("vfe")) {
+        if let Some((_, n)) = graph.entities[&csid].name.rsplit_once("csid") {
+            let prefix = format!("vfe{n}_");
+            input = lines.into_iter().find(|l| graph.entities[&l.sink.entity].name.contains(&prefix))?;
+        }
+    }
+    let vfe = &graph.entities[&input.sink.entity];
+    vfe.devnode.as_ref()?;
+    let video = graph.outgoing(vfe.id).find(|l| l.source.index == 1 && video_node(graph, l.sink.entity).is_some())?;
+    Some([*input, *video])
+}
+
+fn video_node(graph: &MediaGraph, id: u32) -> Option<&Path> {
+    graph.entities.get(&id).filter(|e| e.function == function::VIDEO_IO)?.devnode.as_deref()
+}
+
+fn metadata(graph: &MediaGraph, pix: u32) -> Result<(&Path, &Path)> {
+    // The drivers swapped pads 2 and 3. Settings go in, statistics come out.
+    let settings = graph
+        .links
+        .iter()
+        .filter(|l| l.sink.entity == pix && l.sink.index > 1)
+        .find_map(|l| video_node(graph, l.source.entity));
+    let statistics = graph.outgoing(pix).filter(|l| l.source.index > 1).find_map(|l| video_node(graph, l.sink.entity));
+    Ok((
+        settings.ok_or_else(|| Error::Unsupported("params node is missing".into()))?,
+        statistics.ok_or_else(|| Error::Unsupported("stats node is missing".into()))?,
+    ))
 }
 
 /// A CSID starts every output that is linked, and most inputs accept only one link.
@@ -463,19 +510,13 @@ impl CaptureBackend {
         }
 
         let missing = |what: &str| Error::Unsupported(format!("{what} node is missing"));
-        let node = route.last().and_then(|l| graph.entities.get(&l.sink.entity)?.devnode.as_ref());
-        let node = VideoNode::open(node.ok_or_else(|| missing("video"))?)?;
+        let last_link = route.last().ok_or_else(|| missing("video"))?;
+        let node = VideoNode::open(video_node(graph, last_link.sink.entity).ok_or_else(|| missing("video"))?)?;
         let view = whole.map_or([0.0, 0.0, 1.0, 1.0], |whole| share(crop, whole, (format.width, format.height)));
         let (pixels, bayer) = if let StreamUse::Processed { size } = stream {
             program = program.or(of_whole(format, size));
             let (width, height) = (last.width, last.height);
-            let pix = route.last().and_then(|l| graph.entities.get(&l.source.entity)?.name.strip_suffix("pix"));
-            let open = |what: &str| {
-                let name = format!("{}{what}", pix.unwrap_or_default());
-                let found = graph.entities.values().find(|e| e.name == name);
-                found.and_then(|e| e.devnode.as_deref()).ok_or_else(|| missing(what))
-            };
-            let nodes = (open("params")?, open("stats")?);
+            let nodes = metadata(graph, last_link.source.entity)?;
             let stock = self.tuning.clone().map(|tree| Stock { tree, alone: program.is_none() });
             let readout = (format.width, format.height);
             let picture = program.map_or((width, height), |p| p.output);
@@ -932,4 +973,34 @@ fn shading_uses_the_centre_of_a_wide_readout() {
     assert_eq!(wide, [0., 376. / 3024., 1., 2272. / 3024.]);
     assert_eq!(share(full, full, (2016, 1136)), wide);
     assert_eq!(share(full, full, (4032, 2272)), wide);
+}
+
+#[cfg(test)]
+#[path = "../../parfocal-discovery/tests/phone/mod.rs"]
+mod phone;
+
+#[test]
+fn the_links_distinguish_the_video_queues() {
+    for name in ["a52q", "sunfish"] {
+        let mut graph = phone::Phone::load(&format!("renamed-{name}"), name).graph;
+        let sensor = graph.cameras()[0].sensor;
+        let busy = HashSet::new();
+        let raw = route(&graph, sensor, Output::Raw, &busy).unwrap();
+        let pix = route(&graph, sensor, Output::Processed, &busy).unwrap();
+        let by_name =
+            |suffix: &str| graph.entities.values().find(|e| e.name.ends_with(suffix)).unwrap().devnode.clone().unwrap();
+        let (params, stats) = (by_name("vfe0_params"), by_name("vfe0_stats"));
+        let phase = by_name("vfe0_video1");
+        let beside = by_name(if delivers_whole(&graph) { "vfe0_video0" } else { "vfe0_video2" });
+        for entity in graph.entities.values_mut() {
+            entity.name.clear();
+        }
+        assert_eq!(route(&graph, sensor, Output::Raw, &busy).unwrap(), raw);
+        assert_eq!(route(&graph, sensor, Output::Processed, &busy).unwrap(), pix);
+        let pixels = pix.iter().rev().nth(1).unwrap();
+        assert_eq!(metadata(&graph, pixels.sink.entity).unwrap(), (params.as_path(), stats.as_path()));
+        let node = |link: Link| video_node(&graph, link.sink.entity).unwrap();
+        assert_eq!(node(phase::links(&graph, &pix, &busy).unwrap()[1]), phase);
+        assert_eq!(node(raws::links(&graph, pixels).unwrap()[1]), beside);
+    }
 }

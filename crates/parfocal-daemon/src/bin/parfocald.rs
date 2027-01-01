@@ -97,8 +97,11 @@ fn find_cameras(profiles: &Profiles, mains_hz: Option<u32>, devices: &mut Device
             }
         };
         let device = devices.entry(path.clone()).or_insert_with(|| SharedDevice::new(path.clone()));
-        let devnodes = graph.entities.values().filter_map(|e| e.devnode.as_ref());
-        let videos = devnodes.filter(|n| n.file_name().is_some_and(|n| n.as_encoded_bytes().starts_with(b"video")));
+        let videos = graph
+            .entities
+            .values()
+            .filter(|e| e.function == parfocal_v4l2::function::VIDEO_IO)
+            .filter_map(|e| e.devnode.as_ref());
         let nodes: Vec<u64> = videos.filter_map(|n| fs::metadata(n).ok()).map(|m| m.rdev()).collect();
         for camera in graph.cameras() {
             let generic = match profiles.backend(&graph, &camera) {

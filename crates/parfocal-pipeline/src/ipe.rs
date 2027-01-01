@@ -348,6 +348,7 @@ pub(crate) fn existing(name: &str) -> Result<PathBuf> {
     node(name).ok_or_else(|| Error::Unsupported(format!("no video node is called {name}")))
 }
 
+// ICP and LRME are standalone converters without links to the CAMSS graph.
 fn node(name: &str) -> Option<PathBuf> {
     let all = fs::read_dir("/sys/class/video4linux").ok()?;
     all.flatten()

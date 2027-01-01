@@ -101,8 +101,13 @@ impl MediaGraph {
     }
 
     fn csiphy(&self, sensor: u32) -> Option<u32> {
-        let names = self.downstream(sensor).into_iter().filter_map(|id| Some(&self.entities.get(&id)?.name));
-        names.filter_map(|name| name.rsplit_once("csiphy")).next()?.1.parse().ok()
+        let phy = self
+            .downstream(sensor)
+            .into_iter()
+            .filter_map(|id| self.entities.get(&id))
+            .find(|e| e.function == function::FORMATTER)?;
+        // The hardware port number for profile matching is only in the name.
+        phy.name.rsplit_once("csiphy")?.1.parse().ok()
     }
 
     /// Shortest paths first. Do not follow an ISP, debayer or scaler to its processed output.
