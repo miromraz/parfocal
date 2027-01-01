@@ -338,7 +338,7 @@ fn common(windows: &Windows, focus: Option<&FocusWindows>, readout: (u32, u32)) 
             let (left, top) = (windows.focus.left + column * cell.0 as i32, windows.focus.top + row * cell.1 as i32);
             rect(Rect { left, top, width: cell.0, height: cell.1 })
         });
-        (cells, FOCUS_FILTER)
+        (cells, focus_filter())
     };
     // The driver refuses windows outside the readout, and with them all other settings.
     let fits = |start: u16, length: u16, all: u32| u32::from(start) + u32::from(length) <= all;
@@ -429,9 +429,25 @@ fn encode(s: &IspSettings, driver: Driver) -> Vec<Vec<u8>> {
     blocks
 }
 
-/// Two band filters with their noise limits, as this chip's Android camera sets them.
-#[rustfmt::skip]
-const FOCUS_FILTER: [u32; 12] = [0x925, 0xf6dbf6db, 0xd2495f04, 0x925, 0xd2495f04, 0x925, 0xf6dbf6db, 0xd2495f04, 0x925, 0xd2495f04, 0x320, 0x320];
+/// The middle of the band for the focus, in cycles for each pixel, and its quality.
+const FOCUS_BAND: (f32, f32) = (1.0 / 12.0, 1.5);
+/// Edges below a 16th of it are not counted, see docs/titan170-tables.md.
+const FOCUS_NOISE: u32 = 800;
+
+/// Two equal band filters. Each is the same band-pass twice (Bristow-Johnson, "Cookbook formulae for audio EQ biquad
+/// filter coefficients") in signed Q14. The hardware adds the feedback.
+fn focus_filter() -> [u32; 12] {
+    let (sin, cos) = (std::f32::consts::TAU * FOCUS_BAND.0).sin_cos();
+    let alpha = sin / (2.0 * FOCUS_BAND.1);
+    let fixed = |v: f32| u32::from((v / (1.0 + alpha) * 16384.0).round() as i16 as u16);
+    let [first, last, before, earlier] = [alpha, -alpha, 2.0 * cos, alpha - 1.0].map(fixed);
+    let back = before | (earlier << 16);
+    let filter = [first, last | (last << 16), back, first, back];
+    let mut words = [FOCUS_NOISE; 12];
+    words[..5].copy_from_slice(&filter);
+    words[5..10].copy_from_slice(&filter);
+    words
+}
 
 fn srgb(linear: f32) -> f32 {
     if linear <= 0.003_130_8 {
@@ -852,5 +868,30 @@ mod tests {
         for end in [0, 7, 20, 60, data.len() - 1] {
             assert!(decode(&data[..end], 7, rect(0, 0, 8, 8), false).is_none(), "{end} bytes");
         }
+    }
+
+    #[test]
+    fn the_focus_filters_pass_their_band() {
+        let words = focus_filter();
+        assert_eq!(words[..5], words[5..10]);
+        let slot = |i: usize| f64::from((words[i / 2] >> (i % 2 * 16)) as u16 as i16) / 16384.0;
+        let stages = [([0, 1, 2], [4, 5]), ([6, 7, 3], [8, 9])].map(|(b, a)| (b.map(slot), a.map(slot)));
+        let passed = |cycles: f64| {
+            let wave = (0..4000).map(|i| (std::f64::consts::TAU * cycles * f64::from(i)).cos());
+            let (mut old, mut most) = ([[0.0; 4]; 2], 0.0_f64);
+            for (i, mut v) in wave.enumerate() {
+                for ((b, a), [x1, x2, y1, y2]) in stages.iter().zip(&mut old) {
+                    let y = b[0] * v + b[1] * *x1 + b[2] * *x2 + a[0] * *y1 + a[1] * *y2;
+                    (*x1, *x2, *y1, *y2) = (v, *x1, y, *y1);
+                    v = y;
+                }
+                if i > 1000 {
+                    most = most.max(v.abs());
+                }
+            }
+            most
+        };
+        assert!((passed(FOCUS_BAND.0.into()) - 1.0).abs() < 0.02, "{}", passed(FOCUS_BAND.0.into()));
+        assert!(passed(0.0) < 0.001 && passed(0.01) < 0.05 && passed(0.4) < 0.05);
     }
 }
