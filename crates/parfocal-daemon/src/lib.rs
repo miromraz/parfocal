@@ -70,6 +70,8 @@ pub struct Controls {
     /// Digital zoom. Its middle is shown if the output has another shape.
     pub crop: Option<Part>,
     pub window: Option<Part>,
+    /// Where to measure the light, if not in `window`. Only a control service can tell them apart.
+    pub light: Option<Part>,
     pub exposure_us: Option<u32>,
     pub gain: Option<f32>,
     pub exposure_compensation: f32,

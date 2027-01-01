@@ -42,6 +42,7 @@ enum Command {
     Focus(String, u64),
     Show(String, u64, Option<Part>),
     FocusOn(String, u64, Option<Part>),
+    MeterOn(String, u64, Option<Part>),
     Prepare(String, u64, Wish, u32),
     PrepareVideo(String, u64, bool),
     Raws(String, u64, u32, RawReply),
@@ -237,6 +238,9 @@ impl Bus {
                 }
                 Command::FocusOn(id, n, part) if daemon.incarnation(&id) == Some(n) => {
                     daemon.camera(&id).unwrap().focus_on(part);
+                }
+                Command::MeterOn(id, n, part) if daemon.incarnation(&id) == Some(n) => {
+                    daemon.camera(&id).unwrap().meter_on(part);
                 }
                 Command::Prepare(id, n, mode, lending) if daemon.incarnation(&id) == Some(n) => {
                     if let Err(e) = daemon.camera(&id).unwrap().prepare_photos(mode, lending) {

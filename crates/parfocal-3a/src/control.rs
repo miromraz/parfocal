@@ -118,6 +118,8 @@ pub struct ControlLoop {
     steady: u32,
     /// For how many more decisions a touch counts as changed, see CHANGED_NS.
     changed: u32,
+    /// The last frame that the control service measured before the latest touch.
+    untouched: Option<u32>,
     every: u32,
     measured: u32,
     /// Separate, so that a driver adjustment does not cause a retry.
@@ -253,6 +255,7 @@ impl ControlLoop {
             view: 0,
             steady: 0,
             changed: 0,
+            untouched: None,
             every: ((1e9 / 30.0 / frame_ns.0).round() as u32).max(1),
             measured: 0,
             requested: None,
@@ -418,6 +421,10 @@ impl ControlLoop {
         if m.exposure_us.is_none() && m.gain.is_none() && m.lock_time == m.lock_gain {
             return (None, None);
         }
+        // The service holds the other half itself.
+        if self.halves && m.lock_time && m.lock_gain && m.exposure_us.is_some() != m.gain.is_some() {
+            return (m.exposure_us.map(f64::from), m.gain);
+        }
         let now = f64::from(self.want.lines) * self.range.line_ns / 1000.0;
         let time = m.exposure_us.map(f64::from).or(m.lock_time.then_some(now));
         (time, m.gain.or(m.lock_gain.then_some(self.want.gain)))
@@ -580,11 +587,19 @@ impl ControlLoop {
 
     /// `Changed` lasts for some frames, so that readers that come only now and then see it.
     pub fn touch(&self) -> Touch {
-        let touch = self.decision.map_or(Touch::None, |d| d.touch);
+        let Some(decision) = self.decision else { return Touch::None };
+        let touch = decision.touch;
+        if touch != Touch::None && self.untouched.is_some_and(|last| decision.sequence <= last) {
+            return Touch::Converging;
+        }
         if touch != Touch::None && self.changed > 0 {
             return Touch::Changed;
         }
         touch
+    }
+
+    pub fn touched(&mut self, last: Option<u32>) {
+        (self.untouched, self.changed) = (last, 0);
     }
 
     pub fn trigger_focus(&mut self) {
@@ -1402,6 +1417,21 @@ mod tests {
     }
 
     #[test]
+    fn what_a_service_said_before_a_touch_does_not_count_for_it() {
+        let mut control = ControlLoop::new(RANGE, Some(&tuning(2, 2)), FRAME_NS, None).unwrap();
+        let seen = |control: &mut ControlLoop, sequence, touch| {
+            control.follow(Decision { touch, ..decision(sequence, 1500) });
+            control.touch()
+        };
+        seen(&mut control, 1, Touch::Done);
+        seen(&mut control, 2, Touch::Changed);
+        control.touched(Some(3));
+        assert_eq!(control.touch(), Touch::Converging);
+        assert_eq!(seen(&mut control, 3, Touch::Done), Touch::Converging);
+        assert_eq!(seen(&mut control, 4, Touch::Done), Touch::Done);
+    }
+
+    #[test]
     fn merged_exposures_reach_the_sensor_whatever_is_held() {
         let mut control = by_hand(false, Some(10_000), Some(4.0));
         let merge = |first| Some(std::array::from_fn(|i| first + i as u16));
@@ -1558,6 +1588,11 @@ mod tests {
             let (time, gain, rest) = shown(&control);
             assert!(time == 100.0 && gain * rest <= most && gain * rest >= 2.0, "{time} {gain} {rest}");
             assert!(control.initial().vblank < 10_548 + 5 - 3468, "{:?}", control.initial());
+        }
+        for (exposure_us, gain) in [(Some(4741), None), (None, Some(2.0))] {
+            let mut control = by_hand(true, exposure_us, gain);
+            control.set_manual(Manual { lock_time: true, lock_gain: true, ..*control.manual() });
+            assert_eq!(control.held(), (exposure_us.map(f64::from), gain), "the service holds the other half");
         }
         assert!(by_hand(false, Some(4741), None).processing(0).light.is_none());
     }

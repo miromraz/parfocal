@@ -343,6 +343,13 @@ impl Camera {
         self.requests.send(Command::FocusOn(self.id().into(), self.incarnation, part))
     }
 
+    /// Measure the light in this part instead of that of `FocusOn`, until the next `FocusOn` or four
+    /// zeros. Without a control service for the exposure this does nothing.
+    fn meter_on(&self, left: f64, top: f64, width: f64, height: f64) -> fdo::Result<()> {
+        let part = part([left, top, width, height])?;
+        self.requests.send(Command::MeterOn(self.id().into(), self.incarnation, part))
+    }
+
     /// With `hdr`, the sensor merges several exposures in streams of 1920x1088, 1280x736 and 1536x1440
     /// at 30 frames per second. A running stream starts over. It ends when the stream was off for two
     /// seconds.

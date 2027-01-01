@@ -198,6 +198,13 @@ pub struct Status {
     pub processed: bool,
 }
 
+#[derive(Default)]
+struct Chosen {
+    shown: Option<Part>,
+    focus: Option<Part>,
+    light: Option<Part>,
+}
+
 pub struct SoftIspCamera {
     device: Rc<SharedDevice>,
     graph: Arc<MediaGraph>,
@@ -205,7 +212,7 @@ pub struct SoftIspCamera {
     tuning: Option<Tuning>,
     manual: Manual,
     controls: Controls,
-    chosen: (Option<Part>, Option<Part>),
+    chosen: Chosen,
     area: (u32, u32),
     reached: Option<(Reached, f64)>,
     stopped: Option<Instant>,
@@ -288,7 +295,8 @@ struct Started {
     size: u32,
 }
 
-type Aim = (Rect, Option<Rect>);
+/// The part to show, and those for the focus and for the light.
+type Aim = (Rect, Option<Rect>, Option<Rect>);
 
 impl SoftIspCamera {
     pub fn use_generic(&mut self) {
@@ -320,7 +328,7 @@ impl SoftIspCamera {
             tuning,
             manual: Manual::default(),
             controls: Controls::default(),
-            chosen: (None, None),
+            chosen: Chosen::default(),
             area,
             reached: None,
             stopped: None,
@@ -378,27 +386,41 @@ impl SoftIspCamera {
     }
 
     fn controls(&self) -> Controls {
-        let (crop, window) = self.chosen;
-        Controls { crop: crop.or(self.controls.crop), window: window.or(self.controls.window), ..self.controls }
+        let Chosen { shown, focus, light } = self.chosen;
+        Controls { crop: shown.or(self.controls.crop), window: focus.or(self.controls.window), light, ..self.controls }
     }
 
     pub fn show(&mut self, part: Option<Part>) {
         self.forget();
-        self.chosen.0 = part;
+        self.chosen.shown = part;
+        self.look();
+    }
+
+    fn look(&mut self) {
         if let Err(e) = self.aim() {
             eprintln!("{}: zoom: {e}", self.camera.id);
         }
     }
 
-    pub fn focus_on(&mut self, part: Option<Part>) {
-        self.forget();
-        self.chosen.1 = match &self.running {
+    fn of_area(&self, part: Option<Part>) -> Option<Part> {
+        match &self.running {
             Some(r) => part.map(|part| of_area(part, self.area, r.mode)),
             None => part,
-        };
+        }
+    }
+
+    pub fn focus_on(&mut self, part: Option<Part>) {
+        self.forget();
+        (self.chosen.focus, self.chosen.light) = (self.of_area(part), None);
         self.set_manual(self.manual);
-        self.show(self.chosen.0);
+        self.look();
         self.trigger_focus();
+    }
+
+    pub fn meter_on(&mut self, part: Option<Part>) {
+        self.forget();
+        self.chosen.light = self.of_area(part);
+        self.look();
     }
 
     pub fn status(&self) -> Option<Status> {
@@ -467,7 +489,7 @@ impl SoftIspCamera {
     /// Before a new wish and before each start: those of an app that is gone end.
     fn forget(&mut self) {
         if self.expires.take().is_some_and(|at| at < Instant::now()) {
-            (self.chosen, self.photos_wanted, self.photo_mode) = ((None, None), false, Wish::default());
+            (self.chosen, self.photos_wanted, self.photo_mode) = (Chosen::default(), false, Wish::default());
             (self.lending, self.hdr_wanted) = (0, false);
         }
     }
@@ -744,7 +766,11 @@ fn merge(user: Manual, app: Controls, halves: bool) -> Manual {
     let by_user = user.exposure_us.is_some() || user.gain.is_some();
     let (exposure_us, gain) = if by_user { (user.exposure_us, user.gain) } else { (app.exposure_us, app.gain) };
     // Over D-Bus, one manual value freezes the other without such a service, also for apps.
-    let locks = if by_user { [!halves; 2] } else { [user.lock_time || app.lock_time, user.lock_gain || app.lock_gain] };
+    let locks = if by_user {
+        [!halves || user.lock_time, !halves || user.lock_gain]
+    } else {
+        [user.lock_time || app.lock_time, user.lock_gain || app.lock_gain]
+    };
     let compensation = Some(user.exposure_compensation).filter(|v| *v != 0.0);
     Manual {
         exposure_us,
@@ -1119,7 +1145,7 @@ pub(crate) fn isp_settings<'a>(
     used: &Processing,
     raw: (u32, u32),
     line_ns: f64,
-    (crop, meter): Aim,
+    (crop, meter, _): Aim,
 ) -> IspSettings<'a> {
     IspSettings {
         black_level: black_level(tuning, raw, used.exposure.gain),
@@ -1267,7 +1293,8 @@ fn aim(controls: Controls, area: (u32, u32), raw: (u32, u32), mode: Mode) -> Aim
     let target = (mode.format.width, mode.format.height);
     let shown = view(controls.crop, raw, target);
     let app = view(controls.crop, area, target);
-    (shown, controls.window.map(|w| meter(w, (app, area), (shown, raw))))
+    let part = |w| meter(w, (app, area), (shown, raw));
+    (shown, controls.window.map(part), controls.light.or(controls.window).map(part))
 }
 
 /// What a part of the unzoomed picture is of the largest raw size.
@@ -1781,6 +1808,8 @@ mod tests {
         assert!(frozen.lock_time && frozen.lock_gain);
         let half = merge(user, app, true);
         assert_eq!((half.exposure_us, half.gain, half.lock_time, half.lock_gain), (Some(5000), None, false, false));
+        let locked = merge(Manual { lock_time: true, lock_gain: true, ..user }, app, true);
+        assert!(locked.lock_time && locked.lock_gain);
     }
 
     #[test]
@@ -1830,7 +1859,11 @@ mod tests {
                     0.1 / zoom,
                 ];
                 let controls = Controls { crop, window: Some(of_area(part, area, mode)), ..Default::default() };
-                let (shown, metered) = aim(controls, area, raw, mode);
+                let (shown, metered, light) = aim(controls, area, raw, mode);
+                assert_eq!(light, metered);
+                let apart = Controls { light: Some(of_area([0.5; 4], area, mode)), ..controls };
+                let (_, focus, light) = aim(apart, area, raw, mode);
+                assert!(focus == metered && light != metered);
                 let r = metered.unwrap();
                 let y = (f64::from(r.top - shown.top) + f64::from(r.height) / 2.0) / f64::from(shown.height);
                 assert!((y - at).abs() < 0.01, "{zoom} {at}: {y}");
@@ -2094,7 +2127,7 @@ mod tests {
                     line_ns: range.line_ns,
                     processed: false,
                     raw: (1920, 1080),
-                    aim: (Rect { left: 0, top: 0, width: 1920, height: 1080 }, None),
+                    aim: (Rect { left: 0, top: 0, width: 1920, height: 1080 }, None, None),
                     size: 100,
                 },
             }),

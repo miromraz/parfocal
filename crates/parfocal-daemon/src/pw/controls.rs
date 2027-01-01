@@ -62,6 +62,7 @@ impl Properties {
         Controls {
             crop: self.crop,
             window: self.windows.filter(|_| self.metering == METERING_WINDOWS),
+            light: None,
             exposure_us: self.exposure_us,
             gain: self.gain,
             exposure_compensation: self.exposure_value,

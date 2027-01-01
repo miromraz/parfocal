@@ -300,6 +300,10 @@ impl ExposureService {
         self.wire.send(request, 0);
     }
 
+    pub fn touched(&self) -> Option<[f32; 4]> {
+        self.wishes.touch
+    }
+
     pub fn faces(&mut self, message: &[u8]) {
         self.wire.send(message.to_vec(), 0);
     }

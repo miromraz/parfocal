@@ -592,7 +592,7 @@ impl Raw {
         let mut raws: Vec<_> = frames
             .iter()
             .map(|(_, buffer, used)| {
-                (buffer, isp_settings(tuning.as_ref(), used, (raw.width, raw.height), line_ns, (whole, None)))
+                (buffer, isp_settings(tuning.as_ref(), used, (raw.width, raw.height), line_ns, (whole, None, None)))
             })
             .collect();
         let last = plan.before || plan.kind == Kind::Single;

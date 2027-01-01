@@ -24,7 +24,7 @@ AI assistants wrote most of the code.
 | Image processing with Vulkan (demosaic, white balance, gamma, NV12, YUYV, BGRA) | Works on Adreno 618: on the Galaxy A52, all five cameras ran without a lost frame at 13 to 48 ms per picture, depending on the clock of the GPU. Every raw layout passed on Mesa lavapipe. |
 | Exposure, white balance and focus control | Work, not judged in daylight yet |
 | Zoom, tap to focus, exposure and focus lock, manual exposure from apps | Work in Snapshot on the Galaxy A52 |
-| Metering modes, locked exposure and white balance, and word when the scene under a touch has changed | Work over D-Bus on the Galaxy A52 with Android's own exposure control |
+| Metering modes, locked exposure and white balance, a place of its own to measure the light, and word when the scene under a touch has changed | Work over D-Bus on the Galaxy A52 with Android's own exposure control |
 | Noise reduction | The GPU filter needs a noise measurement for the current readout. A scalar version cut temporal noise by 50–61% on five pairs of dark A52 frames. The shader passed on software Vulkan. Adreno speed and daylight detail remain unmeasured |
 | PipeWire cameras, several apps per camera, power-down when unused | Work on both phones |
 | D-Bus control of manual settings | Works on both phones |

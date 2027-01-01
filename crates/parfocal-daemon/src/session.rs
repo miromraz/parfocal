@@ -238,15 +238,15 @@ impl Session {
         self.exposure.focused();
     }
 
-    /// `shown` and `meter` are the parts of the readout to show and to measure. After an error the
+    /// The parts of the readout to show, to focus on and to measure the light in. After an error the
     /// session is over.
     pub fn advance(
         &mut self,
         control: &mut ControlLoop,
         capture: &mut impl HardwareIspBackend,
-        (shown, meter): (Rect, Option<Rect>),
+        (shown, meter, light): (Rect, Option<Rect>, Option<Rect>),
     ) -> io::Result<()> {
-        self.wish(control, meter);
+        self.wish(control, light);
         self.take_faces();
         while let Some(mut decision) = self.exposure.receive()? {
             if let Some(lamp) = self.exposure.lamp.filter(|lamp| lamp.state != 0) {
@@ -362,7 +362,7 @@ impl Session {
         focus.submit(&shot, &statistics.data, phase)
     }
 
-    fn wish(&mut self, control: &ControlLoop, meter: Option<Rect>) {
+    fn wish(&mut self, control: &mut ControlLoop, light: Option<Rect>) {
         let (width, height) = (self.readout.0 as f32, self.readout.1 as f32);
         let part =
             |r: Rect| [r.left as f32 / width, r.top as f32 / height, r.width as f32 / width, r.height as f32 / height];
@@ -372,16 +372,22 @@ impl Session {
             (None, Some(gain)) if control.shares() => Held::Gain(gain),
             _ => Held::Neither,
         };
+        let touch = light.map(part);
+        let before = self.exposure.touched();
+        let set = (manual.exposure_us.is_some(), manual.gain.is_some());
         self.exposure.wish(Wishes {
             compensation: manual.exposure_compensation,
             // The service would run away from an exposure that it did not choose.
-            lock: held == Held::Neither
-                && (manual.lock_time || manual.lock_gain || manual.exposure_us.is_some() || manual.gain.is_some()),
+            lock: (manual.lock_time || set.0) && (manual.lock_gain || set.1)
+                || held == Held::Neither && (manual.lock_time || manual.lock_gain || set.0 || set.1),
             flat: manual.flat,
             metering: manual.metering,
-            touch: meter.map(part),
+            touch,
             held,
         });
+        if before != touch {
+            control.touched(self.served);
+        }
     }
 
     pub fn fail(self, control: &mut ControlLoop, error: &io::Error) {
