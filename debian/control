@@ -1,0 +1,36 @@
+Source: parfocal
+Section: video
+Priority: optional
+Maintainer: miromraz <249360021+miromraz@users.noreply.github.com>
+Build-Depends:
+ cargo:native,
+ dbus-daemon <!nocheck>,
+ debhelper-compat (= 13),
+ libclang-dev:native,
+ libpipewire-0.3-dev,
+ libstd-rust-dev,
+ libvulkan1 <!nocheck>,
+ mesa-vulkan-drivers <!nocheck>,
+ pkgconf,
+ python3:native,
+ rustc:native (>= 1.85),
+Standards-Version: 4.7.2
+Rules-Requires-Root: no
+
+Package: parfocal
+Architecture: linux-any
+Depends:
+ libvulkan1,
+ mesa-vulkan-drivers | vulkan-icd,
+ pipewire,
+ wireplumber (>= 0.5),
+ ${misc:Depends},
+ ${shlibs:Depends},
+Description: camera stack for phones and boards with mainline Linux
+ parfocald drives cameras through the kernel's Media Controller and V4L2
+ interfaces, processes the pictures with Vulkan or the image processors of
+ Qualcomm chips, and gives them to apps as PipeWire sources. It controls
+ exposure, white balance and focus. It works without libcamera.
+ .
+ WirePlumber's libcamera and V4L2 cameras stay available, except those that
+ parfocald publishes itself.

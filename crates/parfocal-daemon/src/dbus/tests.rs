@@ -23,6 +23,7 @@ pub(super) fn description() -> CameraDescription {
         mappable: true,
         flash: None,
         hdr_video: false,
+        nodes: vec![],
     }
 }
 

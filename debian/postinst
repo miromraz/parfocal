@@ -1,0 +1,12 @@
+#!/bin/sh
+set -e
+
+#DEBHELPER#
+
+if [ "$1" = configure ] && [ -d /run/systemd/system ]; then
+    udevadm control --reload || :
+    udevadm trigger --subsystem-match=media --subsystem-match=video4linux --subsystem-match=dma_heap || :
+    deb-systemd-invoke --user daemon-reload || :
+    # WirePlumber reads its configuration only at the start.
+    deb-systemd-invoke --user restart wireplumber.service parfocald.service || :
+fi

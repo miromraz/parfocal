@@ -14,7 +14,10 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     error::Error,
     fs, io,
-    os::fd::{AsFd, AsRawFd, RawFd},
+    os::{
+        fd::{AsFd, AsRawFd, RawFd},
+        unix::fs::MetadataExt,
+    },
     path::PathBuf,
     process::ExitCode,
     rc::Rc,
@@ -94,6 +97,9 @@ fn find_cameras(profiles: &Profiles, mains_hz: Option<u32>, devices: &mut Device
             }
         };
         let device = devices.entry(path.clone()).or_insert_with(|| SharedDevice::new(path.clone()));
+        let devnodes = graph.entities.values().filter_map(|e| e.devnode.as_ref());
+        let videos = devnodes.filter(|n| n.file_name().is_some_and(|n| n.as_encoded_bytes().starts_with(b"video")));
+        let nodes: Vec<u64> = videos.filter_map(|n| fs::metadata(n).ok()).map(|m| m.rdev()).collect();
         for camera in graph.cameras() {
             let generic = match profiles.backend(&graph, &camera) {
                 Some(BackendKind::QcomCamssRdi) => false,
@@ -163,6 +169,7 @@ fn find_cameras(profiles: &Profiles, mains_hz: Option<u32>, devices: &mut Device
                 mappable: !generic,
                 flash: flash.clone(),
                 hdr_video,
+                nodes: nodes.clone(),
             };
             let parts = graph.downstream(camera.sensor).into_iter().chain(camera.lens);
             let nodes = parts.map(|id| (id, graph.entities.get(&id).and_then(|e| e.devnode.clone()))).collect();
@@ -394,6 +401,7 @@ mod tests {
             mappable: true,
             flash: None,
             hdr_video: false,
+            nodes: vec![],
         };
         Published { description, hardware: ("/dev/media0".into(), camera, [(sensor, Some(node.into()))].into()) }
     }
