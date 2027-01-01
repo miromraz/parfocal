@@ -2,6 +2,7 @@ use super::*;
 use crate::{output_modes, pw};
 use async_io::Timer;
 use futures_lite::{future, StreamExt};
+use parfocal_3a::FocusState;
 use parfocal_discovery::Facing;
 use std::{
     collections::HashMap,
@@ -218,6 +219,31 @@ async fn exercise(address: &str) -> zbus::Result<()> {
     }
     assert!(manager.get_property::<String>("DefaultCamera").await?.is_empty());
     Ok(())
+}
+
+#[test]
+fn a_change_is_told_soon() {
+    let old = Status {
+        exposure_us: 66671.0,
+        gain: 102.0,
+        white_balance: [1.8, 1.0, 2.2],
+        focus: Some(1995),
+        focus_state: Some(FocusState::Scanning),
+        temperature_k: Some(5278.0),
+        light_index: 400.0,
+        touch: Default::default(),
+        too_close: false,
+        face_count: 0,
+        gpu_ms: None,
+        processed: true,
+    };
+    let after = |new: Status| pause(Some(&old), Some(&new));
+    assert_eq!(after(Status { gain: 102.5, focus: Some(2000), light_index: 401.0, ..old }), INTERVAL);
+    assert_eq!(after(Status { exposure_us: 19998.0, ..old }), SOON);
+    assert_eq!(after(Status { gain: 7.2, ..old }), SOON);
+    assert_eq!(after(Status { temperature_k: Some(2883.0), ..old }), SOON);
+    assert_eq!(after(Status { focus_state: Some(FocusState::Focused), ..old }), SOON);
+    assert_eq!((pause(Some(&old), None), pause(None, None)), (Duration::ZERO, INTERVAL));
 }
 
 #[test]
