@@ -158,12 +158,10 @@ impl Pool {
         // before a reader even increments Busy. Cross the next cycle, then
         // require the producer's own reference to be the only remaining one.
         for (i, slot) in self.slots.iter_mut().enumerate() {
-            if slot.dequeued && slot.sent.is_some_and(|cycle| self.cycle - cycle >= 2) {
-                if slot.holders() == 1 {
-                    slot.sent = None;
-                    self.returned = true;
-                    release(i as u32)?;
-                }
+            if slot.dequeued && slot.sent.is_some_and(|cycle| self.cycle - cycle >= 2) && slot.holders() == 1 {
+                slot.sent = None;
+                self.returned = true;
+                release(i as u32)?;
             }
         }
         if self.slots.iter().all(|slot| slot.sent.is_some()) {
@@ -173,10 +171,8 @@ impl Pool {
                 return Err(io::Error::new(io::ErrorKind::TimedOut, "all camera buffers pinned"));
             }
             if !self.suspending && since.elapsed() > patience {
-                let slots = self
-                    .slots
-                    .iter()
-                    .map(|s| format!("{}/{}", s.sent.map_or(0, |n| self.cycle - n), s.holders()));
+                let slots =
+                    self.slots.iter().map(|s| format!("{}/{}", s.sent.map_or(0, |n| self.cycle - n), s.holders()));
                 eprintln!(
                     "parfocald: node {}: taking back all buffers, age/holders {}",
                     stream.node_id(),
