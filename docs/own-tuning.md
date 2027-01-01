@@ -213,12 +213,14 @@ that is not listed here leaves the picture as it is.
   has changed by less than 1.5 levels plus two standard deviations of its noise.
 * The sharpening adds `sharpness` times the difference from a Gaussian mean of one pixel. 2 is the most.
 
-Two more settings stand at the top of the file and also work without `[processor]`:
+Three more settings stand at the top of the file and also work without `[processor]`:
 
 * `lens_falloff = [a, b]` corrects a lens with the gain 1 + a r² + b r⁴ in all colours, r = 1 in the corners of a 4:3
   sensor. A grid measured with `calibrate-shading` or `calibrate-colour` replaces it.
 * `tones = { contrast, knee }` shows light x as (1 + knee) x^contrast / (x^contrast + knee) before the sRGB curve, for
   IFE and BPS. It never clips. The GPU path does not have it yet.
+* `colours` is one colour matrix for all lights, from balanced sensor colours to sRGB. Each row adds up to 1, so grey
+  stays grey. Entries under `[[colour_matrix]]` from `calibrate-colour` replace it.
 
 The noise of the main camera comes from raw frames of a Galaxy A52. The other numbers were fitted on 1 January 2027
 on pictures: our result against the Android picture of the same raw frame. No value was taken from the
@@ -228,8 +230,8 @@ manufacturer's tuning. All numbers below are for brightness from 0 to 255.
 
 One falloff and one curve fit four indoor photos, with gains from 3.8 to 60.8. The rest differs by 0.03 to 0.12 stops
 (median). The photo at gain 27 was not used for the first fit, which was off by 0.03 stops there. These photos show no
-local tone mapping by Android, so there is none here either. There are no raw frames in daylight to compare with.
-Android allows a larger range there, so its curve may differ.
+local tone mapping by Android, so there is none here either. In daylight from a window the same curve is right within
+0.1 stops, as is a photo with flash. There are no raw frames from outdoors to compare with.
 
 |Photo, gain|Mean before|ours|Android|
 |---:|---:|---:|---:|
@@ -272,8 +274,30 @@ parts come out too bright because BPS cuts off the noise below black, which rais
 * Detail is the amplitude in textured blocks for four bands up to half a cycle per pixel, against a coarser band.
   The noise of the 16 flat blocks nearest in brightness and distance from the centre is subtracted. An average over all
   flat blocks left nothing of a known texture at high gain.
-* The colours are weaker than Android's: the mean distance from grey is 9 instead of 28 at gain 31.75. The sensor still
-  needs a colour matrix.
+* The matrix below is not in these rows. It makes the noise before the filters 1.45 times as strong in brightness and 1.95 times
+  in colour, measured behind BPS.
+
+### Colours
+
+The matrix of the main camera comes from eight photos: four under warm lamps (2300 to 2700 K), three with flash and one
+in daylight from a window. They mostly show beige and grey, hardly any red or blue and no green, which is too little for
+a free 3x3 fit. The starting point is therefore the mean of the matrices that Raspberry Pi measured with colour charts for five
+other sensors (`ccm` in the [libcamera files](https://github.com/raspberrypi/libcamera/tree/main/src/ipa/rpi/vc4/data)
+of imx219, imx296, imx477, imx708 and ov5647), at 4300 K. The fit sets one number, how far to go from grey to that mean: 0.84.
+Leaving out all photos of one light changes their error by at most 0.3 levels, and neither more free numbers nor one
+matrix per light gained more than that.
+
+|Photo|Distance from grey: before|ours|Android|Error in U and V: GPU path|before|ours|ours with Android's cast|
+|---|---:|---:|---:|---:|---:|---:|---:|
+|Lamp, gain 31.75|9.0|15.8|28.3|23.6|19.4|13.0|3.5|
+|Lamp, gain 27|8.6|15.5|19.4|15.2|11.5|6.6|7.8|
+|Lamp, gain 60.8|3.9|6.0|13.4|10.5|10.3|8.9|4.0|
+|Flash|2.8|4.9|5.7|6.5|7.3|8.7|2.1|
+|Window|2.0|3.6|2.7|2.5|2.4|3.1|1.7|
+
+Most of what is left is not saturation. Android leaves a warm cast on grey: under lamps about +0.27 stops of red and -0.15 of blue,
+with flash +0.12 and -0.11, in daylight almost none. It also differs between photos: at gain 27 the mean is too strong. A matrix that keeps grey cannot do that, the white balance would
+have to. Without it, grey and nearly grey scenes come out slightly further from Android than before the matrix.
 
 The programs of both photo processors and of the filter over time still need the driver's template files,
 which come from Android.
