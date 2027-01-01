@@ -199,6 +199,7 @@ impl ControlLoop {
             || range.exposure_margin < 0
             || range.vblank.0 < 0
             || range.vblank.0 > range.vblank.1
+            || range.digital_gain.is_some_and(|(unity, max)| unity <= 0 || unity > max)
             || range.focus.is_some_and(|(min, max, default)| !(min..=max).contains(&default))
         {
             return None;
@@ -622,11 +623,13 @@ impl ControlLoop {
     fn settings(&self) -> Settings {
         let r = &self.range;
         if let Some(d) = self.outside() {
+            let vblank = (d.frame_lines as i32).saturating_sub(r.height as i32).clamp(r.vblank.0, r.vblank.1);
+            let longest = (r.height as i32).saturating_add(vblank) - r.exposure_margin;
             return Settings {
-                vblank: (d.frame_lines as i32).saturating_sub(r.height as i32).clamp(r.vblank.0, r.vblank.1),
-                exposure_lines: d.exposure_lines as i32,
+                vblank,
+                exposure_lines: (d.exposure_lines as i32).min(longest).max(r.min_exposure_lines),
                 gain_code: (d.gain_code as i32).clamp(r.gain_code.0, r.gain_code.1),
-                digital_gain: r.digital_gain.map(|_| d.digital_gain_code as i32),
+                digital_gain: r.digital_gain.map(|(min, max)| (d.digital_gain_code as i32).clamp(min, max)),
                 focus: self.want_focus,
                 merge: d.merge,
             };
@@ -1554,6 +1557,16 @@ mod tests {
     fn shown(control: &ControlLoop) -> (f64, f32, f32) {
         let used = control.processing(0);
         ((f64::from(used.exposure.lines) * 0.09481).round() / 10.0, used.exposure.gain, used.digital_gain)
+    }
+
+    #[test]
+    fn service_controls_stay_within_the_sensor_limits() {
+        let mut control = by_hand(false, None, None);
+        let mut outside = decision(0, 5000);
+        outside.digital_gain_code = 10_000;
+        control.follow(outside);
+        let settings = control.initial();
+        assert_eq!((settings.exposure_lines, settings.digital_gain), (4996, Some(4095)));
     }
 
     #[test]
