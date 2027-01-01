@@ -1,5 +1,5 @@
 # GalaxyCore GC5035. Black level measured. The driver's gain code is the total gain times 256.
-# Not measured yet: colour_matrix, lens_shading.
+# Not measured yet: lens_shading.
 bit_depth = 10
 black_level = [64, 64, 64, 64]
 gain = { m0 = 1, c0 = 0, m1 = 0, c1 = 256 }
@@ -8,3 +8,41 @@ exposure_delay = 2
 gain_delay = 2
 # With the shortest frames of 1280x720 it takes three, although they have a pause of 21 ms.
 takes_settings_early = true
+# Exposure and colours follow what stock Android on the Galaxy A52 answers to computed scenes, see docs/own-control.md.
+colour_response = [0.77, 1.08]
+
+[exposure]
+steps = [[1.23, 10000.0], [1.23, 40000.0], [15.0, 40000.0], [15.0, 60000.0]]
+most_gain = 53.3
+brightness = [
+    [180.0, 180.0, 0.212],
+    [220.0, 220.0, 0.201],
+    [260.0, 260.0, 0.200],
+    [300.0, 300.0, 0.184],
+    [340.0, 340.0, 0.174],
+    [380.0, 380.0, 0.125],
+    [420.0, 420.0, 0.103],
+    [460.0, 460.0, 0.108],
+]
+contrast = [[0.0, 1.0], [0.5, 0.78], [1.0, 0.72], [1.5, 0.71], [2.0, 0.69], [3.0, 0.6], [5.0, 0.43]]
+
+[video_exposure]
+steps = [[1.23, 10000.0], [1.23, 33333.0]]
+most_gain = 53.3
+brightness = [
+    [180.0, 180.0, 0.192],
+    [220.0, 220.0, 0.201],
+    [260.0, 260.0, 0.207],
+    [300.0, 300.0, 0.192],
+    [340.0, 340.0, 0.179],
+    [380.0, 380.0, 0.134],
+    [420.0, 420.0, 0.098],
+    [460.0, 460.0, 0.098],
+]
+contrast = [[0.0, 1.0], [0.5, 0.78], [1.0, 0.69], [1.5, 0.69], [2.0, 0.68], [3.0, 0.57], [5.0, 0.48]]
+even = true
+
+# The depth camera has no colour filter. This is the mean of four equal pixels.
+[[colour_matrix]]
+temperature_k = 5000
+rows = [[0.25, 0.5, 0.25], [0.25, 0.5, 0.25], [0.25, 0.5, 0.25]]

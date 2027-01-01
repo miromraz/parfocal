@@ -1136,7 +1136,7 @@ impl Ready {
     }
 }
 
-/// `filtered`: the manufacturer's noise filters run, on which its plan for the exposure counts.
+/// `filtered`: the hardware's noise filters run, on which a plan for the exposure counts.
 fn ready(backend: &mut CaptureBackend, job: &Job, stream: StreamUse, filtered: bool) -> io::Result<Ready> {
     let mode = job.mode;
     let config = backend.configure_streams(&job.graph, &job.camera, stream).map_err(|e| match e {
@@ -1168,8 +1168,13 @@ fn ready(backend: &mut CaptureBackend, job: &Job, stream: StreamUse, filtered: b
         let lines = (f64::from(r.exposure.lines) * line_ns / range.line_ns) as u32;
         Reached { exposure: Exposure { lines, ..r.exposure }, ..r }
     });
-    let tuning = job.tuning.clone().map(|t| Tuning { exposure: t.exposure.filter(|_| filtered), ..t });
-    let longest = tuning.as_ref().and_then(|t| t.exposure.as_ref()?.steps.last()).map_or(0.0, |s| f64::from(s.1) * 1e3);
+    let tuning = job.tuning.clone().map(|t| {
+        let plan = if records(mode) { t.video_exposure.or(t.exposure) } else { t.exposure };
+        Tuning { exposure: plan.filter(|_| filtered), video_exposure: None, ..t }
+    });
+    let margin = f64::from(range.exposure_margin) * range.line_ns;
+    let longest =
+        tuning.as_ref().and_then(|t| t.exposure.as_ref()?.steps.last()).map_or(0.0, |s| f64::from(s.1) * 1e3 + margin);
     let slowest = if records(mode) { frame_ns } else { SLOW_FRAME_NS.max(frame_ns).max(longest) };
     let mut control = ControlLoop::new(range, tuning.as_ref(), (frame_ns, slowest), start)
         .ok_or_else(|| io::Error::other("the sensor's control ranges make no sense"))?;
@@ -1196,7 +1201,7 @@ fn capture(
     let size = (mode.format.width, mode.format.height);
     let processed = hardware.is_some();
     let stream = hardware.unwrap_or(StreamUse::Preview { min_size: size });
-    let mut ready = ready(backend, job, stream, processed && job.stock.is_some())?;
+    let mut ready = ready(backend, job, stream, processed)?;
     let mut session = if matches!(hardware, Some(StreamUse::Processed { .. })) {
         drop(session::take(&job.kept));
         let Ready { raw, line_ns, control, .. } = &mut ready;
@@ -2331,8 +2336,13 @@ pub(crate) mod tests {
             None
         }
         fn finish(&mut self) -> io::Result<Option<FrameStats>> {
-            let stats =
-                |sequence| FrameStats { sequence, luma_histogram: vec![1, 0], mean_rgb: [0.0; 3], sharpness: 0.0 };
+            let stats = |sequence| FrameStats {
+                sequence,
+                luma_histogram: vec![1, 0],
+                mean_rgb: [0.0; 3],
+                sharpness: 0.0,
+                cells: Default::default(),
+            };
             Ok(if self.works { self.busy.pop_front().map(stats) } else { None })
         }
     }
@@ -2401,7 +2411,13 @@ pub(crate) mod tests {
         let p = parts(&mut r);
         p.started.processed = true;
         p.capture.ready.push_back(5);
-        let black = FrameStats { sequence: 4, luma_histogram: vec![1, 0], mean_rgb: [0.0; 3], sharpness: 0.0 };
+        let black = FrameStats {
+            sequence: 4,
+            luma_histogram: vec![1, 0],
+            mean_rgb: [0.0; 3],
+            sharpness: 0.0,
+            cells: Default::default(),
+        };
         p.capture.statistics.push_back(black);
         r.advance(None, &mut vec![]).unwrap();
         let p = parts(&mut r);

@@ -26,6 +26,14 @@ pub struct FrameStats {
     /// Linear, from 0 to 1.
     pub mean_rgb: [f32; 3],
     pub sharpness: f32,
+    pub cells: Cells,
+}
+
+/// Parts of the metered area row by row, linear from 0 to 1. Empty if the hardware does not measure them.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Cells {
+    pub columns: usize,
+    pub rgb: Vec<[f32; 3]>,
 }
 
 impl FrameStats {

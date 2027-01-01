@@ -245,6 +245,7 @@ impl Slot {
             luma_histogram: counters[..256].to_vec(),
             mean_rgb: [r, g, b].map(|sum| sum as f32 / (count.max(1) as f32 * 1023.)),
             sharpness: edges as f32 / level.max(1) as f32,
+            cells: Default::default(),
         };
         let ms = if gpu.timestamp_bits == 0 {
             None

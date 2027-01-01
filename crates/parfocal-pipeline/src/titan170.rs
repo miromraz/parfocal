@@ -12,7 +12,7 @@ use crate::{
     },
     Error, FocusWindows, IspSettings, RawStatistics, Result, ShadingMesh, FOCUS_BLOCK,
 };
-use parfocal_3a::{light_index, FrameStats, LensShading};
+use parfocal_3a::{light_index, Cells, FrameStats, LensShading};
 use parfocal_v4l2::{BayerOrder, FourCc, MbusFormat, MetaQueue, Rect};
 use std::{collections::VecDeque, path::Path, sync::Arc};
 
@@ -260,7 +260,8 @@ fn windows(settings: &IspSettings, readout: (u32, u32), output: (u32, u32)) -> W
     let start = |at: i32, all: u32, length: u32| even((at.max(0) as u32).min(all.saturating_sub(length))) as i32;
     let focus =
         Rect { left: start(focus.left, readout.0, width), top: start(focus.top, readout.1, height), width, height };
-    Windows { crop, meter: settings.meter.unwrap_or(shown), focus }
+    // As on Android, the light above and below a wide picture counts too.
+    Windows { crop, meter: settings.meter.unwrap_or_else(|| shaped(shown, readout, readout)), focus }
 }
 
 fn shaped(shown: Rect, readout: (u32, u32), output: (u32, u32)) -> Rect {
@@ -337,7 +338,7 @@ fn common(windows: &Windows, focus: Option<&FocusWindows>, readout: (u32, u32)) 
             let (left, top) = (windows.focus.left + column * cell.0 as i32, windows.focus.top + row * cell.1 as i32);
             rect(Rect { left, top, width: cell.0, height: cell.1 })
         });
-        (cells, FOCUS_FILTER)
+        (cells, focus_filter())
     };
     // The driver refuses windows outside the readout, and with them all other settings.
     let fits = |start: u16, length: u16, all: u32| u32::from(start) + u32::from(length) <= all;
@@ -428,9 +429,25 @@ fn encode(s: &IspSettings, driver: Driver) -> Vec<Vec<u8>> {
     blocks
 }
 
-/// Two band filters with their noise limits, as this chip's Android camera sets them.
-#[rustfmt::skip]
-const FOCUS_FILTER: [u32; 12] = [0x925, 0xf6dbf6db, 0xd2495f04, 0x925, 0xd2495f04, 0x925, 0xf6dbf6db, 0xd2495f04, 0x925, 0xd2495f04, 0x320, 0x320];
+/// The middle of the band for the focus, in cycles for each pixel, and its quality.
+const FOCUS_BAND: (f32, f32) = (1.0 / 12.0, 1.5);
+/// Edges below a 16th of it are not counted, see docs/titan170-tables.md.
+const FOCUS_NOISE: u32 = 800;
+
+/// Two equal band filters. Each is the same band-pass twice (Bristow-Johnson, "Cookbook formulae for audio EQ biquad
+/// filter coefficients") in signed Q14. The hardware adds the feedback.
+fn focus_filter() -> [u32; 12] {
+    let (sin, cos) = (std::f32::consts::TAU * FOCUS_BAND.0).sin_cos();
+    let alpha = sin / (2.0 * FOCUS_BAND.1);
+    let fixed = |v: f32| u32::from((v / (1.0 + alpha) * 16384.0).round() as i16 as u16);
+    let [first, last, before, earlier] = [alpha, -alpha, 2.0 * cos, alpha - 1.0].map(fixed);
+    let back = before | (earlier << 16);
+    let filter = [first, last | (last << 16), back, first, back];
+    let mut words = [FOCUS_NOISE; 12];
+    words[..5].copy_from_slice(&filter);
+    words[5..10].copy_from_slice(&filter);
+    words
+}
 
 fn srgb(linear: f32) -> f32 {
     if linear <= 0.003_130_8 {
@@ -469,6 +486,11 @@ fn mesh(shading: &LensShading, daylight: Option<(&LensShading, f32)>, readout: (
     Block::new(Kind::LensShading).words(geometry).words([FACTOR as u16, 0, 0, 0]).words(gains).finish(1792)
 }
 
+/// What our own control gets from the driver's statistics of the whole readout, for replays.
+pub fn light_statistics(data: &[u8], sequence: u32, readout: (u32, u32)) -> Option<FrameStats> {
+    decode(data, sequence, Rect { left: 0, top: 0, width: readout.0, height: readout.1 }, false)
+}
+
 /// `None` when the data is not what the driver's header describes.
 fn decode(data: &[u8], sequence: u32, area: Rect, whole: bool) -> Option<FrameStats> {
     let (header, data) = data.split_at_checked(8)?;
@@ -491,8 +513,8 @@ fn decode(data: &[u8], sequence: u32, area: Rect, whole: bool) -> Option<FrameSt
         }
         rest = after;
     }
-    let (luma_histogram, mean_rgb) = light?;
-    Some(FrameStats { sequence, luma_histogram, mean_rgb, sharpness })
+    let (luma_histogram, mean_rgb, cells) = light?;
+    Some(FrameStats { sequence, luma_histogram, mean_rgb, sharpness, cells })
 }
 
 fn word(data: &[u8], at: usize) -> Option<u16> {
@@ -506,7 +528,7 @@ fn long(data: &[u8], at: usize) -> Option<u32> {
 /// Finer than for single pixels, because the mean of a dark cell is not rounded.
 const STEPS: usize = 1024;
 
-fn grid(block: &[u8], area: Rect) -> Option<(Vec<u32>, [f32; 3])> {
+fn grid(block: &[u8], area: Rect) -> Option<(Vec<u32>, [f32; 3], Cells)> {
     let field = |i: usize| Some(i64::from(word(block, 16 + 2 * i)?));
     let [left, top, columns, rows, width, height] = [field(0)?, field(1)?, field(2)?, field(3)?, field(4)?, field(5)?];
     if columns < 1 || rows < 1 || width < 2 || height < 2 {
@@ -521,8 +543,10 @@ fn grid(block: &[u8], area: Rect) -> Option<(Vec<u32>, [f32; 3])> {
     let samples = (width * height / 4) as f32;
     let mut histogram = vec![0; STEPS];
     let (mut sum, mut usable) = ([0.0; 3], 0.0);
+    let across = touched(area.left, area.width, left, width, columns);
+    let mut cells = Cells { columns: across.clone().count(), rgb: vec![] };
     for row in touched(area.top, area.height, top, height, rows) {
-        for column in touched(area.left, area.width, left, width, columns) {
+        for column in across.clone() {
             let cell = block.get(48 + 48 * (row * columns + column) as usize..)?;
             let mut clipped = false;
             let mut level = [0.0; 4];
@@ -534,6 +558,7 @@ fn grid(block: &[u8], area: Rect) -> Option<(Vec<u32>, [f32; 3])> {
             }
             let [r, b, green_r, green_b] = level;
             let rgb = [r, (green_r + green_b) / 2.0, b];
+            cells.rgb.push(rgb);
             let luma = (54.0 * rgb[0] + 183.0 * rgb[1] + 19.0 * rgb[2]) / 256.0;
             histogram[((luma * (STEPS - 1) as f32).round() as usize).min(STEPS - 1)] += 1;
             if !clipped {
@@ -542,7 +567,7 @@ fn grid(block: &[u8], area: Rect) -> Option<(Vec<u32>, [f32; 3])> {
             }
         }
     }
-    Some((histogram, sum.map(|s| s / f32::max(usable, 1.0))))
+    Some((histogram, sum.map(|s| s / f32::max(usable, 1.0)), cells))
 }
 
 fn contrast(block: &[u8]) -> Option<f32> {
@@ -695,8 +720,8 @@ mod tests {
     #[test]
     fn a_picture_with_more_around_it() {
         let shown = rect(0, 433, 4624, 2601);
-        let crop = windows(&settings(shown), (4624, 3468), (1440, 1080)).crop;
-        assert_eq!(crop, rect(0, 0, 4624, 3468));
+        let Windows { crop, meter, .. } = windows(&settings(shown), (4624, 3468), (1440, 1080));
+        assert_eq!((crop, meter), (rect(0, 0, 4624, 3468), rect(0, 0, 4624, 3468)));
         assert_eq!(project(shown, crop, (1440, 1080)), rect(0, 135, 1440, 810));
         for (w, h) in [WIDE, (3328, 1872), (3264, 1836)] {
             let shown = rect(0, 0, w, w * 9 / 16);
@@ -834,6 +859,8 @@ mod tests {
         assert!((top.mean_rgb[0] - 0.25).abs() < 1e-3 && (top.mean_rgb[2] - 0.125).abs() < 1e-3);
         assert!((top.mean_luma().unwrap() - 0.241).abs() < 2e-3, "{:?}", top.mean_luma());
         assert_eq!(top.sharpness, 0.25);
+        assert_eq!((top.cells.columns, top.cells.rgb.len()), (2, 2));
+        assert!((top.cells.rgb[1][2] - 0.125).abs() < 1e-3);
         // Saturated pixels are missing in the sums, but count as white.
         let bottom = decode(&data, 7, rect(1, 5, 2, 2), false).unwrap();
         assert!((bottom.mean_luma().unwrap() - 237.0 / 256.0).abs() < 1e-2);
@@ -841,5 +868,30 @@ mod tests {
         for end in [0, 7, 20, 60, data.len() - 1] {
             assert!(decode(&data[..end], 7, rect(0, 0, 8, 8), false).is_none(), "{end} bytes");
         }
+    }
+
+    #[test]
+    fn the_focus_filters_pass_their_band() {
+        let words = focus_filter();
+        assert_eq!(words[..5], words[5..10]);
+        let slot = |i: usize| f64::from((words[i / 2] >> (i % 2 * 16)) as u16 as i16) / 16384.0;
+        let stages = [([0, 1, 2], [4, 5]), ([6, 7, 3], [8, 9])].map(|(b, a)| (b.map(slot), a.map(slot)));
+        let passed = |cycles: f64| {
+            let wave = (0..4000).map(|i| (std::f64::consts::TAU * cycles * f64::from(i)).cos());
+            let (mut old, mut most) = ([[0.0; 4]; 2], 0.0_f64);
+            for (i, mut v) in wave.enumerate() {
+                for ((b, a), [x1, x2, y1, y2]) in stages.iter().zip(&mut old) {
+                    let y = b[0] * v + b[1] * *x1 + b[2] * *x2 + a[0] * *y1 + a[1] * *y2;
+                    (*x1, *x2, *y1, *y2) = (v, *x1, y, *y1);
+                    v = y;
+                }
+                if i > 1000 {
+                    most = most.max(v.abs());
+                }
+            }
+            most
+        };
+        assert!((passed(FOCUS_BAND.0.into()) - 1.0).abs() < 0.02, "{}", passed(FOCUS_BAND.0.into()));
+        assert!(passed(0.0) < 0.001 && passed(0.01) < 0.05 && passed(0.4) < 0.05);
     }
 }

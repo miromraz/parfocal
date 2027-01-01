@@ -110,6 +110,7 @@ impl Scene {
             luma_histogram: hist,
             mean_rgb: sums.map(|v| v as f32 / (1023 * count.max(1)) as f32),
             sharpness: edges as f32 / level.max(1) as f32,
+            cells: Default::default(),
         }
     }
 

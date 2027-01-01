@@ -28,3 +28,36 @@ A gain that no code has becomes the nearest one, at most 9.1% away (44/16
 becomes 48/16). So the scale is not rounded before. The widths of the
 kernels, 0.55 to 0.75 of the radius, are not properties of the hardware:
 with them, as much noise is left as with the kernels that Android uses.
+
+## The filters for the focus
+
+The driver copies 12 words for the focus into the live processor (IFE). Their
+meaning was found on the same phone with the lens at rest: 26 sets of words,
+and what the 25 windows of the focus counted with each.
+
+- Words 0 to 4 are a filter along the rows, 5 to 9 one along the columns. On
+  the same scene their edges follow those of the finished picture with a
+  correlation of 0.74 and 0.93 in their own direction, 0.10 and 0.12 in the
+  other.
+- Each filter has ten signed numbers of 16 bits, where 16384 is 1, for two
+  stages in a row: b0, b1, b2, then b2 of the second stage, a1, a2, then b0,
+  b1, a1, a2 of the second. Each b alone with a 1 passes the picture as it is,
+  half of it gives half the edges. With a second stage of zeros nothing is
+  left. An a of one half makes the picture brighter, so the feedback is added.
+- The last two words are the least edge for each filter. In the units of the
+  sums it is a 16th of the number. Of the edges, 4%, 16% and 54% went away at
+  100, 400 and 1600. Their mean was 173.
+
+With that, `focus_filter` calculates a common band-pass. Its band has the
+sharpest peak of five that were tried with the lens at seven places near the
+focus. The least edge, 800, is 50 in the sums. This is the mean of the most
+even window at an eighth of the light and the gain 16, which is nearly all noise.
+
+Four searches with each filter by turns, against the filter that Android uses:
+
+|Light|Lens at the end, ours|Android's|Height of the peak, ours|Android's|Frames, ours|Android's|
+|-|-|-|-|-|-|-|
+|Day|265 to 267|267 to 268|0.71|0.50|25|26|
+|Day, other order|276 to 278|274 to 286|0.67|0.49|26|25|
+|An eighth of it, gain 16|269 to 273|272 to 275|0.43|0.23|29|34|
+|Lamp|272 to 275|273 to 276|0.67|0.48|26|27|
