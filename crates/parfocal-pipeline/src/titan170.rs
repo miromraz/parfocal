@@ -260,7 +260,8 @@ fn windows(settings: &IspSettings, readout: (u32, u32), output: (u32, u32)) -> W
     let start = |at: i32, all: u32, length: u32| even((at.max(0) as u32).min(all.saturating_sub(length))) as i32;
     let focus =
         Rect { left: start(focus.left, readout.0, width), top: start(focus.top, readout.1, height), width, height };
-    Windows { crop, meter: settings.meter.unwrap_or(shown), focus }
+    // As on Android, the light above and below a wide picture counts too.
+    Windows { crop, meter: settings.meter.unwrap_or_else(|| shaped(shown, readout, readout)), focus }
 }
 
 fn shaped(shown: Rect, readout: (u32, u32), output: (u32, u32)) -> Rect {
@@ -703,8 +704,8 @@ mod tests {
     #[test]
     fn a_picture_with_more_around_it() {
         let shown = rect(0, 433, 4624, 2601);
-        let crop = windows(&settings(shown), (4624, 3468), (1440, 1080)).crop;
-        assert_eq!(crop, rect(0, 0, 4624, 3468));
+        let Windows { crop, meter, .. } = windows(&settings(shown), (4624, 3468), (1440, 1080));
+        assert_eq!((crop, meter), (rect(0, 0, 4624, 3468), rect(0, 0, 4624, 3468)));
         assert_eq!(project(shown, crop, (1440, 1080)), rect(0, 135, 1440, 810));
         for (w, h) in [WIDE, (3328, 1872), (3264, 1836)] {
             let shown = rect(0, 0, w, w * 9 / 16);
