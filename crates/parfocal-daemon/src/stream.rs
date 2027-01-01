@@ -938,6 +938,15 @@ fn fast(mode: Mode) -> bool {
     mode.fps.0 > 30 * mode.fps.1
 }
 
+fn pool(mode: Mode) -> u32 {
+    let uhd = records(mode) && mode.format.width >= UHD.0;
+    if uhd || fast(mode) {
+        MORE_BUFFERS
+    } else {
+        OUTPUT_BUFFERS
+    }
+}
+
 /// Too fast for a display. Every frame counts.
 fn slow(mode: Mode) -> bool {
     mode.fps.0 > 60 * mode.fps.1
@@ -1544,8 +1553,7 @@ impl CameraStream for SoftIspCamera {
         }
         self.forget();
         let mut isp = VulkanIsp::new()?;
-        let count = if mode.format.width == UHD.0 || fast(mode) { MORE_BUFFERS } else { OUTPUT_BUFFERS };
-        let outputs = isp.allocate_output(count, mode.format)?;
+        let outputs = isp.allocate_output(pool(mode), mode.format)?;
         let cancelled = Arc::<AtomicBool>::default();
         let device = self.device.get()?;
         let backend = if self.generic { CaptureBackend::generic(device) } else { CaptureBackend::new(device) };
@@ -2302,6 +2310,15 @@ mod tests {
         assert_eq!(parts(&mut r).capture.writes.len(), 1);
         assert_eq!(finished.iter().map(|f| f.sequence).collect::<Vec<_>>(), [0, 3, 4]);
         assert_eq!(parts(&mut r).capture.queued.len(), 5, "every raw buffer went back");
+    }
+
+    #[test]
+    fn recorders_in_4k_get_the_larger_pool() {
+        let count =
+            |width, height, fps| pool(Mode { format: output_format(width, height, NV12).unwrap(), fps: (fps, 1) });
+        let large = [(3840, 2176, 30), (4032, 2272, 30), (1920, 1088, 60), (1280, 736, 240)];
+        assert!(large.iter().all(|&(w, h, fps)| count(w, h, fps) == MORE_BUFFERS));
+        assert!([(4032, 3024, 15), (2016, 1136, 30)].iter().all(|&(w, h, fps)| count(w, h, fps) == OUTPUT_BUFFERS));
     }
 
     #[test]
