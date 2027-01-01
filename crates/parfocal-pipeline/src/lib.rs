@@ -19,7 +19,7 @@ use std::{fmt, os::fd::BorrowedFd};
 
 pub use camss::{CaptureBackend, CaptureDevice};
 pub use ipe::WHOLE_WIDTH;
-pub use stock::ShadingMesh;
+pub use stock::{ShadingMesh, Tree};
 
 #[derive(Debug)]
 pub enum Error {

@@ -17,6 +17,7 @@ use library::Layout;
 use live::Kind;
 use memory::Place;
 use parfocal_3a::Tuning;
+use parfocal_pipeline::Tree;
 use photo::Colours;
 use std::{
     fs,
@@ -144,7 +145,13 @@ const CAMERAS: &[Camera] = &[
 ];
 
 /// All trees of a camera, with the names of their files.
-fn trees(camera: &Camera, blob: &Blob, files: &Files, module: Option<&[u16]>) -> Vec<(String, Result<Value>)> {
+fn trees(
+    camera: &Camera,
+    blob: &Blob,
+    files: &Files,
+    lens: Option<Value>,
+    module: Option<&[u16]>,
+) -> Vec<(String, Result<Value>)> {
     let library = |name: &str| files.get(name).ok_or_else(|| format!("{name} is missing"));
     let (kind, colours) = match camera.name {
         "main" => (Kind::Main, Colours::Flash),
@@ -156,7 +163,7 @@ fn trees(camera: &Camera, blob: &Blob, files: &Files, module: Option<&[u16]>) ->
     };
     let mut out: Vec<_> = camera.streams.iter().map(stream).collect();
     let single = photo::single(blob, camera.size, false, colours, module).map(|mut tree| {
-        if let Some(Ok(table)) = lens(camera, files) {
+        if let Some(table) = lens {
             tree.push("lens", table);
         }
         tree
@@ -181,10 +188,18 @@ fn trees(camera: &Camera, blob: &Blob, files: &Files, module: Option<&[u16]>) ->
     out
 }
 
-/// How the lens bends straight lines. None if stock does not correct that.
-fn lens(camera: &Camera, files: &Files) -> Option<Result<Value>> {
+/// How the lens bends straight lines, from Android or else from the tree of an earlier import. None if stock does not
+/// correct that.
+fn lens(camera: &Camera, files: &Files, folder: &Path) -> Option<Result<Value>> {
     let library = || library::lens(files.get(LENS).ok_or_else(|| format!("{LENS} is missing"))?);
-    (camera.name == "ultra-wide").then(library)
+    let earlier = || earlier_lens(&fs::read(folder.join(format!("{}-photo.tree", camera.tuning))).ok()?);
+    (camera.name == "ultra-wide").then(|| library().or_else(|e| earlier().ok_or(e)))
+}
+
+fn earlier_lens(tree: &[u8]) -> Option<Value> {
+    let number = |node: &Tree| if let Tree::Number(value) = node { Some(Value::Float(*value)) } else { None };
+    let table = Tree::parse(tree).ok()?.member("lens")?.items().iter().map(number).collect::<Option<Vec<_>>>()?;
+    (!table.is_empty()).then_some(Value::List(table))
 }
 
 /// The shading of this one module. None if this kind of camera has no such thing.
@@ -231,15 +246,20 @@ pub fn run(out: &mut impl Write, from: Option<&Path>, data: &Path) -> super::Res
             Some(Ok(module)) => Some(module),
             None => None,
         };
-        if let Some(Err(e)) = lens(camera, &files) {
-            missing(out, "the correction of bent lines in photos", &e)?;
-        }
+        let lens = match lens(camera, &files, &folder) {
+            Some(Err(e)) => {
+                missing(out, "the correction of bent lines in photos", &e)?;
+                None
+            }
+            Some(Ok(table)) => Some(table),
+            None => None,
+        };
         let name = format!("{}.toml", camera.tuning);
         match additions(&folder.join(&name), &blob, camera).and_then(|text| save(&folder, &name, text.as_bytes())) {
             Ok(()) => writeln!(out, "  {name}: colours, exposure, lens shading")?,
             Err(e) => missing(out, &name, &e)?,
         }
-        for (suffix, tree) in trees(camera, &blob, &files, module.as_deref()) {
+        for (suffix, tree) in trees(camera, &blob, &files, lens, module.as_deref()) {
             let name = format!("{}{suffix}.tree", camera.tuning);
             let saved = tree.and_then(|tree| {
                 let mut bytes = vec![];

@@ -27,7 +27,7 @@ The files go beside parfocal's tuning files, in `tuning` below `--data`, by defa
 `dmsetup` and `mount`.
 
 LineageOS has all files but one: without `libswldc_capture_core.camera.samsung.so`, straight lines near the
-edge of ultra-wide photos stay bent. To get that too, use the next section.
+edge of ultra-wide photos stay bent. To get that too, use the next section. A later import keeps it.
 
 ## Without Android on the phone, or with LineageOS
 

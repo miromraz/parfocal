@@ -67,7 +67,7 @@ fn colours() -> Vec<u8> {
 fn everything(data: &[u8]) -> usize {
     let Ok(blob) = Blob::parse(data) else { return 0 };
     let files = Files::new();
-    let trees = CAMERAS.iter().flat_map(|camera| trees(camera, &blob, &files, None));
+    let trees = CAMERAS.iter().flat_map(|camera| trees(camera, &blob, &files, None, None));
     trees.filter(|(_, tree)| tree.is_ok()).count() + usize::from(ipe::cc13(&blob, 0, false).is_ok())
 }
 
@@ -224,6 +224,13 @@ fn a_table_for_the_lens() {
     let good = [&[0; 20][..], &table, &[0; 3]].concat();
     assert!(library::lens(&good).is_ok());
     assert!(library::lens(&good[..20 + table.len() - 1]).is_err());
+
+    // Without the library, a later import takes it from the earlier tree.
+    let mut tree = vec![];
+    map([("lens", library::lens(&good).unwrap())]).write(&mut tree);
+    let Some(Value::List(kept)) = earlier_lens(&tree) else { panic!("no lens") };
+    assert_eq!(kept.len(), 2 * 33 * 33);
+    assert!(earlier_lens(&tree[..tree.len() - 1]).is_none());
 }
 
 fn directory(name: &str) -> std::path::PathBuf {
