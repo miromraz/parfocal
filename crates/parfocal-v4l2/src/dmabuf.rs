@@ -100,6 +100,16 @@ impl DmaBuf {
         Ok(address)
     }
 
+    /// For readers in other programs, who map the memory themselves. The device has to be done with it.
+    pub fn begin_read(&self) -> Result<()> {
+        self.sync(abi::DMA_BUF_SYNC_START | abi::DMA_BUF_SYNC_READ)
+    }
+
+    /// Before a device writes again.
+    pub fn end_read(&self) -> Result<()> {
+        self.sync(abi::DMA_BUF_SYNC_END | abi::DMA_BUF_SYNC_READ)
+    }
+
     fn sync(&self, flags: u32) -> Result<()> {
         let mut arg = abi::dma_buf_sync { flags: flags.into() };
         loop {

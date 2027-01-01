@@ -159,6 +159,9 @@ impl Pool {
         // require the producer's own reference to be the only remaining one.
         for (i, slot) in self.slots.iter_mut().enumerate() {
             if slot.dequeued && slot.sent.is_some_and(|cycle| self.cycle - cycle >= 2) && slot.holders() == 1 {
+                if !self.choice.dma {
+                    slot.memory.end_read().map_err(io::Error::other)?;
+                }
                 slot.sent = None;
                 self.returned = true;
                 release(i as u32)?;
@@ -209,6 +212,9 @@ impl Pool {
         let now = unsafe { pipewire::sys::pw_stream_get_nsec(stream.as_raw_ptr()) } as i64;
         if now.saturating_sub(pts) >= SUSPEND_AFTER.as_nanos() as i64 {
             return Ok(false);
+        }
+        if !self.choice.dma {
+            slot.memory.begin_read().map_err(io::Error::other)?;
         }
         // SAFETY: exclusive dequeue from this stream. The metadata array is valid
         // until queue_buffer. Check each payload size before writing it.

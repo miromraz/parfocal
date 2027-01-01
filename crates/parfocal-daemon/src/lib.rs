@@ -49,7 +49,7 @@ pub struct CameraDescription {
     pub area: (u32, u32),
     pub autofocus: bool,
     pub max_gain: u32,
-    /// The exporter permits coherent CPU reads through mmap without an explicit sync.
+    /// Apps may map the pictures. `Pool` gets the CPU's caches ready for them.
     pub mappable: bool,
     pub flash: Option<PathBuf>,
     pub hdr_video: bool,
