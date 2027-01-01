@@ -349,6 +349,32 @@ saturation but this warmth.
 The programs of both photo processors and of the filter over time still need the driver's template files,
 which come from Android.
 
+### Merged photos
+
+Without the unpublished helper, `parfocal-pipeline/src/merge.rs` merges equal raw frames into one, after
+[Hasinoff and others, 2016](https://hdrplusdata.org/hdrplus.pdf) and [Monod and others, 2021](https://doi.org/10.5201/ipol.2021.336).
+It needs `read` and `shot` of `[processor]`. Tiles find the motion, a smooth motion of the whole picture is fitted to
+them, and blocks of 8x8 pixels per colour are averaged by frequency. Where a frame differs by more than noise, it
+counts less. The merged frame is developed like a single one, with the gain divided by the frames that went in.
+
+The photo takes one frame if the noise of middle grey is under 2 %, three under 4 %, otherwise five. HDR and night
+photos are not done this way yet.
+
+Measured on 2 January 2027 on the Galaxy A52, three frames against Android's photo of the same burst. Its
+front photo had two more, which were not recorded:
+
+| Camera, gain | Noise, one frame | Noise, merged | Noise, Android |
+|-|-|-|-|
+| Main, 27 | 1.5 to 2.0 | 1.0 to 1.4 | 1.5 to 2.5 |
+| Ultra-wide, 5 | 1.2 to 2.7 | 1.0 to 1.9 | 2.7 to 4.5 |
+| Macro, 2.5 | 0.8 to 1.6 | 0.6 to 0.9 | 1.1 to 2.7 |
+| Front, 12 | 1.7 to 3.4 | 1.0 to 2.1 | 1.4 to 2.8 |
+
+Noise is the standard deviation of brightness in flat parts of the finished photo, in steps of 255, from dark to
+bright. Android keeps more coarse detail, by 7 to 58 %, and less colour noise on the main and front cameras. In the raw
+frames, five at gain 116 leave 40 to 49 % of the noise (ideal: 45 %). A piece moved by 4 to 134 pixels per frame
+leaves up to 4 % of a difference that is itself hidden in noise, and under 2 % of a visible one.
+
 ## Hardware limits
 
 This section is from before the settings above.
