@@ -513,7 +513,8 @@ impl CaptureBackend {
         };
         let delivered = |format: MbusFormat| match stream {
             StreamUse::Processed { size } => {
-                let without = if whole_readout { (format.width, format.height) } else { size };
+                // The SM7150's driver copies every picture with the CPU. 240 whole readouts a second are too many.
+                let without = if whole_readout && self.fps <= 120 { (format.width, format.height) } else { size };
                 let (width, height) = of_whole(format, size).map_or(without, |p| p.size);
                 MbusFormat { width, height, code: YUYV8_1_5X8 }
             }

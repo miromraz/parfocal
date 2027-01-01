@@ -25,7 +25,8 @@ This takes effect at once and lasts. The cameras of libcamera come back within f
 you remove the package. Your choice is a link in `~/.config/systemd/user`, which no package may delete.
 Permissions for devices that logind has already given last until the next restart.
 
-Put your own tuning, such as `.tree` files, into `/etc/parfocal/tuning`. Upgrades never touch files
+`sudo parfocal-ctl import-stock` takes Android's tuning from your phone, see `docs/stock-tuning.md`. It goes
+into `/etc/parfocal/tuning`, where you can also put your own. Upgrades never touch files
 that the package did not bring, and ask before they replace one that you changed. Both stay when you
 remove the package, and your own files even when you purge it.
 

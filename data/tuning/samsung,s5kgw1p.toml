@@ -7,7 +7,8 @@ gain = { m0 = 1, c0 = 0, m1 = 0, c1 = 32 }
 exposure_delay = 2
 gain_delay = 2
 # Focus motor AK7374. The far end is stock Android's, 187. The near end is the macro
-# position in the module's EEPROM. Stock focuses about three metres away at 282.
+# position in the EEPROM of one module, 16 bits at 0x10c. Other phones have their own.
+# Stock focuses about three metres away at 282.
 lens = { min = 187, max = 759, default = 282 }
 # Exposure and colours follow what stock Android on the Galaxy A52 answers to computed scenes, see docs/own-control.md.
 colour_response = [1.0, 1.0]

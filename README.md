@@ -10,8 +10,8 @@ Samsung Galaxy A52 4G (SM-A525F, `a52q`) and the Google Pixel 4a (`sunfish`, not
 camera drivers that mainline Linux does not have, and the kernel sources published so far do not match
 the kernels tested here. With those drivers alone you get raw capture and pictures made by the GPU.
 The hardware noise filter, full-size photos through the image processors and Android's own exposure
-control also need firmware, tuning tables or libraries from your own phone. The tools that prepare
-these are not published yet.
+control also need firmware, tuning tables or libraries from your own phone. `parfocal-ctl import-stock`
+fetches the [tuning tables](docs/stock-tuning.md). The tools for the rest are not published yet.
 
 On the Galaxy A52 the camera apps of our Linux port, A52 Photo and A52 Video, run on this revision.
 On 1 January 2027, in a dark room, a 130-second recording in 1080p and a 110-second one in 4K lost no
@@ -171,8 +171,9 @@ calculation. In 555 cases recorded on Android on a Galaxy A52, it gives the same
 bit. About 32,000 more cases were compared with our own earlier port of the calculation, which shows
 that the two ports agree and nothing about Android. Neither set is published.
 
-The tables belong to the manufacturer and are not in this repository. Owners can export them
-from their own phone into a `.tree` file. parfocal looks for it next to the sensor's tuning file,
+The tables belong to the manufacturer and are not in this repository. `sudo parfocal-ctl import-stock`
+takes them from the Android on your own phone, see [the guide](docs/stock-tuning.md). The result is a
+`.tree` file for each use. parfocal looks for them next to the sensor's tuning file,
 which is in `/etc/parfocal/tuning` if parfocal came as a Debian package:
 `samsung,s5kgw1p.tree`, `samsung,s5kgw1p-video.tree` for recordings,
 `samsung,s5kgw1p-video4k.tree` for those in 4K if they have other settings,
@@ -180,7 +181,7 @@ which is in `/etc/parfocal/tuning` if parfocal came as a Debian package:
 `sony,imx616-videohdr.tree` for recordings with merged exposures,
 `samsung,s5k3l6xx-supersteady.tree` for 3264x1840, from which a library cuts very steady video,
 `samsung,s5kgw1p-photo.tree` for photos, and `samsung,s5kgw1p-photo-full.tree` for those with
-all pixels. The tool for the export is not published yet. Without the file, parfocal sets up the first processor (IFE) itself and
+all pixels. Without the file, parfocal sets up the first processor (IFE) itself and
 leaves out the second (IPE).
 
 A tuning file can also have an `[exposure]` plan: how time and gain take turns, and how bright
