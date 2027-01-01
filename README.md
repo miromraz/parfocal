@@ -179,8 +179,9 @@ The tables belong to the manufacturer and are not in this repository. On the Gal
 [the guide](docs/stock-tuning.md). There is no import for the Pixel 4a yet. The result is a `.tree` file for
 each sensor and use, such as `samsung,s5kgw1p.tree` for the viewfinder and `samsung,s5kgw1p-photo.tree` for
 photos. parfocal looks for them next to the sensor's tuning file, which is in `/etc/parfocal/tuning` if
-parfocal came as a Debian package. Without the file, parfocal sets up the first processor (IFE) itself and
-leaves out the second (IPE).
+parfocal came as a Debian package. Without the file, parfocal sets up the first processor (IFE) itself. For the
+main camera of the Galaxy A52 it also has [settings of its own](docs/own-tuning.md#own-settings-for-bps-and-ipe)
+for the other two (BPS and IPE), other cameras leave them out.
 
 A tuning file can also have an `[exposure]` plan: how time and gain take turns, and how bright
 the picture should be in which light. Android trades noise for sharper motion there, so parfocal
