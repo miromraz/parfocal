@@ -689,7 +689,8 @@ impl ControlLoop {
     }
 
     pub fn frame_done(&mut self, sequence: u32, since_ns: f64) -> Option<Settings> {
-        let shows = sequence + self.started(sequence, since_ns + Self::WRITE_NS) + self.delays.0;
+        let started = self.started(sequence, since_ns + Self::WRITE_NS);
+        let shows = sequence + started + self.delays.0;
         while let Some(next) = self.coming.front().copied().filter(|d| d.frame <= shows) {
             self.decision = Some(next);
             self.coming.pop_front();
@@ -701,7 +702,9 @@ impl ControlLoop {
             return None;
         }
         let settings = if previous == new { self.written.back().map_or(new, |w| w.settings) } else { new };
-        self.written.push_back(Written { after: sequence.into(), settings, decision, series });
+        // Only a sensor write gets its time corrected in accepted().
+        let after = if previous == new { sequence + started } else { sequence };
+        self.written.push_back(Written { after: after.into(), settings, decision, series });
         if self.written.len() > self.delays.0.max(self.delays.1).max(Self::LENS_DELAY) as usize + 4 + 1 {
             self.written.pop_front();
         }
@@ -1439,6 +1442,21 @@ mod tests {
             }
             assert_eq!(frames[5], 100);
             assert!((12..30).all(|n| frames[n] == 1000 + n as i32 - 4), "delay {delay}: {frames:?}");
+        }
+    }
+
+    #[test]
+    fn isp_only_decisions_wait_for_their_frame() {
+        for blank in [25e6, 0.5e6] {
+            let mut control = ControlLoop::new(RANGE, Some(&tuning(2, 2)), FRAME_NS, None).unwrap();
+            control.follow(decision(0, 1000));
+            control.accepted(control.initial(), 0.0);
+            control.follow(Decision { isp_gain: 2.0, ..decision(1, 1000) });
+            for n in 2..=3 {
+                assert_eq!(control.frame_done(n, control.frame_ns(n) - blank), None);
+            }
+            assert_eq!(control.processing(4).digital_gain, 1.5);
+            assert_eq!(control.processing(5).digital_gain, 2.0);
         }
     }
 
