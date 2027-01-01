@@ -128,7 +128,13 @@ pub(super) fn bps_of(tree: &Tree, shot: &Shot, exposures: f64) -> Result<Control
         (WB, white_balance(shot)?),
         (DEMUX, stretch(digital_gain as f32, &curves, &numbers(tree, "reserve")?, black)?),
         (DEMOSAIC, fixed_bytes::<12>(tree, "demosaic")?),
-        (CC, fixed_bytes::<28>(tree, "cc")?),
+        (
+            CC,
+            match tree.member("cc") {
+                Some(_) => fixed_bytes::<28>(tree, "cc")?,
+                None => colours(shot),
+            },
+        ),
         (CST, fixed_bytes::<44>(tree, "cst")?),
         (LIN, linearize(&curves)),
         (GAMMA, gamma(&find(tree.get("gamma")?, &[("lux", lux)], mixed)?)),
@@ -198,6 +204,14 @@ fn white_balance(shot: &Shot) -> Result<Vec<u8>> {
     let gains = shot.white_balance.map(|v| rounded((v as f32 * 1024.0).into(), 32767));
     require(!gains.contains(&0), "white balance")?;
     Ok(words(gains.into_iter().chain([0])))
+}
+
+/// The colour matrix of this light for a tuning without one, in 1/128. The hardware has the row for blue first,
+/// measured with computed raw frames.
+fn colours(shot: &Shot) -> Vec<u8> {
+    let m = shot.matrix.unwrap_or([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+    let fixed = |v: &f32| i64::from((v * 128.0).round().clamp(-2048.0, 2047.0) as i16);
+    words([&m[6..], &m[..6]].concat().iter().map(fixed).chain([0; 5]))
 }
 
 /// Digital gain, more of it for colours whose curve starts higher.

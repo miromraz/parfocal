@@ -40,6 +40,38 @@ impl Tree {
         })
     }
 
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        let count = |out: &mut Vec<u8>, n: usize| out.extend((n as u32).to_le_bytes());
+        let text = |out: &mut Vec<u8>, s: &str| {
+            count(out, s.len());
+            out.extend(s.as_bytes());
+        };
+        match self {
+            Self::Nothing => out.push(b'n'),
+            Self::Number(n) => {
+                out.push(b'f');
+                out.extend(n.to_le_bytes());
+            }
+            Self::Text(s) => {
+                out.push(b's');
+                text(out, s);
+            }
+            Self::List(items) => {
+                out.push(b'l');
+                count(out, items.len());
+                items.iter().for_each(|item| item.encode(out));
+            }
+            Self::Members(all) => {
+                out.push(b'd');
+                count(out, all.len());
+                for (name, node) in all {
+                    text(out, name);
+                    node.encode(out);
+                }
+            }
+        }
+    }
+
     pub fn member(&self, name: &str) -> Option<&Self> {
         match self {
             Self::Members(all) => all.iter().find(|(n, _)| n == name).map(|(_, node)| node),
@@ -108,6 +140,9 @@ mod tests {
         let list = tree.get("a").unwrap();
         assert_eq!((list.item(0).unwrap().number(), list.item(1).unwrap().number()), (Ok(1.5), Ok(-2.0)));
         assert_eq!((list.item(2).unwrap(), tree.get("b").unwrap()), (&Tree::Nothing, &Tree::Text("hi".into())));
+        let mut again = vec![];
+        tree.encode(&mut again);
+        assert_eq!(Tree::parse(&again).unwrap(), tree);
         assert!(list.numbers().is_err() && list.item(3).is_err() && tree.get("c").is_err());
         for end in 0..data.len() {
             assert!(Tree::parse(&data[..end]).is_err(), "{end}");

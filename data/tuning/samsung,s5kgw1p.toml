@@ -44,3 +44,10 @@ brightness = [
 ]
 contrast = [[0.0, 1.0], [0.5, 0.89], [1.0, 0.86], [1.5, 0.85], [2.0, 0.86], [3.0, 0.71], [5.0, 0.4]]
 even = true
+
+# Noise measured on dark and daylight raw frames of a Galaxy A52, strengths fitted on its pictures, see docs/own-tuning.md.
+[processor]
+read = [0.3, 0.067]
+shot = 0.0345
+live = { luma = 1.0, chroma = 2.0, sharpness = 2.0 }
+photo = { luma = 1.0, chroma = 2.0, sharpness = 2.0 }

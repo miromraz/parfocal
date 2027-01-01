@@ -4,7 +4,7 @@ mod blend;
 mod colour;
 mod filter;
 mod refine;
-mod tuning;
+pub(super) mod tuning;
 
 use super::maths::require;
 use super::{Picture, Result, Tree};

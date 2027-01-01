@@ -126,8 +126,10 @@ fn coefficients(matrix: [f32; 9], offsets: [f64; 3]) -> Result<[u32; 12]> {
     Ok(out)
 }
 
+/// Without a matrix in the tuning, the picture has its final colours already.
 pub fn colour_matrix(tree: &Tree, shot: &Shot) -> Result<[u32; 12]> {
     match shot.matrix {
+        _ if tree.member("cc13").is_none() => coefficients([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0], [0.0; 3]),
         Some(matrix) => coefficients(matrix, [0.0; 3]),
         None => cc13(tree.get("cc13")?, shot.temperature_k, shot.lux, shot.gain, shot.led),
     }

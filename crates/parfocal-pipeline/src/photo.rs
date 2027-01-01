@@ -105,7 +105,7 @@ impl Photo {
             chosen: settings.meter.is_some(),
         };
         let first = self.newest.map_or(0, |n| n.wrapping_add(2));
-        self.settings.push_back((first, (shot(settings), meter)));
+        self.settings.push_back((first, (raw_shot(&self.tree, settings), meter)));
         if self.settings.len() > 8 {
             self.settings.pop_front();
         }
@@ -204,6 +204,13 @@ pub(crate) fn processors(
         PixelFormat { width: large.0, height: large.1, fourcc: NV12, stride: output.stride, size: output.sizes[0] };
     let picture = Picture { width: size.0, height: size.1, passes: pyramid.sizes.len() };
     Ok((developer, finisher, developed.sizes, picture, format))
+}
+
+/// The manufacturer's tuning has colours of its own, ours needs those of the control loop.
+pub(crate) fn raw_shot(tree: &Tree, settings: &IspSettings) -> Shot {
+    let own = tree.member("bps").is_some_and(|bps| bps.member("cc").is_none());
+    let shot = shot(settings);
+    Shot { matrix: if own { settings.colour_matrix.as_flattened().try_into().ok() } else { shot.matrix }, ..shot }
 }
 
 pub(crate) fn rehearse(tree: &Tree, picture: Picture) -> Result<()> {
