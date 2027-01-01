@@ -16,7 +16,8 @@ the kernels tested here.
 - **Google Pixel 4a** (`sunfish`, not the 4a 5G): on 1 January 2027 a trial app took 12-megapixel photos and
   recorded 1080p at 30 and 60 frames per second, 4K at 30, and slow motion at 120 and 240. The app and its
   control service are not published. The phone's normal camera app still uses libcamera.
-- **Other boards**: tested only with virtual drivers, see [porting](docs/porting.md).
+- **Other boards**: the generic path has only seen virtual drivers and the sensors' test bars on a Galaxy A40, see
+  [porting](docs/porting.md).
 
 With the camera drivers alone you get raw capture and pictures made by the GPU, with approximate colours and no
 noise reduction. The hardware noise filter and full-size photos through the image processors also need firmware
@@ -28,7 +29,7 @@ AI assistants wrote most of the code.
 | Part | State |
 |-|-|
 | Qualcomm CAMSS | Runs all five cameras of the Galaxy A52 4G and both of the Pixel 4a, see [phone results](#tested-on). If a driver lacks the nodes or controls for the image processor, parfocal uses the GPU. That switch was tested only on recorded media graphs |
-| Other raw camera receivers | Single-stream paths on sun6i-csi, imx7-csi, Unicam, rkcif, J721E, R-Car VIN and other CAMSS generations should work under [these conditions](docs/porting.md). Untested on hardware. These cameras reach PipeWire only as DMA-BUF, so GNOME Snapshot does not show them yet. `capture-raw` does not need PipeWire |
+| Other raw camera receivers | Single-stream paths on sun6i-csi, imx7-csi, Unicam, rkcif, J721E, R-Car VIN and other CAMSS generations should work under [these conditions](docs/porting.md). None of these has been tested on hardware. On a Galaxy A40 (Exynos 7885) with its own kernel driver, GNOME Snapshot took photos of the test bars from both rear sensors this way |
 | Virtual drivers | Tested raw capture and restart with vimc, and raw video formats with vivid in QEMU. |
 | Image processing with Vulkan (demosaic, white balance, gamma, NV12, YUYV, BGRA) | Works on Adreno 618: on the Galaxy A52, all five cameras ran without a lost frame at 13 to 48 ms per picture, depending on the clock of the GPU. Every raw layout passed on Mesa lavapipe. |
 | Exposure, white balance and focus control | Work. On statistics recorded by day, parfocal's [own control](docs/own-control.md) differs from Android's by 0.03 to 0.16 stops on average in photos of the five A52 cameras and by about 1 % in red and blue, 4 % on the front camera. Its focus takes 23 to 28 pictures, Android's 7 to 18 |

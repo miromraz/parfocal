@@ -39,7 +39,7 @@ same sensor waits within its own deadline for the old job to finish.
   followed by a UV block on the same descriptor at stride times height.
   Both have the same pitch. YUYV, AR24 and XR24 are single blocks. YUV uses
   full-range BT.601 with the sRGB curve, like JPEG. The explicit DMA-BUF modifier is linear. Enable
-  `mappable` only for coherent CPU-readable output. The plain raw variant
+  `mappable` only for output that `DMA_BUF_IOCTL_SYNC` makes readable. The plain raw variant
   then exports the same memory as MemFd. A consumer can choose to copy.
 * Wait for the ISP fence and publish with the capture timestamp in
   `CLOCK_MONOTONIC` nanoseconds. Drop the borrow of `cameras` first. The
