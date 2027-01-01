@@ -16,6 +16,8 @@ const PHOTOS: [([i64; 2], bool); 6] = [
     ([9248, 6936], false),
     ([6528, 4896], true),
 ];
+/// In little light, photos with 64 and 32 megapixels are made from these.
+const ENLARGED: [[i64; 2]; 2] = [[4624, 3468], [3264, 2448]];
 /// The driver has room for this many columns, and for some sizes a third table.
 const VIDEOS: [(&str, [i64; 2], usize, bool); 9] = [
     ("", [1440, 1080], 9, false),
@@ -39,9 +41,14 @@ pub fn programs() -> Vec<(String, Vec<u8>)> {
         if ![3264, 2576].contains(&size[0]) {
             files.push((format!("bps-still{name}-nopnr"), bps::photo(size, red_first, false)));
         }
-        files.push((format!("ipe-still{name}"), ipe::photo(size, true)));
+        files.push((format!("ipe-still{name}"), ipe::photo(size, size, true)));
     }
-    files.push(("ipe-still-6528x4896-notf".into(), ipe::photo([6528, 4896], false)));
+    files.push(("ipe-still-6528x4896-notf".into(), ipe::photo([6528, 4896], [6528, 4896], false)));
+    for size @ [width, height] in ENLARGED {
+        let output = size.map(|v| 2 * v);
+        let name = format!("ipe-still-{width}x{height}-{}x{}", output[0], output[1]);
+        files.push((name, ipe::photo(size, output, true)));
+    }
     files.extend(
         VIDEOS.map(|(name, size, room, more)| (format!("ipe-video{name}"), ipe::video(size, size, room, more))),
     );
@@ -173,8 +180,9 @@ mod tests {
             let before: usize = (0..passes - 1).map(count).sum();
             columns(&table[2292 + 628 * before..], 628, count(passes - 1), port)
         };
-        for (size, _) in PHOTOS {
-            check("IPE", &full_size(&ipe::photo(size, true)[2596..], 20), size[0], size[0], 336);
+        let enlarged = ENLARGED.map(|size| (size, size.map(|v| 2 * v)));
+        for (size, output) in PHOTOS.map(|(size, _)| (size, size)).into_iter().chain(enlarged) {
+            check("IPE", &full_size(&ipe::photo(size, output, true)[2596..], 20), size[0], output[0], 336);
         }
         let front = ("", [3264, 2160], [3840, 2176], 18);
         for (name, size, output, room) in

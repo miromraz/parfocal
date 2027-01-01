@@ -413,6 +413,42 @@ fn scale(o: &mut Block, scaler: usize, width: i64, output: i64, wanted: [i64; 2]
     }
 }
 
+/// The same for a photo that is wider than the input. The scalers work on the enlarged picture, so it is cut where
+/// the small one for the display is.
+fn cuts_to_enlarge_photo(width: i64, output: i64, margin: i64) -> Vec<Cut> {
+    let with = |n: i64| {
+        let cut = |i: i64| {
+            let shown = [i, i + 1].map(|i| down(DISPLAY[0] * i / n, 2));
+            let shown = [shown[0], if i < n - 1 { shown[1] } else { DISPLAY[0] }];
+            let end = if i < n - 1 { down(read(output, DISPLAY[0], [shown[1], DISPLAY[0]])[0], 2) } else { output };
+            let part = [down(read(output, DISPLAY[0], shown)[0], 2), end];
+            let [from, to] = read_to_enlarge(width, output, enlarged(output, &[shown, part]));
+            let inside = [down(from - margin, 2).max(0), up(to + margin, 2).min(width)];
+            Cut { outputs: vec![shown, part], inside }
+        };
+        let all: Vec<Cut> = (0..n).map(cut).collect();
+        let pixels = |c: &Cut| enlarged(output, &c.outputs).into_iter().rev().reduce(|a, b| a - b);
+        all.iter().all(|c| pixels(c) <= Some(LINE)).then_some(all)
+    };
+    (divided(output, LINE)..).find_map(with).expect("narrow columns fit")
+}
+
+/// What the scalers read of the enlarged photo, for the display and for the photo itself.
+fn enlarged(output: i64, parts: &[[i64; 2]]) -> [i64; 2] {
+    let [from, pixels] = read(output, DISPLAY[0], parts[0]);
+    [from.min(parts[1][0]), (from + pixels).max(parts[1][1])]
+}
+
+/// The enlarger of a column, for `wanted` of its output. `first` is the first pixel that it gets.
+fn enlarger(o: &mut Block, width: i64, output: i64, wanted: [i64; 2], first: i64) {
+    let (from, step) = (read_to_enlarge(width, output, wanted), width * ONE / output);
+    let sizes = ((wanted[1] - wanted[0]) << 16) | (from[1] - from[0]);
+    let phases = [sizes, (wanted[0] > 0).into(), 1 + from[0] % 2, 1, 1, 0, wanted[0] * step % ONE, step];
+    o.words(ACROSS + ENLARGER, &phases);
+    o.range(ACROSS + CUTS + 64, from.map(|x| x - first));
+    o.switch(626, true);
+}
+
 /// A column of the full size up to the sharpening. Returns what that hands on. `loss` is that of the filter over time.
 fn finish(o: &mut Block, size: [i64; 2], inside: [i64; 2], loss: i64, lines: [i64; 2]) -> [i64; 2] {
     let width = size[0];
@@ -433,18 +469,28 @@ fn finish(o: &mut Block, size: [i64; 2], inside: [i64; 2], loss: i64, lines: [i6
 }
 
 /// A photo has no picture before it, but the module for that mixes the filtered copies, unless `mixes` is off.
-fn photo_full(size: [i64; 2], mixes: bool) -> Pass {
+fn photo_full(size: [i64; 2], output: [i64; 2], mixes: bool) -> Pass {
     let [width, height] = size;
+    let enlarges = output != size;
     let loss = if mixes { 6 } else { 0 };
-    let outputs = [DISPLAY[0], width];
-    let columns = cuts(width, &outputs, loss + COLOUR_NOISE + TONES + SHARPNESS).into_iter().map(|cut| {
+    let outputs = [DISPLAY[0], output[0]];
+    let margin = loss + COLOUR_NOISE + TONES + SHARPNESS;
+    let cuts = if enlarges { cuts_to_enlarge_photo(width, output[0], margin) } else { cuts(width, &outputs, margin) };
+    let columns = cuts.into_iter().map(|cut| {
         let mut o = column(size, cut.inside);
-        let sharp = finish(&mut o, size, cut.inside, loss, [0, height]);
-        for (port, scaler, all, part) in [(SHOWN, 2, outputs[0], cut.outputs[0]), (PHOTO, 0, width, cut.outputs[1])] {
-            o.range(port, part);
-            scale(&mut o, scaler, width, all, part, sharp[0]);
+        let mut sharp = finish(&mut o, size, cut.inside, loss, [0, height]);
+        let grain = if cut.inside[0] > NOISE { power(GRAIN_SEED, sharp[0], 28) } else { 1 };
+        if enlarges {
+            let wanted = enlarged(output[0], &cut.outputs);
+            enlarger(&mut o, width, output[0], wanted, sharp[0]);
+            o.word(600, (wanted[1] - wanted[0]) * output[1]);
+            sharp = wanted;
         }
-        o.word(564, if cut.inside[0] > NOISE { power(GRAIN_SEED, sharp[0], 28) } else { 1 });
+        for (port, scaler, i) in [(SHOWN, 2, 0), (PHOTO, 0, 1)] {
+            o.range(port, cut.outputs[i]);
+            scale(&mut o, scaler, output[0], outputs[i], cut.outputs[i], sharp[0]);
+        }
+        o.word(564, grain);
         (6..16).for_each(|i| o.switch(610 + i, true));
         o
     });
@@ -453,13 +499,18 @@ fn photo_full(size: [i64; 2], mixes: bool) -> Pass {
     v.range(LINES + CUTS + 24, [0, height]);
     v.range(LINES + CUTS + 28, [0, height / 2]);
     v.range(LINES + CUTS + 64, [0, height]);
-    for (i, made) in [height, height / 2, DISPLAY[1], DISPLAY[1] / 2].into_iter().enumerate() {
-        v.scaler(LINES + SCALERS + 32 * i, 0, height * ONE / made, [height, made]);
-        v.range(LINES + CUTS + 32 + 4 * i, [0, height]);
+    let rows = output[1];
+    for (i, made) in [rows, rows / 2, DISPLAY[1], DISPLAY[1] / 2].into_iter().enumerate() {
+        v.scaler(LINES + SCALERS + 32 * i, 0, rows * ONE / made, [rows, made]);
+        v.range(LINES + CUTS + 32 + 4 * i, [0, rows]);
         v.range(LINES + CUTS + 48 + 4 * i, [0, made]);
     }
     v.range(READ + 16, [0, DISPLAY[1]]);
-    v.range(READ + 20, [0, height]);
+    v.range(READ + 20, [0, rows]);
+    if enlarges {
+        v.words(LINES + ENLARGER, &[(rows << 16) | height, 0, 1, 1, 1, 0, 0, height * ONE / rows]);
+        v.word(400, 1);
+    }
     Pass { columns: columns.collect(), lines: v }
 }
 
@@ -605,15 +656,10 @@ fn video_full(frame: &Frame, before: bool) -> Pass {
         COMPARED.map(|port| o.range(port, part));
         [0, 4].map(|at| o.range(ACROSS + CUTS + at, part.map(|x| x - clean[0])));
         if enlarges {
-            let (from, pixels) = (read_to_enlarge(width, output[0], wanted), wanted[1] - wanted[0]);
-            let step = width * ONE / output[0];
-            let sizes = (pixels << 16) | (from[1] - from[0]);
-            let phases = [sizes, (i > 0).into(), 1 + from[0] % 2, 1, 1, 0, wanted[0] * step % ONE, step];
-            o.words(ACROSS + ENLARGER, &phases);
-            o.range(ACROSS + CUTS + 64, from.map(|x| x - sharp[0]));
+            let pixels = wanted[1] - wanted[0];
+            enlarger(&mut o, width, output[0], wanted, sharp[0]);
             same_size(&mut o, ACROSS, pixels);
             shrink_colours(&mut o, ACROSS, [0, pixels]);
-            o.switch(626, true);
             o.word(600, pixels * made);
             let start = u32::from_le_bytes(o.0[400..404].try_into().expect("four bytes"));
             o.word(400, i64::from(start.wrapping_mul(power(SEED, 8000 * lines[0], 30) as u32) & ((1 << 30) - 1)));
@@ -677,8 +723,8 @@ fn layout(frame: &Frame, head: [i64; 8], chain: usize, passes: Vec<Pass>) -> Blo
     let Frame { size, output, shown, lines } = *frame;
     let count = passes.iter().map(|p| p.columns.len()).sum::<usize>();
     let mut out = Block::new(HEAD + COLUMN * count);
-    let widths = std::iter::successors(Some(output[0].max(size[0])), |w| Some(quarter(*w))).take(chain);
-    let parts: i64 = widths.map(|w| divided(w, 200) + 2).sum();
+    let copies = std::iter::successors(Some(quarter(size[0])), |w| Some(quarter(*w))).take(chain - 1);
+    let parts: i64 = copies.chain([output[0].max(size[0])]).map(|w| divided(w, 200) + 2).sum();
     out.halves(0, &head);
     out.halves(16, &[count as i64, if chain == 3 { parts + 2 } else { parts }]);
     out.word(20, passes.len() as i64);
@@ -691,7 +737,7 @@ fn layout(frame: &Frame, head: [i64; 8], chain: usize, passes: Vec<Pass>) -> Blo
     let (mut all, mut used) = (size, rows);
     for level in 0..4 {
         let exact = |v: i64| (v << 16) >> (2 * level);
-        let height = if frame.enlarges() { exact(size[1]) } else { all[1] << 16 };
+        let height = if lines != [0, size[1]] { exact(size[1]) } else { all[1] << 16 };
         let part = if level == 0 { shown[1] - shown[0] } else { used };
         let width = all[0] << 16;
         for at in [1768, 1864] {
@@ -743,22 +789,35 @@ fn modules([width, height]: [i64; 2], video: bool) -> Block {
     out
 }
 
+/// What the firmware has to know to enlarge a picture.
+fn enlarger_head(out: &mut Block, size: [i64; 2], output: [i64; 2]) {
+    let phase = ((size[0] + output[0]) * 32 / output[0]) << 15;
+    let step = size[0] * ONE / output[0];
+    out.words(2224, &[1, 3, 2, phase, phase, step, step]);
+}
+
 /// `mixes`: with the module that mixes the full size with its filtered copies.
-pub fn photo(size: [i64; 2], mixes: bool) -> Vec<u8> {
+pub fn photo(size: [i64; 2], output: [i64; 2], mixes: bool) -> Vec<u8> {
     let sizes: Vec<_> = std::iter::successors(Some(size), |size| Some(smaller(*size))).take(4).collect();
     let mut passes: Vec<Pass> =
         (1..4).rev().map(|level| photo_copy(sizes[level], level, level == 3, level == counting_level(size))).collect();
-    passes.push(photo_full(size, mixes));
-    let mut out = layout(&Frame::new(size, size), [1, 20, 20, 0, 0, 0, 0, 0], 4, passes);
+    passes.push(photo_full(size, output, mixes));
+    let frame = Frame::new(size, output);
+    let mut out = layout(&frame, [1, 20, 20, 0, 0, 0, 0, 0], 4, passes);
     if mixes {
         out.words(2056, &[1, 2]);
     }
-    let [across, down] = [0, 1].map(|i| size[i] * ONE / DISPLAY[i]);
+    if frame.enlarges() {
+        enlarger_head(&mut out, size, output);
+    }
+    let [across, down] = [0, 1].map(|i| output[i] * ONE / DISPLAY[i]);
     out.words(2252, &[0, ONE, ONE, 3, 3, 1, across, down, 3, 3]);
     // The driver knows by the size how many columns there is room for.
-    let room = match size[0] {
-        9248 => 47,
-        6528 => 35,
+    let room = match (size[0], output[0]) {
+        (9248, _) => 47,
+        (6528, _) => 35,
+        (4624, 9248) => 34,
+        (3264, 6528) => 26,
         _ => 24,
     };
     out.0.resize(HEAD + COLUMN * room, 0);
@@ -786,9 +845,7 @@ pub fn video(size: [i64; 2], output: [i64; 2], room: usize, bright: bool) -> Vec
         out.words(2276, &[ONE, ONE, 3, 3]);
         if frame.enlarges() {
             out.word(1692, 0x101);
-            let phase = ((size[0] + output[0]) * 32 / output[0]) << 15;
-            let step = size[0] * ONE / output[0];
-            out.words(2224, &[1, 3, 2, phase, phase, step, step]);
+            enlarger_head(&mut out, size, output);
         }
         out.0.resize(HEAD + COLUMN * room, 0);
         out.0

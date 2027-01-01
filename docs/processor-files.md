@@ -8,6 +8,9 @@ size and kind of job, `/lib/firmware/qcom/sm7125/a52q-bps-*.bin` and `a52q-ipe-*
 The driver looks for them at the next picture. Files that exist stay as they are. To replace them, delete the old ones
 first and restart the phone afterwards, because the driver keeps what it has loaded.
 
+Without them the GPU makes the pictures of the viewfinder and videos, and photos by the processors fail. The kernel log
+then has a line like `Direct firmware load for qcom/sm7125/a52q-ipe-video.bin failed`.
+
 ## What is in them
 
 The processors work in upright columns, because their line memories are shorter than a picture. A file says what every
@@ -16,13 +19,14 @@ calculates this from the size. The settings for noise, sharpness, tones and colo
 driver replaces them for every picture with what parfocal sends from its tuning.
 
 With parfocal's own tuning, photos in all six sizes and video in all nine sizes that need no scaling are equal to the
-last bit to those with files from recordings of Android (1 January 2027, recorded raw pictures).
+last bit to those with files from recordings of Android (1 January 2027, recorded raw pictures). Photos that the IPE
+enlarges to 64 or 32 megapixels are cut into other columns. They differ by at most 2 brightness levels of 255.
 
 ## What is missing
 
 - The firmware of the small processor that runs both, `CAMERA_ICP`. It is signed by the manufacturer and has to come
   from your phone.
-- Files for merging several photos in these processors (`bps-mfnr`, `bps-merged`, `ipe-mfnr`) and for photos that the
-  IPE enlarges to 64 or 32 megapixels. parfocal uses them only with [Android's tuning](stock-tuning.md).
+- Files for merging several photos in these processors (`bps-mfnr`, `bps-merged`, `ipe-mfnr`). parfocal uses them only
+  with [Android's tuning](stock-tuning.md) and a helper program that is not published.
 - Two constants are the same in every size, but nobody knows yet exactly what they mean: the weights of the filter that
   makes the smaller copies, and a few margins at the start of each table.
