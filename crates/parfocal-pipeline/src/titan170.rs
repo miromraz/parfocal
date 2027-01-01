@@ -139,6 +139,7 @@ impl Titan170 {
         match (shaded, settings.shading_gains, settings.lens_shading) {
             (Some(block), Some(gains), _) => change_shading(block, gains),
             (None, _, Some(shading)) => blocks.push(mesh(shading, settings.daylight, self.readout, self.view)),
+            (None, _, None) => blocks.extend(Block::disable(Kind::LensShading, &self.sent)),
             _ => {}
         }
         let changed: Vec<&Vec<u8>> = blocks.iter().filter(|b| !self.sent.contains(b)).collect();
@@ -716,6 +717,19 @@ mod tests {
         assert!(part.width.abs_diff(960) <= 1 && part.height.abs_diff(540) <= 1, "{part:?}");
         assert!((part.left + 480 - 960).abs() <= 2 && (part.top + 270 - 540).abs() <= 2, "{part:?}");
         assert_eq!(project(rect(0, 0, 4624, 2602), crop, HD), rect(0, 0, 1920, 1080));
+    }
+
+    #[test]
+    fn switching_off_shading_keeps_the_validated_mesh() {
+        assert!(Block::disable(Kind::LensShading, &[]).is_none());
+        let plane = vec![1.0; 4];
+        let shading =
+            LensShading { columns: 2, rows: 2, r: plane.clone(), gr: plane.clone(), gb: plane.clone(), b: plane };
+        let enabled = mesh(&shading, None, WIDE, [0.0, 0.0, 1.0, 1.0]);
+        let off = Block::disable(Kind::LensShading, std::slice::from_ref(&enabled)).unwrap();
+        assert_eq!(words(&off, 0, 2), [0x8004, 1]);
+        assert_eq!(off[4..], enabled[4..]);
+        assert!(Block::disable(Kind::LensShading, &[off]).is_none());
     }
 
     #[test]

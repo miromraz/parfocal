@@ -52,10 +52,20 @@ impl Kind {
 /// Header: `u16` kind, `u16` flags, `u32` size.
 pub struct Block(Vec<u8>);
 
+const ENABLE: u16 = 2;
+
 impl Block {
     pub fn new(kind: Kind) -> Self {
-        const ENABLE: u16 = 2;
         Self(vec![]).words([kind.number(), ENABLE, 0, 0])
+    }
+
+    // CAMSS validates the full payload even on DISABLE.
+    pub fn disable(kind: Kind, previous: &[Vec<u8>]) -> Option<Vec<u8>> {
+        const DISABLE: u16 = 1;
+        let number = kind.number();
+        let header = u32::from(number) | (u32::from(ENABLE) << 16);
+        let last = previous.iter().find(|b| b.starts_with(&header.to_le_bytes()))?;
+        Some(Self(vec![]).words([number, DISABLE]).bytes(last[4..].iter().copied()).0)
     }
 
     pub fn bytes(mut self, values: impl IntoIterator<Item = u8>) -> Self {
