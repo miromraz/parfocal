@@ -24,6 +24,9 @@ const WHITE: f32 = 16383.0;
 /// Pixels in a line that the scaler can send on.
 const LONGEST_LINE: u32 = 4096;
 const FOCUS_GRID: u32 = 5;
+/// Pixels and lines at each edge that the SM7125 does not measure for the focus. Measured: a window there, or two that
+/// overlap, stop the capture with a bus fault.
+const FOCUS_MARGINS: (u32, u32) = (128, 32);
 /// Nodes of the lens shading mesh.
 const MESH: (u32, u32) = (17, 13);
 
@@ -254,12 +257,14 @@ fn windows(settings: &IspSettings, readout: (u32, u32), output: (u32, u32)) -> W
         height: shown.height / 2,
     };
     let focus = settings.meter.unwrap_or(middle);
-    // Cells of whole pixel pairs. The driver refuses windows outside the readout.
-    let cell = |length: u32| even(length / FOCUS_GRID).max(2);
-    let (width, height) = (cell(focus.width) * FOCUS_GRID, cell(focus.height) * FOCUS_GRID);
-    let start = |at: i32, all: u32, length: u32| even((at.max(0) as u32).min(all.saturating_sub(length))) as i32;
-    let focus =
-        Rect { left: start(focus.left, readout.0, width), top: start(focus.top, readout.1, height), width, height };
+    // Cells of whole pixel pairs.
+    let side = |at: i32, length: u32, all: u32, margin: u32| {
+        let length = even(length.min(all - 2 * margin) / FOCUS_GRID).max(2) * FOCUS_GRID;
+        (even((at.max(0) as u32).clamp(margin, all - margin - length)) as i32, length)
+    };
+    let (left, width) = side(focus.left, focus.width, readout.0, FOCUS_MARGINS.0);
+    let (top, height) = side(focus.top, focus.height, readout.1, FOCUS_MARGINS.1);
+    let focus = Rect { left, top, width, height };
     // As on Android, the light above and below a wide picture counts too.
     Windows { crop, meter: settings.meter.unwrap_or_else(|| shaped(shown, readout, readout)), focus }
 }
@@ -340,17 +345,35 @@ fn common(windows: &Windows, focus: Option<&FocusWindows>, readout: (u32, u32)) 
         });
         (cells, focus_filter())
     };
-    // The driver refuses windows outside the readout, and with them all other settings.
-    let fits = |start: u16, length: u16, all: u32| u32::from(start) + u32::from(length) <= all;
-    let inside = |c: &[u16; 4]| fits(c[0], c[2], readout.0) && fits(c[1], c[3], readout.1);
     let (cells, filter) = match focus {
-        Some(FocusWindows::Cells { cells, filter }) if cells.iter().all(inside) => (*cells, *filter),
+        Some(FocusWindows::Cells { cells, filter }) => {
+            placed(cells, readout).map_or_else(own, |cells| (cells, *filter))
+        }
         _ => own(),
     };
     vec![
         Block::new(Kind::Crop).words(rect(windows.crop)).finish(16),
         Block::new(Kind::FocusCells).words(cells.into_iter().flatten()).longs(filter).finish(256),
     ]
+}
+
+/// Moves all windows of a service together into the part that the SM7125 measures. `None` if they do not fit or overlap.
+fn placed(cells: &[[u16; 4]; 25], readout: (u32, u32)) -> Option<[[u16; 4]; 25]> {
+    let mut out = cells.map(|c| c.map(i32::from));
+    for (axis, all, margin) in
+        [(0, readout.0 as i32, FOCUS_MARGINS.0 as i32), (1, readout.1 as i32, FOCUS_MARGINS.1 as i32)]
+    {
+        let first = out.iter().map(|c| c[axis]).min()?;
+        let last = out.iter().map(|c| c[axis] + c[axis + 2]).max()?;
+        if last - first > all - 2 * margin {
+            return None;
+        }
+        let by = (margin - first).max(0) + (all - margin - last).min(0);
+        out.iter_mut().for_each(|c| c[axis] += by);
+    }
+    let apart = |a: &[i32; 4], b: &[i32; 4]| (0..2).any(|i| a[i] + a[i + 2] <= b[i] || b[i] + b[i + 2] <= a[i]);
+    let good = out.iter().enumerate().all(|(i, a)| out[..i].iter().all(|b| apart(a, b)));
+    good.then(|| out.map(|c| c.map(|v| v as u16)))
 }
 
 impl Driver {
@@ -710,7 +733,8 @@ mod tests {
                         assert!(c.left <= shown.left && c.top <= shown.top, "{c:?} {shown:?}");
                         let f = found.focus;
                         assert!((f.left as u32 | (f.width / 5)) & 1 == 0 && f.width >= 10 && f.height >= 10);
-                        assert!(f.left as u32 + f.width <= w && f.top as u32 + f.height <= h, "{f:?}");
+                        assert!(f.left >= 128 && f.left as u32 + f.width <= w - 128, "{f:?}");
+                        assert!(f.top >= 32 && f.top as u32 + f.height <= h - 32, "{f:?}");
                     }
                 }
             }
@@ -775,6 +799,20 @@ mod tests {
             assert!((gain(0) - (1.0 + 2.0 * view[0])).abs() < 0.01);
             assert!((gain(16) - (1.0 + 2.0 * (view[0] + view[2]))).abs() < 0.01);
         }
+    }
+
+    #[test]
+    fn focus_windows_of_a_service_stay_off_the_edges() {
+        let grid = |left: u16, top: u16| -> [[u16; 4]; 25] {
+            std::array::from_fn(|i| [left + 154 * (i as u16 % 5), top + 156 * (i as u16 / 5), 154, 156])
+        };
+        assert_eq!(placed(&grid(1618, 1214), WIDE), Some(grid(1618, 1214)));
+        assert_eq!(placed(&grid(4624 - 770, 2604 - 780), WIDE), Some(grid(4496 - 770, 2572 - 780)));
+        assert_eq!(placed(&grid(0, 0), WIDE), Some(grid(128, 32)));
+        let mut overlapping = grid(1618, 1214);
+        overlapping[3][0] -= 2;
+        assert_eq!(placed(&overlapping, WIDE), None);
+        assert_eq!(placed(&grid(0, 0).map(|[x, y, w, h]| [x * 7, y, w, h]), WIDE), None);
     }
 
     #[test]
