@@ -159,6 +159,14 @@ pub(crate) struct Done {
     pub frame: Frame,
 }
 
+pub(crate) fn give_output(free: &mut VecDeque<u32>, count: usize, active: Option<u32>, output: u32) -> Result<()> {
+    if output as usize >= count || active == Some(output) || free.contains(&output) {
+        return Err(Error::Unsupported(format!("invalid or repeated output buffer {output}")));
+    }
+    free.push_back(output);
+    Ok(())
+}
+
 impl Ipe {
     pub fn exists() -> bool {
         node(PROCESSOR).is_some() && node(ESTIMATOR).is_some()
@@ -237,7 +245,7 @@ impl Ipe {
     }
 
     pub fn give(&mut self, output: u32) -> Result<()> {
-        self.free.push_back(output);
+        give_output(&mut self.free, self.outputs.len(), self.processor.busy().then_some(self.target), output)?;
         self.process()
     }
 
@@ -377,6 +385,18 @@ fn node(name: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_client_can_return_an_output() {
+        let mut free = VecDeque::new();
+        give_output(&mut free, 3, Some(1), 2).unwrap();
+        for invalid in [3, u32::MAX, 1, 2] {
+            assert!(give_output(&mut free, 3, Some(1), invalid).is_err(), "{invalid}");
+        }
+        assert_eq!(free, [2]);
+        give_output(&mut free, 3, None, 1).unwrap();
+        assert!(give_output(&mut free, 3, None, 1).is_err());
+    }
 
     #[test]
     fn programs_cover_the_usual_sizes() {
