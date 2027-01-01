@@ -113,8 +113,9 @@ impl Converter {
         Ok(())
     }
 
-    /// Applies to the next job. Arrays take all their bytes, other controls the first four.
+    /// Applies to the next job. Four bytes mean an integer, other sizes an array.
     pub fn set_controls(&self, values: &[(u32, &[u8])]) -> Result<()> {
+        let mut arrays = Vec::new();
         let mut list: Vec<abi::v4l2_ext_control> = values
             .iter()
             .map(|(id, data)| {
@@ -123,7 +124,9 @@ impl Converter {
                     Ok(value) => c.__bindgen_anon_1.value = i32::from_le_bytes(value),
                     Err(_) => {
                         c.size = data.len() as u32;
-                        c.__bindgen_anon_1.p_u8 = data.as_ptr().cast_mut();
+                        // S_EXT_CTRLS copies the values the driver took back into each array.
+                        arrays.push(data.to_vec());
+                        c.__bindgen_anon_1.p_u8 = arrays.last_mut().unwrap().as_mut_ptr();
                     }
                 }
                 c
@@ -131,8 +134,7 @@ impl Converter {
             .collect();
         let mut arg =
             abi::v4l2_ext_controls { count: list.len() as u32, controls: list.as_mut_ptr(), ..Default::default() };
-        // SAFETY: `controls` points to `count` initialised entries. Those with a size point to
-        // that many readable bytes, and the kernel only reads them. All outlive the call.
+        // SAFETY: the list and the writable allocations in `arrays` outlive the call.
         unsafe { ioctl!(&self.file, IO_VIDIOC_S_EXT_CTRLS, &mut arg) }
             .map_err(|e| control_error(e, values.get(arg.error_idx as usize).map(|(id, _)| *id)))
     }
