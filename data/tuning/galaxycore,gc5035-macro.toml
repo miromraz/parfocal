@@ -8,8 +8,12 @@ exposure_delay = 2
 gain_delay = 2
 # With the shortest frames of 1280x720 it takes three, although they have a pause of 21 ms.
 takes_settings_early = true
+# Fitted on the pictures of a Galaxy A52, see docs/own-tuning.md.
+lens_falloff = [1.1, 1.1]
+tones = { contrast = 1.65, knee = 0.12 }
 # Exposure and colours follow what stock Android on the Galaxy A52 answers to computed scenes, see docs/own-control.md.
 colour_response = [1.04, 1.25]
+warmth = 0.14
 
 [exposure]
 steps = [[1.29, 10000.0], [1.29, 33333.0], [5.2, 33333.0], [5.2, 40000.0], [7.0, 40000.0], [7.0, 50000.0], [12.4, 50000.0], [12.4, 60000.0]]
@@ -40,3 +44,10 @@ brightness = [
 ]
 contrast = [[0.0, 1.0], [0.5, 0.88], [1.0, 0.89], [1.5, 0.89], [2.0, 0.89], [3.0, 0.85], [5.0, 0.29]]
 even = true
+
+# Noise measured on dark and lit raw frames of a Galaxy A52, see docs/own-tuning.md.
+[processor]
+read = [0.2, 0.46]
+shot = 0.18
+live = { luma = 0.85, chroma = 2.0, sharpness = 2.0 }
+photo = { luma = 1.0, chroma = 3.0, sharpness = 2.0 }
