@@ -106,6 +106,15 @@ impl Program {
     fn simple(&self) -> bool {
         self.copies == [0; 2]
     }
+
+    /// Whether the driver takes the picture with its copies in one buffer, if `sizes` are right at all.
+    fn packed(&self, sizes: &[u32]) -> Option<bool> {
+        if !self.simple() && sizes == [self.room()] {
+            return Some(true);
+        }
+        let all = [self.picture(), self.copies[0], self.copies[1]];
+        (sizes == &all[..if self.simple() { 1 } else { 3 }]).then_some(false)
+    }
 }
 
 struct Job {
@@ -130,6 +139,7 @@ struct Estimator {
 
 pub(crate) struct Ipe {
     program: Program,
+    packed: bool,
     processor: Converter,
     estimator: Option<Estimator>,
     settings: Video,
@@ -157,10 +167,13 @@ impl Ipe {
     pub fn open(program: Program, tree: Tree, fps: u32) -> Result<(Self, PixelFormat)> {
         let settings = Video::new(tree, program.size, if program.simple() { 1 } else { PASSES }, fps)?;
         let name = if program.simple() { SIMPLE } else { PROCESSOR };
-        let (processor, [input, output]) = converter(name, program.size, FourCc(0), program.stride)?;
-        let sizes = [program.picture(), program.copies[0], program.copies[1]];
+        // One buffer for the picture and its copies, where the driver can. It keeps 16 buffers mapped. With more in
+        // use it maps them all anew for every frame, which takes 6 ms for 4K on the Pixel 4a.
+        let wanted = if program.simple() { FourCc(0) } else { NV12 };
+        let (processor, [input, output]) = converter(name, program.size, wanted, program.stride)?;
+        let packed = program.packed(&input.sizes);
         let fits = (input.width, input.height) == program.size
-            && input.sizes == sizes[..if program.simple() { 1 } else { 3 }]
+            && packed.is_some()
             && output.width == program.output.0
             && output.height >= program.output.1
             && output.sizes == [output.stride * output.height * 3 / 2];
@@ -182,6 +195,7 @@ impl Ipe {
             PixelFormat { width: output.width, height: output.height, fourcc: NV12, stride: output.stride, size };
         let ipe = Self {
             program,
+            packed: packed == Some(true),
             processor,
             estimator,
             settings,
@@ -197,7 +211,11 @@ impl Ipe {
         Ok((ipe, format))
     }
 
-    pub fn allocate(&mut self, inputs: &[DmaBuf], outputs: u32) -> Result<()> {
+    pub fn size(&self) -> usize {
+        self.size as usize
+    }
+
+    pub fn allocate(&mut self, inputs: &[DmaBuf], outputs: Vec<DmaBuf>) -> Result<()> {
         if inputs.iter().any(|b| b.size() < self.program.room() as usize) {
             return Err(Error::Unsupported("no room for the smaller copies of the picture".into()));
         }
@@ -206,10 +224,8 @@ impl Ipe {
         for input in inputs {
             self.inputs.push((input.try_clone()?, [memory(quarter)?, memory(sixteenth)?]));
         }
-        for _ in 0..outputs {
-            self.outputs.push(memory(self.size)?);
-        }
-        self.processor.start(inputs.len() as u32, outputs)?;
+        self.processor.start(inputs.len() as u32, outputs.len() as u32)?;
+        self.outputs = outputs;
         if let Some(estimator) = &mut self.estimator {
             estimator.converter.start(inputs.len() as u32, 1)?;
         }
@@ -283,8 +299,8 @@ impl Ipe {
         {
             // SAFETY: the image processor gets the buffer back only after this job.
             let picture = unsafe { picture.map()? };
-            for (copy, (offset, size)) in copies.iter().zip(self.program.offsets().into_iter().zip(self.program.copies))
-            {
+            let all = copies.iter().zip(self.program.offsets().into_iter().zip(self.program.copies)).enumerate();
+            for (_, (copy, (offset, size))) in all.filter(|(i, _)| !self.packed || *i == self.program.compared.0) {
                 // SAFETY: no device uses these copies, see above.
                 unsafe { copy.write(&picture[offset as usize..][..size as usize])? };
             }
@@ -307,7 +323,8 @@ impl Ipe {
             return Ok(());
         }
         let Some(Job { frame, shot, motion: Motion::Known(motion), .. }) = self.jobs.front_mut() else { return Ok(()) };
-        let Some(&target) = self.free.front() else { return Ok(()) };
+        // The last one that came back, to go round with few.
+        let Some(&target) = self.free.back() else { return Ok(()) };
         // The vectors only help if the processor remembers the frame that they start from.
         let vectors = motion.take().filter(|(since, _)| Some(*since) == self.remembered).map(|(_, vectors)| vectors);
         let mut controls = self.settings.controls(frame.sequence.wrapping_add(1), shot, vectors.as_deref())?;
@@ -322,15 +339,16 @@ impl Ipe {
         let controls: Vec<_> = controls.iter().map(|(id, data)| (*id, &data[..])).collect();
         self.processor.set_controls(&controls)?;
         let (picture, copies) = &self.inputs[frame.index as usize];
-        let input = [
+        let packed = [(picture, self.program.room())];
+        let planes = [
             (picture, self.program.picture()),
             (&copies[0], self.program.copies[0]),
             (&copies[1], self.program.copies[1]),
         ];
-        let input = &input[..if self.program.simple() { 1 } else { 3 }];
+        let input = if self.packed { &packed[..] } else { &planes[..if self.program.simple() { 1 } else { 3 }] };
         let output = [(&self.outputs[target as usize], self.size)];
         self.processor.run((frame.index, input), (target, &output), frame.timestamp_ns)?;
-        self.free.pop_front();
+        self.free.pop_back();
         self.target = target;
         Ok(())
     }
@@ -385,6 +403,10 @@ mod tests {
         assert_eq!((UHD.copies, UHD.compared), ([3840 * 272, 960 * 68], (1, (240, 136))));
         assert_eq!((UHD_ENLARGED.copies, UHD_ENLARGED.compared), ([3264 * 272, 960 * 68], (1, (204, 136))));
         assert_eq!((UHD.offsets(), UHD_ENLARGED.offsets()), ([12_533_760, 13_578_240], [10_575_872, 11_464_704]));
+        assert_eq!(UHD.packed(&[13_578_240 + 960 * 68]), Some(true));
+        assert_eq!((UHD.packed(&[12_533_760, 3840 * 272, 960 * 68]), UHD.packed(&[12_533_760])), (Some(false), None));
+        let simple = Program::of_whole((2016, 1512), (640, 480)).unwrap();
+        assert_eq!(simple.packed(&[1440 * 1080 * 3 / 2]), Some(false));
     }
 
     #[test]

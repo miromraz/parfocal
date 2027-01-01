@@ -12,6 +12,8 @@ const HEAD: usize = 52;
 const ANSWER: usize = 688;
 const FACES: usize = 10;
 const RESULT: usize = 496;
+/// 60 pictures a second. Every one of slow motion, read from uncached memory, keeps the processor too busy.
+const APART_NS: i64 = 16_000_000;
 
 pub(crate) struct Faces {
     pub message: Vec<u8>,
@@ -34,6 +36,7 @@ pub(crate) struct FaceService {
     pictures: Vec<DmaBuf>,
     format: PixelFormat,
     frame: u32,
+    taken_ns: i64,
 }
 
 impl FaceService {
@@ -42,11 +45,15 @@ impl FaceService {
         let wire = Wire::new(connect(path)?)?;
         // There is no greeting, so the first answer has to wait for its libraries.
         wire.patience(STARTING)?;
-        Ok(Self { wire, readout, pictures, format, frame: 0 })
+        Ok(Self { wire, readout, pictures, format, frame: 0, taken_ns: 0 })
     }
 
     pub fn busy(&self) -> bool {
         self.wire.waiting > 0
+    }
+
+    pub fn wants(&self, frame: &Frame) -> bool {
+        !self.busy() && (frame.timestamp_ns - self.taken_ns).abs() > APART_NS
     }
 
     /// `shown` is the part of the readout in the picture. The caller still has the frame's buffer.
@@ -55,7 +62,7 @@ impl FaceService {
         // SAFETY: the frame is finished, and it only goes back to the driver after this call.
         let picture = unsafe { picture.map() }.map_err(io::Error::other)?;
         let request = request(frame.sequence, &picture, self.format, self.readout, shown);
-        self.frame = frame.sequence;
+        (self.frame, self.taken_ns) = (frame.sequence, frame.timestamp_ns);
         self.wire.send(request, ANSWER);
         Ok(())
     }
@@ -263,6 +270,26 @@ pub(crate) mod tests {
         server.join().unwrap();
         assert!(ask(7).is_err(), "the service is gone");
     }
+    #[test]
+    fn slow_motion_gives_every_fourth_picture() {
+        let (path, server) = serve("faces-rate", |_| {});
+        let format = output_format(1280, 736, NV12).unwrap();
+        let mut service = FaceService::connect(&path, (2016, 1136), &[], format).unwrap();
+        for (fps, expected) in [(30, 1), (60, 1), (240, 4)] {
+            let given = (0..40).filter(|&sequence| {
+                let timestamp_ns = (1 << 40) + i64::from(sequence) * 1_000_000_000 / fps;
+                let wanted = service.wants(&Frame { index: 0, sequence, timestamp_ns, bytes_used: 0, corrupt: false });
+                if wanted {
+                    service.taken_ns = timestamp_ns;
+                }
+                wanted
+            });
+            assert_eq!(given.count(), 40 / expected, "{fps}");
+            service.taken_ns = 0;
+        }
+        server.join().unwrap();
+    }
+
     #[test]
     fn a_halted_service_gets_one_picture_and_ends() {
         let (path, server) = serve("halted", |mut client| {

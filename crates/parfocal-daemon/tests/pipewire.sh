@@ -76,6 +76,9 @@ if [[ -n ${UDMABUF:-} ]]; then
     capture dma 12 "video/x-raw(memory:DMABuf),format=DMA_DRM,drm-format=NV12"
     sleep .4
 fi
+# A recorder keeps the first frame until its encoder runs. That is no reason to start over.
+capture slow 1 video/x-raw,format=YUY2 1500000
+sleep .4
 # Kill a consumer holding a frame while a second one keeps streaming.
 capture live 30 video/x-raw,format=BGRA &
 live=$!
@@ -182,6 +185,8 @@ expected = ["NV12","YUYV"]
 if Path("dma.log").exists():
     verify("dma",12,12288)
     expected += ["NV12"]
+verify("slow",1,16384)
+expected += ["YUYV"]
 verify("live",30,32768)
 for name in ["recovered", "bright", "locked"]:
     verify(name,6,16384)

@@ -22,6 +22,9 @@ use std::{
 /// 4.2 ms from one to the next.
 const APART: Duration = Duration::from_micros(2500);
 const SUSPEND_AFTER: Duration = Duration::from_millis(500);
+/// The same for the first picture, which a recorder may keep until its encoder runs. Suspended, it starts over.
+const STARTING: Duration = Duration::from_secs(2);
+const SUSPENDS: Duration = Duration::from_millis(1500);
 /// The camera goes on for so long while its clients pause, like WirePlumber's own limit.
 const IDLE: Duration = Duration::from_secs(5);
 
@@ -39,6 +42,7 @@ pub(super) struct Pool {
     cycle: u64,
     last_frame: Instant,
     stalled: Option<Instant>,
+    returned: bool,
     suspending: bool,
     idle: Option<Instant>,
 }
@@ -52,7 +56,16 @@ impl Pool {
             .into_iter()
             .map(|memory| Slot { memory, raw: ptr::null_mut(), dequeued: false, sent: None, busy: ptr::null_mut() })
             .collect();
-        Ok(Self { choice, slots, cycle: 0, last_frame: Instant::now(), stalled: None, suspending: false, idle: None })
+        Ok(Self {
+            choice,
+            slots,
+            cycle: 0,
+            last_frame: Instant::now(),
+            stalled: None,
+            returned: false,
+            suspending: false,
+            idle: None,
+        })
     }
 
     pub fn add(&mut self, raw: *mut pw_buffer) -> io::Result<()> {
@@ -136,16 +149,18 @@ impl Pool {
                 // remove_buffer clears dequeued. PipeWire updates it atomically.
                 if unsafe { AtomicU32::from_ptr(slot.busy) }.load(Ordering::Acquire) == 1 {
                     slot.sent = None;
+                    self.returned = true;
                     release(i as u32)?;
                 }
             }
         }
         if self.slots.iter().all(|slot| slot.sent.is_some()) {
             let since = self.stalled.get_or_insert_with(Instant::now);
-            if since.elapsed() > Duration::from_secs(2) {
+            let patience = if self.returned { SUSPEND_AFTER } else { STARTING };
+            if since.elapsed() > patience + SUSPENDS {
                 return Err(io::Error::new(io::ErrorKind::TimedOut, "all camera buffers pinned"));
             }
-            if !self.suspending && since.elapsed() > SUSPEND_AFTER {
+            if !self.suspending && since.elapsed() > patience {
                 // SAFETY: as above
                 let busy = |slot: &Slot| {
                     unsafe { slot.busy.as_mut() }.map(|n| unsafe { AtomicU32::from_ptr(n) }.load(Ordering::Acquire))
@@ -190,6 +205,12 @@ impl Pool {
         let now = unsafe { pipewire::sys::pw_stream_get_nsec(stream.as_raw_ptr()) } as i64;
         if now.saturating_sub(pts) >= SUSPEND_AFTER.as_nanos() as i64 {
             return Ok(false);
+        }
+        if !self.choice.dma {
+            // A client that takes this for ordinary memory does not get the caches ready. It fails for memory
+            // that is ordinary.
+            // SAFETY: the picture is finished, and the client does not have it yet.
+            let _ = unsafe { slot.memory.map() };
         }
         // SAFETY: exclusive dequeue from this stream. The metadata array is valid
         // until queue_buffer. Check each payload size before writing it.

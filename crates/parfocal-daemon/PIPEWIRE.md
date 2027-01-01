@@ -102,11 +102,11 @@ old (the suspend interval) before queueing them. Fresh frames keep their
 original timestamps.
 
 A killed process can strand references indefinitely. When all slots remain
-pinned for half a second, the frontend asks the server to suspend this one
-node. The old pool is discarded and the surviving links renegotiate against
-fresh memory. Expect a gap and a Stop/Start pair. A client configured to
-exit on buffer removal may need to reopen. If suspension itself hangs, a
-two-second timeout ends that stream. No timeout grants write access to
+pinned for half a second, or for two seconds before the first one comes
+back, the frontend asks the server to suspend this one node. The old pool is
+discarded and the surviving links renegotiate against fresh memory. Expect a gap and a Stop/Start pair. A client configured to
+exit on buffer removal may need to reopen. If suspension itself hangs,
+the stream ends 1.5 seconds later. No timeout grants write access to
 a busy slot.
 
 ## Desktop clients

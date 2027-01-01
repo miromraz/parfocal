@@ -142,7 +142,7 @@ impl Session {
     }
 
     pub fn look(&mut self, frame: &Frame, capture: &mut impl HardwareIspBackend) {
-        let Some(detector) = self.detector.as_mut().filter(|d| !d.busy()) else { return };
+        let Some(detector) = self.detector.as_mut().filter(|d| d.wants(frame)) else { return };
         let shown = capture.shown(frame.sequence).map_err(io::Error::other);
         if let Err(e) = shown.and_then(|shown| detector.submit(frame, shown)) {
             self.lose_faces(&e);

@@ -222,6 +222,11 @@ pub trait HardwareIspBackend: PipelineBackend {
 
     fn record(&mut self, _recording: bool) {}
 
+    /// Instead of `allocate_dmabufs`. False if the image processor cannot, and nothing has changed then.
+    fn write_into(&mut self, _buffers: &[DmaBuf]) -> Result<bool> {
+        Ok(false)
+    }
+
     fn raw_frames(&self) -> Option<(PixelFormat, BayerOrder, &[DmaBuf])> {
         None
     }
