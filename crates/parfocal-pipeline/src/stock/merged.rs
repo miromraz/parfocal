@@ -147,7 +147,7 @@ mod tests {
     use super::*;
     use std::{env, fs, path::Path};
 
-    /// For `merged_check.sh` of the private tools. `NAME.shots`: number of frames, light, warps.
+    /// For `merged_check.sh`, which is not published. `NAME.shots`: number of frames, light, warps.
     #[test]
     #[ignore = "needs recordings, see the module stock"]
     fn writes_the_recorded_photos() {

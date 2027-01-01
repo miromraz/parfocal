@@ -5,13 +5,22 @@ kernel's Media Controller and V4L2 interfaces directly and does not use libcamer
 
 **Status on 1 January 2027**
 
-The Galaxy A52 runs this revision. The Pixel 4a results are from before the generic raw backend and
-the shader changes.
+parfocal builds from source, but there is no ready-made phone setup yet. It has run on two phones, the
+Samsung Galaxy A52 4G (SM-A525F, `a52q`) and the Google Pixel 4a (`sunfish`, not the 4a 5G). Both need
+camera drivers that mainline Linux does not have, and the kernel sources published so far do not match
+the kernels tested here. With those drivers alone you get raw capture and pictures made by the GPU.
+The hardware noise filter, full-size photos through the image processors and Android's own exposure
+control also need firmware, tuning tables or libraries from your own phone. The tools that prepare
+these are not published yet.
+
+On the Galaxy A52 the camera apps of our Linux port, A52 Photo and A52 Video, run on this revision.
+On 1 January 2027, in a dark room, a 130-second recording in 1080p and a 110-second one in 4K lost no
+picture and no sound. The Pixel 4a results are from before the generic raw backend and the shader changes.
 
 The daemon `parfocald` gives the cameras of a Pixel 4a and a
 Galaxy A52 4G to apps through PipeWire. On the A52 it has replaced libcamera for desktop apps:
 GNOME Snapshot takes photos and records 1080p video with sound from four cameras at about
-30 frames per second. The Galaxy A52's own photo app uses it too. On the Pixel, Snapshot 51 streamed from it in a test.
+30 frames per second. On the Pixel, Snapshot 51 streamed from it in a test.
 The public profiles leave RAW noise reduction off. Colours are still approximate.
 [Measuring your camera](docs/own-tuning.md) explains how to calibrate it with a chart and a flat.
 AI assistants wrote most of the code.
@@ -22,16 +31,16 @@ AI assistants wrote most of the code.
 | Other raw camera receivers | Single-stream paths on sun6i-csi, imx7-csi, Unicam, rkcif, J721E, R-Car VIN and other CAMSS generations should work under [these conditions](docs/porting.md). Untested on hardware. |
 | Virtual drivers | Tested raw capture and restart with vimc, and raw video formats with vivid in QEMU. |
 | Image processing with Vulkan (demosaic, white balance, gamma, NV12, YUYV, BGRA) | Works on Adreno 618: on the Galaxy A52, all five cameras ran without a lost frame at 13 to 48 ms per picture, depending on the clock of the GPU. Every raw layout passed on Mesa lavapipe. |
-| Exposure, white balance and focus control | Work, not judged in daylight yet |
+| Exposure, white balance and focus control | Work. parfocal's own control has not been judged in daylight. Android's has, see [stock tuning](#stock-tuning) |
 | Zoom, tap to focus, exposure and focus lock, manual exposure from apps | Work in Snapshot on the Galaxy A52 |
 | Metering modes, locked exposure and white balance, a place of its own to measure the light, and word when the scene under a touch has changed | Work over D-Bus on the Galaxy A52 with Android's own exposure control |
 | Noise reduction | The GPU filter needs a noise measurement for the current readout. A scalar version cut temporal noise by 50–61% on five pairs of dark A52 frames. The shader passed on software Vulkan. Adreno speed and daylight detail remain unmeasured |
 | PipeWire cameras, several apps per camera, power-down when unused | Work on both phones |
 | D-Bus control of manual settings | Works on both phones |
 | Torch over D-Bus | Not tried on a phone |
-| Merged photos, HDR, night photos and bursts | Work on the Galaxy A52 with the photo processors and the phone's own tuning. Merged photos take 1.3 seconds until the file is saved, HDR 2 to 3 and night 3 to 4. A burst has 7 to 11 photos per second, Android's has 10. The ultra-wide camera's lines are straightened |
+| Merged photos, HDR, night photos and bursts | Work on the Galaxy A52 with the photo processors, the phone's own tuning and a separate program that runs Samsung's libraries. That program is not published. Without it you get a photo of one frame. Merged photos take 1.3 seconds until the file is saved, HDR 2 to 3 and night 3 to 4. A burst has 7 to 11 photos per second, Android's has 10. The ultra-wide camera's lines are straightened |
 | HDR video | The front sensor of the Galaxy A52 merges the exposures itself, in 1080p, 720p and square videos with 30 pictures per second and photos beside them. Tested only in a dark room so far, where the sensor has nothing to merge. |
-| Android's own exposure, white balance, focus, lens shading and face detection | Work on the Galaxy A52 if the owner has installed the phone's libraries, see [control services](docs/control-service.md). Without them parfocal uses its own control and does not look for faces |
+| Android's own exposure, white balance, focus, lens shading and face detection | Work on the Galaxy A52 through a service that runs the phone's own libraries. The service is not published, its protocol is in [control services](docs/control-service.md). Without them parfocal uses its own control and does not look for faces |
 | Colour matrices and lens shading | The GPU and Titan IFE can interpolate between two measured lights. The public profiles still need flat fields and chart readings |
 | Image processor of the Snapdragon 720G (Titan 170) | Works on all five cameras of the Galaxy A52, with a kernel driver that is not in mainline yet. Uses crop, scaling, black level, lens shading, white balance, colour matrix, gamma and the brightness and focus statistics |
 | Its noise and sharpening processor (IPE), with the motion estimator (LRME) | Works for preview and video up to 1920x1088 on all five cameras of the Galaxy A52, and for 3840x2176 on the three large ones, at 30 frames per second. The same for six sizes from 1536x864 to 3264x1840 that Samsung's library for steady video takes. Needs drivers that are not in mainline yet and the phone's own tuning, see [stock tuning](#stock-tuning) |
@@ -42,6 +51,9 @@ AI assistants wrote most of the code.
 | Photos with flash | Works on the main camera of the Galaxy A52, over D-Bus, with Android's own exposure control. Tested with real light on 1 January 2027: photos, 64 MP, and exposure time or gain or both by hand. `auto` stays off in a lit room. If parfocal is killed while the LED is on, the restarted service switches it off after 2.5 s. From the raw data, white balance and lens shading of one recorded Samsung flash photo, parfocal makes the same brightness in all 16 million pixels. Exposure and colour it chooses itself in a dark room are not compared yet |
 
 ## Try it
+
+You need Rust 1.85 or newer, libclang, pkgconf and the PipeWire development files. On Debian these are
+`libclang-dev`, `pkgconf` and `libpipewire-0.3-dev`. Running it needs a Vulkan driver.
 
     cargo build --release
     sudo target/release/parfocal-ctl --data data list
@@ -75,12 +87,13 @@ For calibration, stop other camera clients and work on a writable copy of `data`
     target/release/parfocal-ctl --data data calibrate-noise --device "Main Camera"
 
 This measures black level and noise from a covered lens and evenly lit paper. It updates
-the matching TOML file. See [the calibration guide](docs/own-tuning.md#owner-procedure)
+the matching TOML file. See [the calibration guide](docs/own-tuning.md#procedure)
 for the other cameras and the two lights needed for colour.
 
 ## Tested on
 
-These hardware results are from builds before the generic raw changes.
+The measurements in this section are from 29 December 2026 or earlier, before the generic raw changes.
+The Galaxy A52 has moved to the current revision since.
 
 | Phone | Kernel | Result |
 |-|-|-|
@@ -154,9 +167,9 @@ a wrong value.
 
 Android's camera software computes the settings of the Titan 170 image processors from tables
 that the manufacturer made for each camera. `parfocal-pipeline/src/stock` does the same
-calculation. In 555 cases recorded on Android on this phone, it gives the same values, bit for
-bit. About 32,000 more cases come from a port in a private fork of libcamera, which was corrected
-where the original's code does something else.
+calculation. In 555 cases recorded on Android on a Galaxy A52, it gives the same values, bit for
+bit. About 32,000 more cases were compared with our own earlier port of the calculation, which shows
+that the two ports agree and nothing about Android. Neither set is published.
 
 The tables belong to the manufacturer and are not in this repository. Owners can export them
 from their own phone into a `.tree` file. parfocal looks for it next to the sensor's tuning file,
@@ -195,7 +208,7 @@ camera and photos with high dynamic range have not been compared this way.
 - Subdevice nodes and a raw capture node on the same media graph. The specialized
   phone backend uses a `[[bridge]]` rule to match the interface. The Galaxy A52's
   SM7125 uses `qcom,sc7180-camss`. The `qcom,sc7180-camss` and `qcom,sm7150-camss` drivers
-  are in the phone kernels, and our October 2026 mainline checkout has neither.
+  are in the phone kernels. Mainline had neither on 20 December 2026.
 - `lens-focus` on the sensor node. Without it or without a `lens` range in the tuning file,
   parfocal treats the camera as fixed focus.
 - `orientation` and `rotation` on the sensor node.

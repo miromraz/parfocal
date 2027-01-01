@@ -86,16 +86,14 @@ pub fn run(out: &mut impl Write, args: &Args) -> Result<bool> {
     let Found { graph, camera, resolved, .. } = &found;
     let generic = found.backend == BackendKind::GenericRaw;
     let tuning = read_tuning(out, resolved, generic)?;
-    if generic {
-        if let Some(position) = options.controls.focus {
-            let lens = resolved
-                .tuning
-                .as_ref()
-                .filter(|t| t.tier == parfocal_discovery::Tier::Board)
-                .and_then(|_| tuning.as_ref()?.lens);
-            if !lens.is_some_and(|l| (l.min..=l.max).contains(&position)) {
-                return Err("focus requires a position inside this module's calibrated range".into());
-            }
+    if let Some(position) = options.controls.focus {
+        let lens = resolved
+            .tuning
+            .as_ref()
+            .filter(|t| !generic || t.tier == parfocal_discovery::Tier::Board)
+            .and_then(|_| tuning.as_ref()?.lens);
+        if !lens.is_some_and(|l| (l.min..=l.max).contains(&position)) {
+            return Err("focus requires a position inside this module's calibrated range".into());
         }
     }
     fs::create_dir_all(&options.out)?;

@@ -4,7 +4,7 @@ The public profiles leave RAW filtering off. A successful noise measurement
 enables it for one sensor readout. Lens shading and colour need separate
 measurements.
 
-## Owner procedure
+## Procedure
 
 Work on a writable copy of the public `data` directory. Stop other camera
 clients. Check `parfocal-ctl --data data list` for the label and the file that
@@ -52,13 +52,13 @@ flat measurement yet.
    It refuses to overwrite an existing two-light calibration. Restart the
    daemon with the calibrated directory after the measurements.
 
-|Phone|Labels|Estimated owner time after setup|
+|Phone|Labels|Estimated time after setup|
 |---|---|---|
 |A52 4G|Main Camera, Ultra-Wide Camera, Built-in Front Camera, Macro Camera|5–10 minutes each|
 |A52 4G|Depth Camera|2–4 minutes|
 |Pixel 4a|Rear, Front|5–10 minutes each|
 
-These are planning estimates. Allow about an hour plus setup for both phones.
+These are estimates. Nobody has completed the procedure yet.
 
 The tool uses the largest available raw readout up to 17 megapixels when
 one fits. The `[noise]` table records its width and height in `readout`.
@@ -87,10 +87,9 @@ two-light profile back through the normal parser. This checks the maths only.
 ## What could be compared on 31 December 2026
 
 One Galaxy A52 RAW10 still per colour camera, each against the original Android
-IPE output from that **same** request. Main is stock7 request 203. Ultra-Wide,
-Front and Macro are the three native stills from 23 December. I checked the
-SHA-256 of those three outputs against the native capture manifest. Depth
-is monochrome and has no corresponding Android still here. There are no
+IPE output from that **same** request. The Ultra-Wide,
+Front and Macro stills are from 23 December. The recordings contain the
+manufacturer's data and are not published. Depth is monochrome and has no corresponding Android still here. There are no
 paired Pixel pictures. No chart or uniform flat was in these captures.
 
 The first pass on a PC used a numerical reconstruction of the uncalibrated
@@ -225,7 +224,7 @@ programs only.
   full-readout BPS and still checks (6) and the other recorded and unit
   tests of the stock modules (38). For the light sweep, set
   `PARFOCAL_TREES` to a directory of links to the five recorded video
-  trees. The recording helper sets only `PARFOCAL_RECORDED`.
+  trees.
 * With filtering off, `gpu_matches_scalar` ran with the Vulkan shader
   from revision `e6c1ad2` and the new specialization. All 168 sets of
   active output bytes and frame statistics matched. These are computed

@@ -505,7 +505,7 @@ mod tests {
         assert_eq!(cut(&picture, 2, 8, 2), [4, 5, 6, 7, 8, 9, 10, 11, 18, 19, 20, 21]);
     }
 
-    /// The original's raw frames through our settings, for `replay.sh` of the private tools.
+    /// The original's raw frames through our settings, for `replay.sh`, which is not published.
     #[test]
     #[ignore = "needs a phone with the photo processors of Titan 170, and a recorded photo"]
     fn develops_a_recorded_photo() {

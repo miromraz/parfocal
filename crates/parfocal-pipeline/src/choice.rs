@@ -312,7 +312,7 @@ mod tests {
         assert!(!hdr(1.5, Some((0, 0)), Wish::Automatic) && hdr(1.6, Some((0, 0)), Wish::Automatic));
     }
 
-    /// Written by `choice_check.py` of the private tools: light, wish and number of the photo type.
+    /// Written by `choice_check.py`, which is not published: light, wish and number of the photo type.
     #[test]
     #[ignore = "needs the tuning, and decisions of the original"]
     fn chooses_like_the_original() {
