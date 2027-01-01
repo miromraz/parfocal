@@ -506,17 +506,24 @@ impl ControlLoop {
         self.stepped(wanted.clamp(r.min_exposure_lines, most))
     }
 
+    fn gain_code(&self, gain: f32) -> i32 {
+        let (min, max) = self.range.gain_code;
+        let step = f64::from(self.range.gain_step);
+        let steps = ((self.model.raw_code(gain) - f64::from(min)) / step).round();
+        let last = f64::from(max.abs_diff(min) / self.range.gain_step as u32);
+        (f64::from(min) + steps.clamp(0.0, last) * step) as i32
+    }
+
     pub fn exposed(&self, base: Decision, exposure_us: f64, gain: f32) -> Decision {
         let (r, lines) = (&self.range, self.lines(exposure_us));
         // A sensor that counts to 65535 divides longer frames by a power of two, but not its margin.
         let margin = r.exposure_margin * (1 + 2 * (lines >> 16));
         let blank = (self.exposure.limits().fast_lines as i32).max(lines) + margin - r.height as i32;
         let vblank = (blank + (r.vblank.0 - blank).rem_euclid(r.vblank_step)).min(r.vblank.1);
-        let (min, max) = r.gain_code;
-        let steps = ((self.model.raw_code(gain) - f64::from(min)) / f64::from(r.gain_step)).round() as i32;
-        let gain_code = (min + steps * r.gain_step).clamp(min, max);
+        let gain_code = self.gain_code(gain);
         let analogue = self.model.gain(gain_code);
-        let missing = if gain_code + r.gain_step > max { (gain / analogue).max(1.0) } else { 1.0 };
+        let last = r.gain_code.1.abs_diff(gain_code) < r.gain_step as u32;
+        let missing = if last { (gain / analogue).max(1.0) } else { 1.0 };
         let (digital_code, digital) = r.digital_gain.map_or((0, 1.0), |(none, most)| {
             let code = ((none as f32 * missing).round() as i32).clamp(none, most);
             (code, code as f32 / none as f32)
@@ -633,18 +640,13 @@ impl ControlLoop {
         let blank = frame - r.height as i32;
         let vblank = blank + (r.vblank.0 - blank).rem_euclid(r.vblank_step);
 
-        let (min, max) = r.gain_code;
         let max_gain = limits.max_gain / Self::DIGITAL_GAIN;
         let gain_code = if limits.min_gain == max_gain {
-            min
+            r.gain_code.0
         } else {
             let filled = (self.want.total() / f64::from(lines)) as f32;
             let gain = if hold_gain { self.want.gain } else { filled };
-            let code = self.model.raw_code(gain.min(max_gain));
-            let step = f64::from(r.gain_step);
-            let steps = ((code - f64::from(min)) / step).round();
-            let last = f64::from(max.abs_diff(min) / r.gain_step as u32);
-            (f64::from(min) + steps.clamp(0.0, last) * step) as i32
+            self.gain_code(gain.min(max_gain))
         };
         let digital_gain = r.digital_gain.map(|(none, _)| none);
         Settings { vblank, exposure_lines: lines, gain_code, digital_gain, focus: self.want_focus, merge: None }
@@ -1523,6 +1525,9 @@ mod tests {
         let longest = control.exposed(base, 1e9, 1e6);
         assert_eq!(longest.frame_lines, RANGE.height + RANGE.vblank.1 as u32);
         assert_eq!(longest.gain_code, RANGE.gain_code.1 as u32);
+        let main = by_hand(false, None, None);
+        let bright = main.exposed(base, 1000.0, 1e9);
+        assert_eq!((bright.gain_code, bright.digital_gain_code), (1024, 4095));
     }
 
     /// The Galaxy A52's main sensor, and a service that chose 1000 lines at a gain of 3.
