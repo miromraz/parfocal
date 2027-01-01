@@ -171,6 +171,23 @@ each face in the stream at that moment, as fractions of the photo. It is empty
 without faces, and on phones without a service that finds them. An unknown
 option is an error.
 
+Watch `PropertiesChanged` on `.Camera` for the read-only boolean `Collecting`.
+It goes true when the camera accepts a `Take` and false as soon as it has the
+last frame, also on failure, cancellation, stream restart or stop. Subscribe
+before calling. Both changes can come in one poll, even for an older frame.
+A burst stays true while any calls still need frames.
+
+Ask again when `Collecting` goes false. Up to three ordinary photos per camera
+can be collecting or developing in total. Each call gets its own reply, which
+can arrive out of order. Merges take turns. Each multiframe photo keeps a private copy
+of its raw frames until developed (about 20 MB per frame on Main). Collection
+can wait for a buffer to come back. If the queue is full, the camera is
+collecting, or there are too few buffers for the whole photo, the call fails
+with `org.freedesktop.DBus.Error.LimitsExceeded`. A burst has its own limits
+below and cannot overlap ordinary photos. `Full` and `Flash` other than `off`
+need the camera to themselves until the reply, even for an enlarged or unlit
+photo.
+
 `Prepare({})` keeps raw frames ready for photos, which takes about 200 MB.
 Without that, the first photo restarts the stream. Its option `Mode` chooses
 what photos are made of, if the tuning is there and the phone can do it:

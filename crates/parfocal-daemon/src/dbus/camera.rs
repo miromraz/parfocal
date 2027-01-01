@@ -16,6 +16,7 @@ pub(super) struct Camera {
     pub incarnation: u64,
     pub description: CameraDescription,
     pub running: bool,
+    pub collecting: bool,
     /// Not there yet while a stream starts.
     pub status: Option<Status>,
     pub requests: Requests,
@@ -160,6 +161,11 @@ impl Camera {
     #[zbus(property)]
     fn active(&self) -> bool {
         self.running
+    }
+
+    #[zbus(property)]
+    fn collecting(&self) -> bool {
+        self.collecting
     }
 
     #[zbus(property)]
@@ -408,6 +414,7 @@ mod tests {
             incarnation: 1,
             description: super::super::tests::description(),
             running: false,
+            collecting: false,
             status: None,
             requests: Requests { commands, wake: wake.into() },
             manual: Manual::default(),

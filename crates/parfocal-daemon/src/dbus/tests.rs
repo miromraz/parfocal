@@ -100,6 +100,7 @@ async fn exercise(address: &str) -> zbus::Result<()> {
     assert_eq!(<&str>::try_from(&props["NodeName"])?, pw::node_name(&fake.id));
     assert_eq!(i32::try_from(&props["Rotation"])?, 270);
     assert!(!bool::try_from(&props["Active"])?);
+    assert!(!bool::try_from(&props["Collecting"])?);
     let modes = Vec::<(String, u32, u32, u32, u32)>::try_from(props["Modes"].try_clone()?)?;
     assert_eq!(modes[0], ("NV12".into(), 1280, 720, 30, 1));
     let manager = Proxy::new(&client, service, ROOT, service).await?;
@@ -135,6 +136,14 @@ async fn exercise(address: &str) -> zbus::Result<()> {
 
     let properties = Proxy::new(&client, service, path.as_str(), "org.freedesktop.DBus.Properties").await?;
     let mut signals = properties.receive_signal("PropertiesChanged").await?;
+    type Changes = (String, HashMap<String, OwnedValue>, Vec<String>);
+    assert!(camera.set_property("Collecting", true).await.is_err());
+    bus.last.cameras[0].transitions = 2;
+    bus.updates.send(Update { snapshot: bus.last.clone(), failures: vec![] }).unwrap();
+    for collecting in [true, false] {
+        let (_, changed, _): Changes = signals.next().await.unwrap().body().deserialize()?;
+        assert_eq!(bool::try_from(&changed["Collecting"])?, collecting);
+    }
     let status = Status {
         exposure_us: 1234.0,
         gain: 2.0,
@@ -155,7 +164,6 @@ async fn exercise(address: &str) -> zbus::Result<()> {
         bus.updates.send(Update { snapshot, failures: vec![] }).unwrap();
     };
     update(None);
-    type Changes = (String, HashMap<String, OwnedValue>, Vec<String>);
     let (interface, changed, _): Changes = signals.next().await.unwrap().body().deserialize()?;
     assert_eq!(interface, Camera::name().as_str());
     assert!(changed.len() == 1 && bool::try_from(&changed["Active"])?, "from the start on, before the first picture");

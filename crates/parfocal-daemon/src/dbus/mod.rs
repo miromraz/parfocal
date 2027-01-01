@@ -117,6 +117,8 @@ struct Reading {
     description: CameraDescription,
     incarnation: u64,
     running: bool,
+    // Preserve both edges even when one poll takes a whole photo or the bus is behind.
+    transitions: u64,
     status: Option<Status>,
     manual: Manual,
 }
@@ -288,6 +290,17 @@ impl Bus {
                 _ => {}
             }
         }
+        let mut changed = false;
+        for c in &mut self.last.cameras {
+            if c.transitions % 2 == 0 && daemon.active(&c.description.id).is_some_and(|s| s.collecting()) {
+                c.transitions += 1;
+                changed = true;
+            }
+        }
+        if changed {
+            self.pending.get_or_insert_default().snapshot = self.last.clone();
+            self.flush();
+        }
         previous != self.preferred
     }
 
@@ -338,10 +351,14 @@ impl Bus {
             && cameras
                 .clone()
                 .map(|c| {
-                    let stream = daemon.active(&c.id).map(|s| s.status().is_some());
+                    let stream = daemon.active(&c.id).map(|s| (s.status().is_some(), s.collecting()));
                     (daemon.incarnation(&c.id), stream)
                 })
-                .eq(self.last.cameras.iter().map(|c| (Some(c.incarnation), c.running.then_some(c.status.is_some()))))
+                .eq(self
+                    .last
+                    .cameras
+                    .iter()
+                    .map(|c| (Some(c.incarnation), c.running.then_some((c.status.is_some(), c.transitions % 2 == 1)))))
         {
             self.flush();
             return;
@@ -349,7 +366,11 @@ impl Bus {
         let cameras: Vec<_> = cameras
             .filter_map(|c| {
                 let incarnation = daemon.incarnation(&c.id)?;
+                let previous = self.last.cameras.iter().find(|r| r.incarnation == incarnation);
+                let transitions = previous.map_or(0, |r| r.transitions);
+                let collecting = daemon.active(&c.id).is_some_and(|s| s.collecting());
                 Some(Reading {
+                    transitions: transitions + u64::from(collecting != (transitions % 2 == 1)),
                     description: c.clone(),
                     incarnation,
                     running: daemon.active(&c.id).is_some(),
@@ -449,9 +470,16 @@ async fn sync(
     for current in &new.cameras {
         let path = path(&current.description.id);
         if let Some(previous) = old.cameras.iter().find(|c| c.incarnation == current.incarnation) {
-            if (previous.running, previous.status) != (current.running, current.status) {
+            if (previous.running, previous.status) != (current.running, current.status)
+                || previous.transitions != current.transitions
+            {
                 let camera = server.interface::<_, Camera>(path).await?;
-                camera.get_mut().await.update(current.running, current.status, camera.signal_emitter()).await?;
+                let mut state = camera.get_mut().await;
+                for _ in previous.transitions..current.transitions {
+                    state.collecting = !state.collecting;
+                    state.collecting_changed(camera.signal_emitter()).await?;
+                }
+                state.update(current.running, current.status, camera.signal_emitter()).await?;
             }
         } else {
             let camera = Camera {
@@ -460,6 +488,7 @@ async fn sync(
                 requests: requests.clone(),
                 manual: current.manual,
                 running: current.running,
+                collecting: current.transitions % 2 == 1,
                 status: current.status,
             };
             let photos = Photos {

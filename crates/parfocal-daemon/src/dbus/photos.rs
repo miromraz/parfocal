@@ -212,6 +212,56 @@ mod tests {
     use super::*;
 
     #[test]
+    fn replies_and_descriptors_follow_their_own_take_after_a_failure() {
+        use futures_lite::future::{block_on, poll_once};
+        use parfocal_v4l2::{FourCc, PixelFormat, Rect};
+        use std::{io::Read, os::unix::net::UnixDatagram, sync::mpsc};
+
+        let (commands, rx) = mpsc::sync_channel(3);
+        let (wake, _reader) = UnixDatagram::pair().unwrap();
+        let photos = Photos { id: "main".into(), incarnation: 1, requests: Requests { commands, wake: wake.into() } };
+        let request = || {
+            let mut answer = Box::pin(photos.take(HashMap::new()));
+            assert!(block_on(poll_once(&mut answer)).is_none());
+            let Command::Photo(_, _, _, _, reply) = rx.try_recv().unwrap() else { panic!("no Take") };
+            (reply, answer)
+        };
+        let (first, a) = request();
+        let (middle, b) = request();
+        let (last, c) = request();
+        let finish = |reply: crate::Reply, timestamp_ns| {
+            let (fd, mut peer) = UnixStream::pair().unwrap();
+            peer.set_nonblocking(true).unwrap();
+            reply(Ok(Photo {
+                picture: fd.into(),
+                timestamp_ns,
+                format: PixelFormat { width: 4, height: 2, fourcc: FourCc(0), stride: 4, size: 12 },
+                shown: Rect { left: 0, top: 0, width: 4, height: 2 },
+                exposure_us: 1.0,
+                gain: 1.0,
+                frames: 1,
+                kind: Kind::Single,
+                light_index: 0.0,
+                contrast: 1.0,
+                wide: false,
+                enlarged: false,
+                faces: vec![],
+                flash: false,
+            }));
+            assert_eq!(peer.read(&mut [0]).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+            peer
+        };
+        let mut third = finish(last, 3);
+        middle(Err(io::ErrorKind::TimedOut.into()));
+        let mut first = finish(first, 1);
+        assert!(matches!(block_on(b), Err(fdo::Error::Failed(_))));
+        assert_eq!(block_on(c).unwrap().1["Timestamp"], Value::I64(3));
+        assert_eq!(third.read(&mut [0]).unwrap(), 0);
+        assert_eq!(block_on(a).unwrap().1["Timestamp"], Value::I64(1));
+        assert_eq!(first.read(&mut [0]).unwrap(), 0);
+    }
+
+    #[test]
     fn faces_have_one_type_also_without_any() {
         for faces in [vec![], vec![[0.1, 0.2, 0.3, 0.4]]] {
             let count = faces.len();
