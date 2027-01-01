@@ -24,8 +24,11 @@ enlarges to 64 or 32 megapixels are cut into other columns. They differ by at mo
 
 ## What is missing
 
-- The firmware of the small processor that runs both, `CAMERA_ICP`. It is signed by the manufacturer and has to come
-  from your phone.
+- The firmware of the small processor that runs both. It is signed by the manufacturer and has to come from your phone:
+  copy `firmware/CAMERA_ICP.elf` from Android's partition `vendor` to `/lib/firmware/qcom/sm7125/`.
+- With [Android's tuning](stock-tuning.md), live pictures in little light should search a second time for what has moved.
+  Our files leave that out, which changes them by 1 to 2 levels of 255 on average at 1440x1080 and by less than 0.2 in
+  the larger sizes. Parfocal's own settings never use that search.
 - Files for merging several photos in these processors (`bps-mfnr`, `bps-merged`, `ipe-mfnr`). parfocal uses them only
   with [Android's tuning](stock-tuning.md) and a helper program that is not published.
 - Two constants are the same in every size, but nobody knows yet exactly what they mean: the weights of the filter that
