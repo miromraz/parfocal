@@ -6,6 +6,9 @@ gain = { m0 = 0, c0 = 1024, m1 = -1, c1 = 1024 }
 # Measured on a Galaxy A52 with `parfocal-ctl measure-delays`.
 exposure_delay = 2
 gain_delay = 2
+# Fitted on the pictures of a Galaxy A52, see docs/own-tuning.md.
+lens_falloff = [3.1, 0.2]
+tones = { contrast = 1.68, knee = 0.1 }
 # Exposure and colours follow what stock Android on the Galaxy A52 answers to computed scenes, see docs/own-control.md.
 colour_response = [1.05, 0.85]
 
@@ -40,3 +43,10 @@ brightness = [
 ]
 contrast = [[0.0, 1.0], [0.5, 0.9], [1.0, 0.87], [1.5, 0.87], [2.0, 0.89], [3.0, 0.86], [5.0, 0.41]]
 even = true
+
+# Noise measured on dark and lit raw frames of a Galaxy A52, see docs/own-tuning.md.
+[processor]
+read = [0.3, 0.08]
+shot = 0.045
+live = { luma = 1.0, chroma = 2.0, sharpness = 2.0 }
+photo = { luma = 1.3, chroma = 2.0, sharpness = 2.0 }
