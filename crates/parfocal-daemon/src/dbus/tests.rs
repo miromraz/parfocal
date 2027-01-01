@@ -139,6 +139,7 @@ async fn exercise(address: &str) -> zbus::Result<()> {
         focus_state: None,
         temperature_k: None,
         light_index: 300.0,
+        touch: Default::default(),
         too_close: false,
         face_count: 0,
         gpu_ms: None,
@@ -211,8 +212,10 @@ async fn exercise(address: &str) -> zbus::Result<()> {
 
     daemon.unregister(&fake.id);
     bus.publish(&mut daemon, std::iter::empty());
-    removed.next().await.unwrap();
-    assert!(objects.get_managed_objects().await?.is_empty());
+    // One signal for each interface, also from before.
+    while !objects.get_managed_objects().await?.is_empty() {
+        removed.next().await.unwrap();
+    }
     assert!(manager.get_property::<String>("DefaultCamera").await?.is_empty());
     Ok(())
 }
