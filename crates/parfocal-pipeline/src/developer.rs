@@ -212,7 +212,7 @@ impl Developer {
             eprintln!("a photo needs another try: {e}");
             photo()
         });
-        fallback(again, |e| {
+        again.or_else(|e| {
             eprintln!("a photo of one frame instead of {}: {e}", raws.len());
             single()
         })
