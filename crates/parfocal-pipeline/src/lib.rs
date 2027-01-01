@@ -9,6 +9,7 @@ mod ipe;
 pub mod merge;
 mod phase;
 mod photo;
+mod programs;
 mod raws;
 mod stock;
 mod titan170;
@@ -20,6 +21,7 @@ use std::{fmt, os::fd::BorrowedFd};
 
 pub use camss::{CaptureBackend, CaptureDevice};
 pub use ipe::WHOLE_WIDTH;
+pub use programs::programs;
 pub use stock::{ShadingMesh, Tree};
 pub use titan170::light_statistics;
 
@@ -41,11 +43,12 @@ pub fn check_stock_tuning(data: &[u8]) -> Result<()> {
     }
 }
 
-/// Our own settings of the image processors in the form of the manufacturer's: for live pictures, and for photos
-/// from raw frames of this size. `None` without the numbers for them.
-pub fn own_tuning(tuning: &parfocal_3a::Tuning, size: (u32, u32)) -> Option<[Vec<u8>; 2]> {
+/// Our own settings of the image processors in the form of the manufacturer's: for live pictures, for photos
+/// from raw frames of this size, and for 4K. `None` without the numbers for them.
+pub fn own_tuning(tuning: &parfocal_3a::Tuning, size: (u32, u32)) -> Option<[Vec<u8>; 3]> {
     let own = stock::own::Own::of(tuning)?;
-    Some([stock::own::live(&own, size.0), stock::own::photo(&own, size)].map(|tree| {
+    let uhd = stock::own::live(&own, size.0, size.0.min(3840));
+    Some([stock::own::live(&own, size.0, 1440), stock::own::photo(&own, size), uhd].map(|tree| {
         let mut data = vec![];
         tree.encode(&mut data);
         data

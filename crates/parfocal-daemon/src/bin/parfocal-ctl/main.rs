@@ -24,6 +24,7 @@ usage: parfocal-ctl use parfocal|libcamera
        parfocal-ctl [--data DIR] list
        parfocal-ctl dump-graph [--device /dev/mediaN] [--raw]
        parfocal-ctl [--data DIR] import-stock [--from DIR]
+       parfocal-ctl processor-files DIR
        parfocal-ctl [--data DIR] capture-raw --device CAMERA [--frames N] [--out DIR] [options]
 
 use          choose who gives your apps the cameras, now and after a restart
@@ -33,6 +34,9 @@ dump-graph   show every entity and link, and the active formats of subdevices
 import-stock take the tuning of the cameras from the Android on this phone. Needs root.
              Android's partition is only read, and nothing is sent anywhere.
   --from     a directory with Android's vendor files instead, see docs/stock-tuning.md
+processor-files DIR
+             write the files that the driver of Qualcomm's picture processors loads on the
+             Galaxy A52, see docs/processor-files.md. Files that exist are left alone.
 capture-raw  save frames as the sensor sent them: native .bin, .toml facts and .dng
   --device   id or label from `list`
   --frames   how many frames to save (default 1)
@@ -53,7 +57,8 @@ calibrate-colour --device CAMERA   flat and 24-patch chart in warm light, then d
 
 struct Args {
     command: String,
-    source: String,
+    /// What stands behind `use` or `processor-files`.
+    value: String,
     data: PathBuf,
     device: Option<PathBuf>,
     raw: bool,
@@ -65,7 +70,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> std::result::Result<Args, S
     let mut args = args.peekable();
     let mut parsed = Args {
         command: String::new(),
-        source: String::new(),
+        value: String::new(),
         data: "/usr/share/parfocal".into(),
         device: None,
         raw: false,
@@ -90,8 +95,8 @@ fn parse_args(args: impl Iterator<Item = String>) -> std::result::Result<Args, S
             "--digital-gain" => capture.controls.digital_gain = Some(number(value()?)?),
             "--vblank" => capture.controls.vblank = Some(number(value()?)?),
             "--focus" => capture.controls.focus = Some(number(value()?)?),
-            "use" if parsed.command.is_empty() => {
-                parsed.source = value()?;
+            "use" | "processor-files" if parsed.command.is_empty() => {
+                parsed.value = value()?;
                 parsed.command = arg;
             }
             "list" | "dump-graph" | "capture-raw" | "measure-delays" | "calibrate-noise" | "calibrate-shading"
@@ -106,7 +111,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> std::result::Result<Args, S
     let capturing = parsed.command == "capture-raw";
     match parsed.command.as_str() {
         "" => Err("no command given".into()),
-        "use" if !["parfocal", "libcamera"].contains(&parsed.source.as_str()) => {
+        "use" if !["parfocal", "libcamera"].contains(&parsed.value.as_str()) => {
             Err("use takes parfocal or libcamera".into())
         }
         "list" if parsed.device.is_some() => Err("list takes no --device".into()),
@@ -137,7 +142,8 @@ fn main() -> ExitCode {
     };
     let out = &mut io::stdout().lock();
     let done = match args.command.as_str() {
-        "use" => choose(&args.source),
+        "use" => choose(&args.value),
+        "processor-files" => write_programs(out, Path::new(&args.value)),
         "list" => list(out, &args),
         "dump-graph" => dump_graph(out, &args),
         "capture-raw" => capture::run(out, &args),
@@ -189,6 +195,18 @@ fn choose(source: &str) -> Result<bool> {
     for command in commands {
         if !Command::new("systemctl").arg("--user").args(*command).arg("parfocald.service").status()?.success() {
             return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn write_programs(out: &mut impl Write, to: &Path) -> Result<bool> {
+    std::fs::create_dir_all(to)?;
+    for (name, data) in parfocal_pipeline::programs() {
+        match std::fs::File::create_new(to.join(&name)) {
+            Ok(mut file) => file.write_all(&data)?,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => writeln!(out, "{name} exists, left alone")?,
+            Err(e) => return Err(e.into()),
         }
     }
     Ok(true)
@@ -477,6 +495,20 @@ mod tests {
     }
 
     #[test]
+    fn processor_files_that_exist_stay() {
+        let root = std::env::temp_dir().join(format!("parfocal-programs-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let mine = root.join("a52q-bps-still.bin");
+        std::fs::write(&mine, "mine").unwrap();
+        let mut out = vec![];
+        assert!(write_programs(&mut out, &root).unwrap());
+        assert_eq!(out, b"a52q-bps-still.bin exists, left alone\n");
+        assert_eq!(std::fs::read(mine).unwrap(), b"mine");
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), parfocal_pipeline::programs().len());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn arguments() {
         assert_eq!(parse("--data d list").unwrap().data, Path::new("d"));
         let dump = parse("dump-graph --device /dev/media1 --raw").unwrap();
@@ -484,8 +516,10 @@ mod tests {
         let capture = parse("capture-raw --device Main --frames 5 --gain 32").unwrap().capture;
         assert_eq!((capture.frames, capture.controls.analogue_gain), (5, Some(32)));
         assert_eq!(parse("import-stock --from d").unwrap().from.as_deref(), Some(Path::new("d")));
+        assert_eq!(parse("processor-files d").unwrap().value, "d");
         for bad in [
             "",
+            "processor-files",
             "list list",
             "list --raw",
             "dump-graph --device",

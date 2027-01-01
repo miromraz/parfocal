@@ -231,6 +231,10 @@ The first two contain their colour matrix, which strengthens the noise 1.5 times
 at black. With light there is up to 1.45 times as much noise as calculated. The reason is not known yet, and the
 strengths make up for it.
 
+Recordings use the settings of live pictures, at every frame rate. 4K has its own, because IFE shrinks it less and more
+noise is left. That part is calculated and not measured yet. The front camera has no 4K with these settings: its picture
+has too few columns, and the IPE stalls when it enlarges it with our filter over time. The reason is not known.
+
 Three more settings stand at the top of the file and also work without `[processor]`:
 
 * `lens_falloff = [a, b]` corrects a lens with the gain 1 + a r² + b r⁴ in all colours, r = 1 in the corners of a 4:3
