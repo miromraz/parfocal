@@ -160,6 +160,33 @@ fn metadata(graph: &MediaGraph, pix: u32) -> Result<(&Path, &Path)> {
     ))
 }
 
+pub fn processor(graph: &MediaGraph, camera: &Camera) -> Result<()> {
+    let pix = route(graph, camera.sensor, Output::Processed, &HashSet::new())
+        .and_then(|path| path.last().map(|l| l.source.entity))
+        .ok_or_else(|| Error::Unsupported("no PIX path with params and stats".into()))?;
+    let (params, stats) = metadata(graph, pix)?;
+    for (name, node) in [("params", params), ("stats", stats)] {
+        if !node.exists() {
+            return Err(Error::Unsupported(format!("{name} node is missing")));
+        }
+    }
+    let sensor = graph.entities[&camera.sensor].device.as_ref().and_then(|d| d.of_node.as_ref());
+    let is = |name| sensor.is_some_and(|s| s.compatible.iter().any(|c| c == name));
+    if is("samsung,s5kgw1p") {
+        let lens = camera.lens.and_then(|id| open(graph, id).ok());
+        if !lens.is_some_and(|l| l.has_control(control::OIS_MODE)) {
+            return Err(Error::Unsupported("missing OIS lens or mode control".into()));
+        }
+    }
+    if is("sony,imx616") {
+        let sensor = open_sensor(graph, camera)?;
+        if !sensor.has_control(control::HDR_SENSOR_MODE) || !sensor.has_control(control::IMX616_HDR) {
+            return Err(Error::Unsupported("missing HDR mode or exposure control".into()));
+        }
+    }
+    Ok(())
+}
+
 /// A CSID starts every output that is linked, and most inputs accept only one link.
 pub fn conflicts<'a>(graph: &'a MediaGraph, route: &'a [Link]) -> impl Iterator<Item = &'a Link> {
     let on_route = |entity| route.iter().any(|l| l.source.entity == entity || l.sink.entity == entity);

@@ -43,8 +43,12 @@ fn cameras() -> Vec<Found> {
             let sizes = camss::sizes(&graph, &camera).unwrap();
             let name = resolved.label.unwrap_or_else(|| camera.id.clone());
             let area = largest(&sizes).unwrap();
+            let processor = std::env::var_os("PARFOCAL_GPU").is_none()
+                && camss::processor(&graph, &camera)
+                    .inspect_err(|e| eprintln!("{name}: {e}, the GPU makes the pictures"))
+                    .is_ok();
             let mut camera = SoftIspCamera::new(device.clone(), graph.clone(), camera, tuning, area);
-            camera.processor = std::env::var_os("PARFOCAL_GPU").is_none();
+            camera.processor = processor;
             camera.set_stock(stock.filter(|_| std::env::var_os("PARFOCAL_NO_STOCK").is_none()).unwrap_or_default());
             if std::env::var_os("PARFOCAL_OWN_CONTROL").is_none() {
                 camera.services = services;

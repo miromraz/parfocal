@@ -134,6 +134,11 @@ impl Subdev {
         Ok(Rect { left: s.r.left, top: s.r.top, width: s.r.width, height: s.r.height })
     }
 
+    // G_CTRL cannot read array controls.
+    pub fn has_control(&self, id: u32) -> bool {
+        query_control(&self.0, id).is_ok_and(|q| q.flags & abi::V4L2_CTRL_FLAG_DISABLED == 0)
+    }
+
     pub fn control(&self, id: u32) -> Result<ControlInfo> {
         get_control(&self.0, id)
     }
@@ -158,14 +163,18 @@ impl Subdev {
     }
 }
 
-pub(crate) fn get_control(fd: &impl AsRawFd, id: u32) -> Result<ControlInfo> {
+fn query_control(fd: &impl AsRawFd, id: u32) -> Result<abi::v4l2_queryctrl> {
     let mut q = abi::v4l2_queryctrl { id, ..Default::default() };
+    // SAFETY: v4l2_queryctrl holds no pointers.
+    unsafe { ioctl!(fd, IO_VIDIOC_QUERYCTRL, &mut q)? };
+    Ok(q)
+}
+
+pub(crate) fn get_control(fd: &impl AsRawFd, id: u32) -> Result<ControlInfo> {
+    let q = query_control(fd, id)?;
     let mut c = abi::v4l2_control { id, value: 0 };
-    // SAFETY: neither struct holds pointers.
-    unsafe {
-        ioctl!(fd, IO_VIDIOC_QUERYCTRL, &mut q)?;
-        ioctl!(fd, IO_VIDIOC_G_CTRL, &mut c)?;
-    }
+    // SAFETY: v4l2_control holds no pointers.
+    unsafe { ioctl!(fd, IO_VIDIOC_G_CTRL, &mut c)? };
     Ok(ControlInfo { value: c.value, min: q.minimum, max: q.maximum, step: q.step, default: q.default_value })
 }
 

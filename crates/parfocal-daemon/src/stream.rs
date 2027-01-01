@@ -483,7 +483,12 @@ impl SoftIspCamera {
     fn merges(&self, mode: Mode) -> bool {
         let size = (mode.format.width, mode.format.height);
         let there = || self.services.iter().any(|s| s.hdr && s.exposure.exists());
-        self.hdr_wanted && [VIDEO, HD, SQUARE].contains(&size) && !fast(mode) && self.stock.hdr.is_some() && there()
+        self.processor
+            && self.hdr_wanted
+            && [VIDEO, HD, SQUARE].contains(&size)
+            && !fast(mode)
+            && self.stock.hdr.is_some()
+            && there()
     }
 
     fn raws(&self, mode: Mode) -> u32 {
@@ -809,6 +814,7 @@ impl Job {
             if hardware.is_some() && e.kind() == io::ErrorKind::Unsupported {
                 eprintln!("{}: {e}, the GPU makes the pictures", self.camera.id);
                 hardware = None;
+                self.plain = None;
                 continue;
             }
             let closing = e.kind() == io::ErrorKind::ResourceBusy && Instant::now() < deadline;

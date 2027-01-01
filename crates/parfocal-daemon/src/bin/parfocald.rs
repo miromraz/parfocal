@@ -117,7 +117,6 @@ fn find_cameras(profiles: &Profiles, mains_hz: Option<u32>, devices: &mut Device
                     .ok()
             });
             let limits = if generic {
-                resolved.services.clear();
                 if let Some(tuning) = &mut tuning {
                     if resolved.tuning.as_ref().is_none_or(|f| f.tier != parfocal_discovery::Tier::Board) {
                         tuning.lens = None;
@@ -138,9 +137,16 @@ fn find_cameras(profiles: &Profiles, mains_hz: Option<u32>, devices: &mut Device
                     continue;
                 }
             };
+            let processor = !generic
+                && camss::processor(&graph, &camera)
+                    .inspect_err(|e| scan.messages.push(format!("{}: {e}, the GPU makes the pictures", camera.id)))
+                    .is_ok();
+            if !processor {
+                resolved.services.clear();
+            }
             let stock = resolved
                 .tuning
-                .filter(|_| !generic)
+                .filter(|_| processor)
                 .map_or_else(StockTuning::default, |t| StockTuning::beside(&t.path));
             let modes =
                 [output_modes(&sizes), stock.output_modes(&sizes, &resolved.services, !camss::delivers_whole(&graph))]
@@ -178,6 +184,7 @@ fn find_cameras(profiles: &Profiles, mains_hz: Option<u32>, devices: &mut Device
             let nodes = parts.map(|id| (id, graph.entities.get(&id).and_then(|e| e.devnode.clone()))).collect();
             let new = Published { description, hardware: (path.clone(), camera.clone(), nodes) };
             let mut camera = SoftIspCamera::new(device.clone(), graph.clone(), camera, tuning, area);
+            camera.processor = processor;
             if generic {
                 camera.use_generic();
             }

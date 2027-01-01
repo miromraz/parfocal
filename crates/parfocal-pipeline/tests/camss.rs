@@ -3,9 +3,9 @@
 #[path = "../../parfocal-discovery/tests/phone/mod.rs"]
 mod phone;
 
-use parfocal_discovery::MediaGraph;
+use parfocal_discovery::{BackendKind, MediaGraph, Profiles};
 use parfocal_pipeline::{
-    camss::{conflicts, rank_modes, route, Output},
+    camss::{conflicts, processor, rank_modes, route, Output},
     StreamUse,
 };
 use parfocal_v4l2::{BayerOrder, Link, MbusFormat, Rect};
@@ -59,6 +59,55 @@ fn every_camera_has_a_processed_path() {
             assert!(names.ends_with(&["msm_csid0", "msm_vfe0_pix", "msm_vfe0_video3"].map(String::from)), "{names:?}");
         }
     }
+}
+
+#[test]
+fn either_missing_metadata_queue_leaves_raw_capture() {
+    for name in ["sunfish", "a52q"] {
+        for queue in ["params", "stats"] {
+            let mut graph = Phone::load(&format!("{queue}-{name}"), name).graph;
+            for e in graph.entities.values_mut().filter(|e| e.name.ends_with(queue)) {
+                e.devnode = None;
+            }
+            for camera in graph.cameras() {
+                let reason = processor(&graph, &camera).unwrap_err();
+                assert!(reason.to_string().contains(queue), "{reason}");
+                assert!(route(&graph, camera.sensor, Output::Raw, &HashSet::new()).is_some());
+            }
+        }
+    }
+}
+
+#[test]
+fn sc7280_has_only_raw_capture() {
+    // One full VFE branch derived from camss.c (vfe_res_7280, Linux 47c71220f554).
+    // Reuse the sensor and matching links from sunfish. This is not a recording of an SC7280.
+    let mut graph = Phone::load("sc7280", "sunfish").graph;
+    let branch = [
+        "msm_csiphy2",
+        "msm_csid0",
+        "msm_vfe0_rdi0",
+        "msm_vfe0_rdi1",
+        "msm_vfe0_rdi2",
+        "msm_vfe0_video0",
+        "msm_vfe0_video1",
+        "msm_vfe0_video2",
+    ];
+    graph.entities.retain(|_, e| e.name.starts_with("imx355") || branch.contains(&e.name.as_str()));
+    graph.pads.retain(|p| graph.entities.contains_key(&p.id.entity));
+    graph
+        .links
+        .retain(|l| graph.entities.contains_key(&l.source.entity) && graph.entities.contains_key(&l.sink.entity));
+    graph.bridge.device.of_node.as_mut().unwrap().compatible = vec!["qcom,sc7280-camss".into()];
+    let profiles = Profiles::load(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../data"))).unwrap();
+    let cameras = graph.cameras();
+    assert_eq!(cameras.len(), 1);
+    let camera = &cameras[0];
+    assert_eq!(profiles.backend(&graph, camera), Some(BackendKind::GenericRaw));
+    assert_eq!(graph.raw_routes(camera.sensor, &HashSet::new()).len(), 3);
+    assert!(processor(&graph, camera).is_err());
+    assert!(route(&graph, camera.sensor, Output::Processed, &HashSet::new()).is_none());
+    assert!(route(&graph, camera.sensor, Output::Raw, &HashSet::new()).is_some());
 }
 
 #[test]

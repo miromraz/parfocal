@@ -55,8 +55,8 @@ impl MediaGraph {
     pub fn build(roots: &Roots, media: (u32, u32), info: DeviceInfo, topology: MediaTopology) -> Result<Self> {
         let mut entities = BTreeMap::new();
         for e in topology.entities {
-            let device = e.devnode.map(|n| roots.device(n)).transpose()?;
             let devnode = e.devnode.and_then(|n| roots.devnode(n));
+            let device = e.devnode.filter(|_| devnode.is_some()).map(|n| roots.device(n)).transpose()?;
             entities.insert(e.id, Entity { id: e.id, name: e.name, function: e.function, devnode, device });
         }
         Ok(Self {
