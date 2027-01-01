@@ -3,6 +3,7 @@
 
 use parfocal_3a::{Decision, Light, Metering, Touch};
 use std::{
+    collections::VecDeque,
     io::{self, ErrorKind, Read, Write},
     net::Shutdown,
     os::unix::net::UnixStream,
@@ -183,6 +184,8 @@ pub struct PhotoExposure {
 
 pub struct ExposureService {
     wire: Wire,
+    sequences: VecDeque<u32>,
+    delay: u8,
     pub first: Decision,
     photos: bool,
     /// Takes the statistics as the driver wrote them, and decides on colours and tones, too.
@@ -211,6 +214,8 @@ impl ExposureService {
         let knows = Fields(&greeting[12..]).long(8);
         Ok(Self {
             wire: Wire::new(socket)?,
+            sequences: VecDeque::new(),
+            delay: fields.long(8).try_into().map_err(|_| unknown("frame delay"))?,
             first,
             photos: knows & 1 != 0,
             look: knows & 4 != 0,
@@ -246,6 +251,7 @@ impl ExposureService {
             add_known_blocks(statistics, &mut request).ok_or_else(|| unknown("statistics"))?;
         }
         let more = if self.asked { LAMP } else { 0 } + if self.merges { MERGE } else { 0 };
+        self.sequences.push_back(sequence);
         self.wire.send(request, self.length() + more);
         Ok(())
     }
@@ -325,7 +331,14 @@ impl ExposureService {
         let lamp = Some(Fields(lamp)).filter(|_| lamp.len() == LAMP);
         // The share has no end when there is no other light, and `max` makes 0 of what is no number.
         self.lamp = lamp.map(|l| Lamp { state: l.long(0), ma: l.long(4), share: l.float(8).max(0.0) });
-        Ok(Some(Decision { merge, ..decision(answer)? }))
+        let sequence = self.sequences.pop_front().ok_or_else(|| unknown("unsolicited decision"))?;
+        let next = Decision { merge, ..decision(answer)? };
+        if self.lamp.is_none_or(|l| l.state != PHOTO)
+            && (next.sequence != sequence || next.frame != sequence.wrapping_add(self.delay.into()))
+        {
+            return Err(unknown("decision frame"));
+        }
+        Ok(Some(next))
     }
 
     /// Up to four photos, each with a correction in stops, or `None` for the exposure of a single photo.
@@ -341,6 +354,7 @@ impl ExposureService {
             request.extend([u8::from(stop.is_some()), tenths as u8]);
         }
         let answer = self.wire.ask(request, 8 + 32 * PHOTOS)?;
+        self.sequences.clear();
         let fields = Fields(&answer);
         if &answer[..4] != b"A3E1" || fields.long(4) != 0 {
             return Err(unknown("answer"));
@@ -706,6 +720,24 @@ pub(crate) mod tests {
             drop(service);
             server.join().unwrap();
         }
+    }
+
+    #[test]
+    fn a_decision_is_for_the_statistics_we_sent() {
+        let (path, server) = serve("delayed", |mut client| {
+            client.write_all(&greeting()).unwrap();
+            for (sequence, frame) in [(5, u32::MAX), (8, 12)] {
+                let mut request = vec![0; 28 + STATISTICS];
+                client.read_exact(&mut request).unwrap();
+                client.write_all(&bright(reply(sequence, frame, 2000), [0; 3])).unwrap();
+            }
+        });
+        let mut service = ExposureService::connect(&path, false).unwrap();
+        for sequence in [5, 6] {
+            service.submit(sequence, 1000, 64, &statistics()).unwrap();
+            assert!(wait(&mut service).is_err());
+        }
+        server.join().unwrap();
     }
 
     #[test]
