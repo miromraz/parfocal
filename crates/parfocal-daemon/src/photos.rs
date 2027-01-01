@@ -372,9 +372,14 @@ impl Photos {
             });
         }
         let done = |s: &mut Series| s.wanted.is_none() && (s.late() || s.missing.is_empty() && s.frames.is_empty());
-        for (frame, _) in self.series.take_if(done).into_iter().flat_map(|series| series.frames) {
+        if let Some(series) = self.series.take_if(done) {
             control.series([]);
-            capture.give_raw(frame.index).map_err(io::Error::other)?;
+            if let Some((_, reply)) = self.borrower.take() {
+                reply(Err(io::ErrorKind::TimedOut.into()));
+            }
+            for (frame, _) in series.frames {
+                capture.give_raw(frame.index).map_err(io::Error::other)?;
+            }
         }
         let newest = self.held.back().map(|(frame, _)| frame.sequence).filter(|_| self.workers.len() < WORKERS);
         let later = |n: u32| self.burst_frame.is_none_or(|last| n.wrapping_sub(last) as i32 >= EVERY);
@@ -511,7 +516,7 @@ impl Photos {
 
 impl Series {
     fn late(&self) -> bool {
-        self.since.elapsed() > PATIENCE && !self.frames.is_empty()
+        self.since.elapsed() > PATIENCE && (self.wanted.is_none() || !self.frames.is_empty())
     }
 
     fn shorten(&mut self, unused: &mut Vec<u32>) {
@@ -683,6 +688,14 @@ mod tests {
         assert_eq!(photos.unused, [3, 0, 1, 2]);
         photos.forget_frames();
         assert!(photos.unused.is_empty());
+    }
+
+    #[test]
+    fn a_raw_series_can_expire_without_a_frame() {
+        let mut photos = Photos::default();
+        photos.expose(&[decision_for_tests()]);
+        photos.age(PATIENCE);
+        assert!(photos.series.as_ref().unwrap().late());
     }
 
     #[test]
