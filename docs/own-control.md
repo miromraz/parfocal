@@ -14,16 +14,19 @@ and no recorded picture was used for a fit.
   for the exposure that the service asked for. This closes the loop. An answer counts when it has settled.
 - Flat grey over 17 levels of light gave the brightness without contrast. The same in quarter stops showed where the
   time changes in steps of one flash of the lamps (10 ms), and the highest gain.
-- 6500 such scenes were fitted, and 990 others were kept for the check.
+- 6500 such scenes were fitted for photos and 5250 for videos. 1440 others were kept for the check.
+- In photos Android looks most at the middle. In videos it takes the mean of the whole picture, so these have numbers
+  of their own.
 
 |number|where|found with|
 |-|-|-|
 |weight of the middle, share of the highlights|`MeanLumaExposure`|one fit for all cameras|
-|`brightness`, `contrast`|`data/tuning`, for each sensor|linear fit to the scenes and flat grey|
+|`brightness`, `contrast`|`data/tuning`, for each sensor, for photos and for videos|linear fit to the scenes and flat grey|
 |`steps`, `most_gain`|`data/tuning`, for each sensor|flat grey in quarter stops. Android rounds to whole flashes, so a step is the middle of the gains that give the same rounding|
 |map of weights over colour, usual light|`white_balance.rs`|one fit for all cameras, as in learned colour constancy by histograms (Barron, ICCV 2015)|
 |`colour_response`|`data/tuning`, for each sensor|the shift of the map with the smallest error|
 |speed of small corrections|`MeanLumaExposure`|chosen so that 3 % flicker moves the exposure no more than Android's|
+|time of a lens move|`control.rs`|the Galaxy A52's main camera at 240 frames/s: the picture shows nothing of a move after 4 ms and all of it after 12 ms|
 
 ## Measuring
 
@@ -39,14 +42,14 @@ sign, in stops and percent.
 
 |camera|photo|video|red|blue|
 |-|-|-|-|-|
-|main|0.05|0.08|0.8|1.3|
-|ultra-wide|0.08|0.06|1.0|1.1|
-|macro|0.05|0.05|1.4|1.2|
-|front|0.05|0.04|5.9|6.1|
-|depth|0.12|0.12|no colours|no colours|
+|main|0.07|0.09|1.1|1.1|
+|ultra-wide|0.10|0.07|0.9|1.0|
+|macro|0.05|0.11|1.2|0.6|
+|front|0.03|0.03|4.0|3.4|
+|depth|0.16|0.26|no colours|no colours|
 
-Single scenes differ by up to 0.2 stops, for the depth camera 0.3. Under one light Android's answer for the front
-camera changes by up to 15 % with the brightness alone. Ours does not follow that.
+Single scenes differ by up to 0.3 stops in photos and 0.5 in videos, for the depth camera 0.6. Under one light Android's
+answer for the front camera changes by up to 15 % with the brightness alone. Ours does not follow that.
 
 The light is measured behind the correction of the lens shading. Without one, the edges are half as bright for the
 control as they should be, and the front camera gets 0.3 stops more than from Android. Each camera needs its own
