@@ -28,7 +28,7 @@ use std::{
 #[derive(Debug)]
 pub struct CaptureDevice {
     media: MediaDevice,
-    original: Vec<Link>,
+    changed: Mutex<Vec<Link>>,
     in_use: Mutex<HashSet<u32>>,
 }
 
@@ -39,14 +39,22 @@ impl CaptureDevice {
             Some(libc::EAGAIN | libc::EACCES) => Error::Busy(format!("another program uses {}", path.display())),
             _ => e.into(),
         })?;
-        let original = media.topology()?.links;
-        Ok(Arc::new(Self { media, original, in_use: Mutex::default() }))
+        Ok(Arc::new(Self { media, changed: Mutex::default(), in_use: Mutex::default() }))
+    }
+
+    fn setup_link(&self, link: &Link, enable: bool) -> Result<()> {
+        self.media.setup_link(link, enable)?;
+        let mut changed = self.changed.lock().unwrap();
+        if link.enabled() != enable && !changed.iter().any(|l| (l.source, l.sink) == (link.source, link.sink)) {
+            changed.push(*link);
+        }
+        Ok(())
     }
 
     fn enable(&self, graph: &MediaGraph, route: &[Link]) -> Result<()> {
         let steps = conflicts(graph, route).map(|l| (l, false));
         for (link, enable) in steps.chain(route.iter().filter(|l| !l.enabled()).map(|l| (l, true))) {
-            self.media.setup_link(link, enable)?;
+            self.setup_link(link, enable)?;
         }
         Ok(())
     }
@@ -58,20 +66,33 @@ impl CaptureDevice {
         if !in_use.is_empty() {
             return Ok(());
         }
-        self.restore(&self.original)
+        self.restore(None)
     }
 
-    fn restore(&self, original: &[Link]) -> Result<()> {
+    fn restore(&self, before_attempt: Option<&[Link]>) -> Result<()> {
+        // A52 Photo starts Depth independently while Main runs.
+        let mut ours = self.changed.lock().unwrap();
+        if ours.is_empty() {
+            return Ok(());
+        }
         let now = self.media.topology()?.links;
+        let original = ours.iter().map(|old| {
+            before_attempt
+                .and_then(|links| links.iter().find(|l| (l.source, l.sink) == (old.source, old.sink)))
+                .unwrap_or(old)
+        });
         let changed = |enable| {
             let now = &now;
-            original.iter().filter(move |old| {
+            original.clone().filter(move |old| {
                 let same = now.iter().find(|l| (l.source, l.sink) == (old.source, old.sink));
                 old.enabled() == enable && same.is_some_and(|l| l.enabled() != enable)
             })
         };
         for (link, enable) in changed(false).map(|l| (l, false)).chain(changed(true).map(|l| (l, true))) {
             self.media.setup_link(link, enable)?;
+        }
+        if before_attempt.is_none() {
+            ours.clear();
         }
         Ok(())
     }
@@ -417,7 +438,7 @@ impl CaptureBackend {
                 }
                 Err(e) => {
                     error = e;
-                    self.device.restore(&graph.links)?;
+                    self.device.restore(Some(&graph.links))?;
                 }
             }
         }
@@ -531,7 +552,7 @@ impl CaptureBackend {
                 Err(e) => {
                     eprintln!("{}: no phase images: {e}", camera.id);
                     // The receiver starts everything that is linked.
-                    self.device.media.setup_link(&focus[0], false)?;
+                    self.device.setup_link(&focus[0], false)?;
                 }
             }
         }
@@ -587,17 +608,16 @@ impl CaptureBackend {
         let slowed = (FRAME_NS / line_ns) as i32 - format.height as i32;
         sensor.set_controls(&[(control::VBLANK, slowed.clamp(vblank.min, vblank.max))], None)?;
         if let Some(links) = &beside {
-            let linked = links.iter().try_for_each(|l| self.device.media.setup_link(l, true));
+            let linked = links.iter().try_for_each(|l| self.device.setup_link(l, true));
             // The IMX616 takes two lines of time for each line of a picture then: 31.2 ms measured from the
             // first to the last of 1836, with 8.3 µs a line.
             let readout = if merges { 2 * readout_ns } else { readout_ns };
-            let opened =
-                linked.map_err(Error::from).and_then(|()| Raws::open(graph, links, format, readout, self.keep_raw));
+            let opened = linked.and_then(|()| Raws::open(graph, links, format, readout, self.keep_raw));
             match opened {
                 Ok(raws) => active.raws = Some(raws),
                 Err(e) => {
                     eprintln!("{}: no raw frames beside the pictures: {e}", camera.id);
-                    self.device.media.setup_link(&links[0], false)?;
+                    self.device.setup_link(&links[0], false)?;
                 }
             }
         }
