@@ -58,7 +58,7 @@ Frames may be left out. The answer is a decision, `A3R1`, 84 bytes:
 
 A service that knows `A3B1` also knows `A3Q2`, the same request for more. The answer is `A3R2`,
 the same fields and then 3 × `u32`: how many cells of a grid of 16 by 16 are brighter than 120 of
-255, their mean brightness, and 1 if both were measured. They are not while the exposure changes.
+255, their mean brightness, and bit 0 if both were measured. They are not while the exposure changes.
 
 Bit 1 of the first `sequence` says that the service knows `A3P1`, too, see below. Bit 2 says that
 the service knows `A3Q3`, too. This request has the statistics as the driver wrote them, with all
@@ -78,6 +78,10 @@ fractions of the readout. All zero means the whole picture.
 | bit 0 | lock the exposure |
 | bit 1 | leave the tones to another program |
 | bits 2 and 3 | metering: 0 that of the mode, 1 matrix, 2 centre, 3 spot |
+| bit 4 | tell how far the exposure for the part below is. Only for services that set bit 4 of the first `sequence`. |
+
+With bit 4, bits 4 and 5 of the last field of `A3R2` and `A3R3` say it: 0 nothing chosen, 1 on the
+way, 2 done, 3 the scene in that part has changed.
 
 For the tones of another program, the
 service exposes as for a photo of several frames, makes the picture only as bright as the

@@ -19,8 +19,20 @@ pub struct Decision {
     pub settled: bool,
     /// Cells above 120 of 255, in a grid of 16 by 16, and their mean. `None` during changes.
     pub bright: Option<(u32, u32)>,
+    pub touch: Touch,
     /// For a sensor that merges exposures. The numbers above are then those of the shortest one.
     pub merge: Option<[u16; 20]>,
+}
+
+/// How far the exposure for a chosen part of the picture is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Touch {
+    #[default]
+    None,
+    Converging,
+    Done,
+    /// The scene under it is another one.
+    Changed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

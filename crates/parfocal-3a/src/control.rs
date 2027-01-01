@@ -1,7 +1,7 @@
 use crate::white_balance::LightLine;
 use crate::{
     light_index, AutoFocus, AutoWhiteBalance, ContrastFocus, Decision, Exposure, ExposureLimits, FocusState,
-    FrameStats, GainModel, GreyWorld, Light, MeanLumaExposure, Tuning,
+    FrameStats, GainModel, GreyWorld, Light, MeanLumaExposure, Touch, Tuning,
 };
 use std::collections::VecDeque;
 
@@ -557,6 +557,10 @@ impl ControlLoop {
     pub fn focus_state(&self) -> Option<FocusState> {
         let own = self.focus.as_ref().filter(|_| self.manual.focus.is_none())?;
         Some(self.guided.unwrap_or_else(|| own.state()))
+    }
+
+    pub fn touch(&self) -> Touch {
+        self.decision.map_or(Touch::None, |d| d.touch)
     }
 
     pub fn trigger_focus(&mut self) {
@@ -1332,6 +1336,7 @@ mod tests {
             },
             settled: true,
             bright: None,
+            touch: Touch::None,
             merge: None,
         }
     }

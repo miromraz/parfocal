@@ -1,7 +1,7 @@
 //! A client for services that decide exposure, white balance and focus instead of our own control.
 //! The messages are described in `docs/control-service.md`.
 
-use parfocal_3a::{Decision, Light, Metering};
+use parfocal_3a::{Decision, Light, Metering, Touch};
 use std::{
     io::{self, ErrorKind, Read, Write},
     net::Shutdown,
@@ -179,6 +179,7 @@ pub struct ExposureService {
     look: bool,
     flash: bool,
     pub(crate) halves: bool,
+    touches: bool,
     asked: bool,
     merges: bool,
     pub(crate) lamp: Option<Lamp>,
@@ -205,6 +206,7 @@ impl ExposureService {
             look: knows & 4 != 0,
             flash: knows & 2 != 0,
             halves: knows & 8 != 0,
+            touches: knows & 16 != 0,
             asked: false,
             merges,
             lamp: None,
@@ -290,7 +292,9 @@ impl ExposureService {
         let [left, top, width, height] = wishes.touch.unwrap_or_default();
         let mut request = b"A3C1".to_vec();
         request.extend(wishes.compensation.clamp(-2.0, 2.0).to_le_bytes());
-        let flags = u32::from(wishes.lock) + 2 * u32::from(wishes.flat) + 4 * wishes.metering as u32;
+        let tell = self.touches && wishes.touch.is_some();
+        let flags =
+            u32::from(wishes.lock) + 2 * u32::from(wishes.flat) + 4 * wishes.metering as u32 + 16 * u32::from(tell);
         request.extend(flags.to_le_bytes());
         request.extend([left, top, width, height].map(f32::to_le_bytes).concat());
         self.wire.send(request, 0);
@@ -427,7 +431,13 @@ fn decision(data: &[u8]) -> io::Result<Decision> {
         white_balance: [red, green, blue],
         light,
         settled: fields.long(76) != 0,
-        bright: (more && fields.long(92) != 0).then(|| (fields.long(84), fields.long(88))),
+        bright: (more && fields.long(92) & 1 != 0).then(|| (fields.long(84), fields.long(88))),
+        touch: match if more { (fields.long(92) >> 4) & 3 } else { 0 } {
+            0 => Touch::None,
+            1 => Touch::Converging,
+            2 => Touch::Done,
+            _ => Touch::Changed,
+        },
         merge: None,
     };
     let positive = [gain, isp_gain, predictive, red, blue, light.gain, light.temperature_k];
@@ -525,7 +535,7 @@ pub(crate) mod tests {
                 assert_eq!((fields.long(28), fields.long(32)), (1, STATISTICS as u32 - 8));
                 assert_eq!(fields.long(28 + STATISTICS - 100) & 0xffff, 0x8003);
                 let reply = reply(sequence, sequence + 4, 2000);
-                client.write_all(&bright(reply, [70, 180, sequence - 5])).unwrap();
+                client.write_all(&bright(reply, [70, 180, if sequence == 5 { 0x20 } else { 1 }])).unwrap();
             }
         });
         let mut service = ExposureService::connect(&path, false).unwrap();
@@ -561,7 +571,7 @@ pub(crate) mod tests {
                 led: 0.0
             }
         );
-        assert_eq!(got.bright, None, "not measured");
+        assert_eq!((got.bright, got.touch), (None, Touch::Done), "not measured");
         let got = wait(&mut service).unwrap();
         assert_eq!((got.sequence, got.bright), (6, Some((70, 180))));
         server.join().unwrap();
@@ -573,7 +583,7 @@ pub(crate) mod tests {
     #[test]
     fn leaving_the_tones_to_an_app_does_not_lock_touch_exposure() {
         let part = [0.125, 0.25, 0.25, 0.5];
-        for (knows, tones) in [(0, 0), (11, 0), (5, 2)] {
+        for (knows, tones) in [(0, 0), (11, 0), (5, 2), (21, 18)] {
             let (path, server) = serve(&format!("touch{knows}"), move |mut client| {
                 client.set_read_timeout(Some(TIMEOUT)).unwrap();
                 let mut greeting = greeting();

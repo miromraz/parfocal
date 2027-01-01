@@ -7,7 +7,7 @@ use crate::{
     CameraStream, Controls, Mode, Part, Reply, SAME_APP,
 };
 use parfocal_3a::{
-    ControlLoop, Decision, Exposure, FocusState, Manual, Processing, Reached, SensorRange, Settings, Tuning,
+    ControlLoop, Decision, Exposure, FocusState, Manual, Processing, Reached, SensorRange, Settings, Touch, Tuning,
 };
 use parfocal_discovery::{Camera, ControlService, MediaGraph};
 use parfocal_pipeline::{
@@ -191,6 +191,7 @@ pub struct Status {
     pub focus_state: Option<FocusState>,
     pub temperature_k: Option<f32>,
     pub light_index: f32,
+    pub touch: Touch,
     pub too_close: bool,
     pub face_count: usize,
     pub gpu_ms: Option<f64>,
@@ -415,6 +416,7 @@ impl SoftIspCamera {
             focus_state: started.control.focus_state().filter(|_| used.focus.is_some()),
             temperature_k: used.light.map(|light| light.temperature_k),
             light_index: photos::light_index_of(&used, started.line_ns),
+            touch: started.control.touch(),
             too_close: automatic && session.as_ref().is_some_and(Session::too_close),
             face_count: session.as_ref().map_or(0, Session::face_count),
             gpu_ms: isp.last_gpu_ms(),

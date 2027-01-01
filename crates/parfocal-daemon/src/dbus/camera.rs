@@ -1,6 +1,6 @@
 use super::{Command, Requests};
 use crate::{flash::usable, photos::name_of, pw, stream::PHOTO_US, CameraDescription, Part, Picture, Status};
-use parfocal_3a::{Manual, Metering};
+use parfocal_3a::{Manual, Metering, Touch};
 use parfocal_discovery::Facing;
 use std::{borrow::Cow, collections::HashMap};
 use zbus::{
@@ -52,6 +52,7 @@ impl Camera {
         let (active, exposure, gain, balance, focus) =
             (self.active(), self.exposure_time(), self.gain(), self.white_balance(), self.focus_position());
         let (state, temperature) = (self.focus_state(), self.temperature());
+        let touch = self.touch_state();
         let (index, close, faces) = (self.light_index(), self.too_close(), self.face_count());
         self.status = status;
         let mut changed = HashMap::new();
@@ -78,6 +79,9 @@ impl Camera {
         }
         if self.light_index() != index {
             changed.insert("LightIndex", Value::from(self.light_index()));
+        }
+        if self.touch_state() != touch {
+            changed.insert("TouchState", Value::from(self.touch_state()));
         }
         if self.too_close() != close {
             changed.insert("TooClose", Value::from(self.too_close()));
@@ -186,6 +190,18 @@ impl Camera {
     #[zbus(property)]
     fn light_index(&self) -> f64 {
         self.status.map_or(0.0, |s| s.light_index.into())
+    }
+
+    /// The exposure for the part of `FocusOn`: `converging`, `done` or `changed`, when the scene there
+    /// is another one. `none` without such a part, or if the control service does not say it.
+    #[zbus(property)]
+    fn touch_state(&self) -> &'static str {
+        match self.status.map_or(Touch::None, |s| s.touch) {
+            Touch::None => "none",
+            Touch::Converging => "converging",
+            Touch::Done => "done",
+            Touch::Changed => "changed",
+        }
     }
 
     /// The subject is nearer than the lens can focus, if a control service measures that.
