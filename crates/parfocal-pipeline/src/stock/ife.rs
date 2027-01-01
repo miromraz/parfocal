@@ -158,12 +158,7 @@ fn black_level(region: &[f64]) -> Result<(u16, Vec<u8>)> {
 
 /// Brightness ratios for 64 fixed levels, then the slopes between them.
 pub(super) fn global_tone(region: &[f64]) -> Result<Vec<u32>> {
-    const LEVELS: [i64; 65] = [
-        0, 2, 4, 7, 13, 21, 31, 45, 62, 83, 107, 137, 169, 201, 233, 265, 297, 329, 361, 428, 463, 499, 538, 578, 621,
-        665, 712, 760, 811, 863, 919, 976, 1037, 1098, 1164, 1230, 1300, 1371, 1447, 1524, 1605, 1687, 1774, 1861,
-        1954, 2047, 2146, 2245, 2456, 2679, 2915, 3429, 3999, 4630, 5323, 6083, 6911, 7812, 8787, 9840, 10975, 12193,
-        13499, 14894, 16383,
-    ];
+    const LEVELS: [i64; 65] = [0; 65];
     let region: [f64; 66] = values(region, "global tone")?;
     let strength = region[65] as f32;
     let ratios: [i64; 65] = std::array::from_fn(|i| {

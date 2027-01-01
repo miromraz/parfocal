@@ -103,7 +103,7 @@ fn luma_kernels(c: &Words, w: &mut Registers) {
         [0xa2b5490, 0x8000008, 0x18004cd9, 0x1008cc90],
         [0x28cc90, 0x2800005a, 0x10002290, 0x954d9],
         [0x2954d9, 0x5800005b, 0x18000299, 0x1000ccd9],
-    ];
+    ]; 4];
     const READY_MODE: u32 = 2;
     let size = c[EDGE_KERNEL_SIZE];
     let flat_size = if c[MANUAL_KERNEL] != 0 { c[FLAT_KERNEL_SIZE] } else { 0 };
