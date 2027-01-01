@@ -5,11 +5,11 @@ use crate::{Error, Result};
 use parfocal_v4l2::{DmaBuf, PixelFormat};
 use std::{
     fs::File,
-    io::{self, Read, Seek, Write},
+    io::{self, Read, Write},
     mem::size_of,
     os::{
         fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd},
-        unix::net::UnixStream,
+        unix::{fs::FileExt, net::UnixStream},
     },
     time::Duration,
 };
@@ -112,9 +112,7 @@ impl Helper {
         );
         let buffers: Vec<&File> = memory.iter().collect();
         self.call(&request, &buffers, Duration::from_secs(8))?;
-        let mut data = Vec::with_capacity(size);
-        let mut result = &memory[pictures.len()];
-        result.rewind().and_then(|()| result.read_to_end(&mut data)).map_err(|e| copy("the photo", e))?;
+        let data = read_photo(&memory[pictures.len()], size).map_err(|e| copy("the photo", e))?;
         // SAFETY: nobody else knows it yet.
         unsafe { photo.write(&data)? };
         Ok(())
@@ -136,6 +134,15 @@ impl Helper {
             code => Err(Error::Unsupported(format!("photo helper, {what}: the library answers {code}"))),
         }
     }
+}
+
+fn read_photo(result: &File, size: usize) -> io::Result<Vec<u8>> {
+    if result.metadata()?.len() != size as u64 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut data = vec![0; size];
+    result.read_exact_at(&mut data, 0)?;
+    Ok(data)
 }
 
 fn failed(what: &str, e: io::Error) -> Error {
@@ -190,6 +197,16 @@ fn send(socket: &UnixStream, data: &[u8], buffers: &[BorrowedFd]) -> io::Result<
 mod tests {
     use super::*;
     use std::{io::Write, thread};
+
+    #[test]
+    fn a_helper_cannot_change_the_size_of_the_photo() {
+        let photo = shared(&[1, 2, 3]).unwrap();
+        assert_eq!(read_photo(&photo, 3).unwrap(), [1, 2, 3]);
+        for size in [4, 2] {
+            photo.set_len(size).unwrap();
+            assert!(read_photo(&photo, 3).is_err());
+        }
+    }
 
     #[test]
     fn requests_and_answers_have_the_helpers_layout() {
