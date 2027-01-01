@@ -26,6 +26,7 @@ Depends:
  wireplumber (>= 0.5),
  ${misc:Depends},
  ${shlibs:Depends},
+Recommends: dmsetup,
 Description: camera stack for phones and boards with mainline Linux
  parfocald drives cameras through the kernel's Media Controller and V4L2
  interfaces, processes the pictures with Vulkan or the image processors of

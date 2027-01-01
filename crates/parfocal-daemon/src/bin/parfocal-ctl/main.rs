@@ -4,6 +4,7 @@ mod calibrate;
 mod capture;
 mod delays;
 mod dng;
+mod import;
 
 use parfocal_3a::Tuning;
 use parfocal_discovery::{Entity, MediaGraph, Profiles, ResolvedCamera, Roots};
@@ -22,12 +23,16 @@ const USAGE: &str = "\
 usage: parfocal-ctl use parfocal|libcamera
        parfocal-ctl [--data DIR] list
        parfocal-ctl dump-graph [--device /dev/mediaN] [--raw]
+       parfocal-ctl [--data DIR] import-stock [--from DIR]
        parfocal-ctl [--data DIR] capture-raw --device CAMERA [--frames N] [--out DIR] [options]
 
 use          choose who gives your apps the cameras, now and after a restart
 list         show each camera with its matched backend, profile and tuning
 dump-graph   show every entity and link, and the active formats of subdevices
   --raw      print the kernel's topology in the form the unit tests read
+import-stock take the tuning of the cameras from the Android on this phone. Needs root.
+             Android's partition is only read, and nothing is sent anywhere.
+  --from     a directory with Android's vendor files instead, see docs/stock-tuning.md
 capture-raw  save frames as the sensor sent them: native .bin, .toml facts and .dng
   --device   id or label from `list`
   --frames   how many frames to save (default 1)
@@ -52,6 +57,7 @@ struct Args {
     data: PathBuf,
     device: Option<PathBuf>,
     raw: bool,
+    from: Option<PathBuf>,
     capture: capture::Options,
 }
 
@@ -63,6 +69,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> std::result::Result<Args, S
         data: "/usr/share/parfocal".into(),
         device: None,
         raw: false,
+        from: None,
         capture: Default::default(),
     };
     while let Some(arg) = args.next() {
@@ -76,6 +83,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> std::result::Result<Args, S
             "--frames" => capture.frames = number(value()?)? as u32,
             "--skip" => capture.skip = number(value()?)? as u32,
             "--out" => capture.out = value()?.into(),
+            "--from" => parsed.from = Some(value()?.into()),
             "--full" => capture.full = true,
             "--exposure" => capture.controls.exposure_lines = Some(number(value()?)?),
             "--gain" => capture.controls.analogue_gain = Some(number(value()?)?),
@@ -87,7 +95,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> std::result::Result<Args, S
                 parsed.command = arg;
             }
             "list" | "dump-graph" | "capture-raw" | "measure-delays" | "calibrate-noise" | "calibrate-shading"
-            | "calibrate-colour"
+            | "calibrate-colour" | "import-stock"
                 if parsed.command.is_empty() =>
             {
                 parsed.command = arg
@@ -108,6 +116,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> std::result::Result<Args, S
             Err("--device is missing".into())
         }
         "capture-raw" if parsed.capture.frames == 0 => Err("--frames has to be at least 1".into()),
+        c if parsed.from.is_some() && c != "import-stock" => Err("--from belongs to import-stock".into()),
         c if parsed.raw && c != "dump-graph" => Err("--raw belongs to dump-graph".into()),
         _ if !capturing && parsed.capture != Default::default() => Err("capture options need capture-raw".into()),
         _ => Ok(parsed),
@@ -133,6 +142,7 @@ fn main() -> ExitCode {
         "dump-graph" => dump_graph(out, &args),
         "capture-raw" => capture::run(out, &args),
         "measure-delays" => delays::run(out, &args),
+        "import-stock" => import::run(out, args.from.as_deref(), &args.data),
         _ => calibrate::run(out, &args),
     };
     match done {
@@ -473,7 +483,17 @@ mod tests {
         assert!(dump.raw && dump.device.as_deref() == Some(Path::new("/dev/media1")));
         let capture = parse("capture-raw --device Main --frames 5 --gain 32").unwrap().capture;
         assert_eq!((capture.frames, capture.controls.analogue_gain), (5, Some(32)));
-        for bad in ["", "list list", "list --raw", "dump-graph --device", "stream", "capture-raw", "list --full"] {
+        assert_eq!(parse("import-stock --from d").unwrap().from.as_deref(), Some(Path::new("d")));
+        for bad in [
+            "",
+            "list list",
+            "list --raw",
+            "dump-graph --device",
+            "stream",
+            "capture-raw",
+            "list --full",
+            "list --from d",
+        ] {
             assert!(parse(bad).is_err(), "accepted {bad:?}");
         }
     }
