@@ -1,4 +1,4 @@
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use std::fmt;
 
 /// Leave out what has not been measured.
@@ -23,6 +23,12 @@ pub struct Tuning {
     #[serde(default)]
     pub colour_matrix: Vec<ColourMatrix>,
     pub lens_shading: Option<LensShading>,
+    /// Instead of a measured grid: `[a, b]` for the gain 1 + a r² + b r⁴ in all colours, r = 1 in the corners
+    /// of a sensor of 4:3.
+    #[serde(default, deserialize_with = "falloff")]
+    pub lens_falloff: Option<LensShading>,
+    /// Without it, light is shown with the sRGB curve alone.
+    pub tones: Option<Tones>,
     pub calibration: Option<[Calibration; 2]>,
     pub noise: Option<NoiseModel>,
     /// For a service that corrects the lens shading: up to the first light index it counts nearly
@@ -116,6 +122,27 @@ pub struct Noise {
     pub shot: f32,
 }
 
+/// The contrast that the picture gets before the sRGB curve. Both light and result go from 0 to 1:
+/// (1 + knee) light^contrast / (light^contrast + knee). A smaller knee makes the middle brighter.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Tones {
+    pub contrast: f64,
+    pub knee: f64,
+}
+
+impl Tones {
+    pub fn apply(&self, light: f64) -> f64 {
+        let v = light.powf(self.contrast);
+        (1.0 + self.knee) * v / (v + self.knee)
+    }
+
+    /// The opposite of `apply`.
+    pub fn light(&self, shown: f64) -> f64 {
+        (self.knee * shown / (1.0 + self.knee - shown)).powf(1.0 / self.contrast)
+    }
+}
+
 /// The noise of one pixel in sensor codes, and how strong the filters are.
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -187,6 +214,21 @@ impl LensShading {
     }
 }
 
+fn falloff<'d, D: Deserializer<'d>>(from: D) -> Result<Option<LensShading>, D::Error> {
+    const COLUMNS: usize = 17;
+    const ROWS: usize = 13;
+    let [a, b] = <[f32; 2]>::deserialize(from)?;
+    let from_centre = |i: usize, count: usize| 2.0 * i as f32 / (count - 1) as f32 - 1.0;
+    let gains = (0..COLUMNS * ROWS).map(|i| {
+        let (x, y) = (from_centre(i % COLUMNS, COLUMNS), from_centre(i / COLUMNS, ROWS));
+        let square = 0.64 * x * x + 0.36 * y * y;
+        1.0 + a * square + b * square * square
+    });
+    let gains: Vec<f32> = gains.collect();
+    let [r, gr, gb] = std::array::from_fn(|_| gains.clone());
+    Ok(Some(LensShading { columns: COLUMNS, rows: ROWS, r, gr, gb, b: gains }))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TuningError(String);
 
@@ -206,7 +248,7 @@ impl Tuning {
             ("exposure_delay", tuning.is_none_or(|t| t.exposure_delay.is_none())),
             ("gain_delay", tuning.is_none_or(|t| t.gain_delay.is_none())),
             ("colour_matrix", tuning.is_none_or(|t| t.colour_matrix.is_empty() && t.calibration.is_none())),
-            ("lens_shading", tuning.is_none_or(|t| t.shading().is_none())),
+            ("lens_shading", tuning.is_none_or(|t| t.measured_shading().is_none())),
         ];
         let names: Vec<_> = missing.into_iter().filter_map(|(name, absent)| absent.then_some(name)).collect();
         (!names.is_empty()).then(|| format!("uncalibrated fields: {}", names.join(", ")))
@@ -227,6 +269,10 @@ impl Tuning {
     }
 
     pub fn shading(&self) -> Option<&LensShading> {
+        self.measured_shading().or(self.lens_falloff.as_ref())
+    }
+
+    pub fn measured_shading(&self) -> Option<&LensShading> {
         self.lens_shading.as_ref().or_else(|| self.calibration.as_ref().map(|c| &c[0].shading))
     }
 
@@ -286,6 +332,9 @@ impl Tuning {
                 return fail("processor has a sharpness above 2");
             }
         }
+        if t.tones.is_some_and(|t| !(0.5..=3.0).contains(&t.contrast) || !(0.01..=100.0).contains(&t.knee)) {
+            return fail("tones needs a contrast of 0.5 to 3 and a knee of 0.01 to 100");
+        }
         if let Some([a, b]) = &t.calibration {
             if t.lens_shading.is_some() || !t.colour_matrix.is_empty() {
                 return fail("calibration replaces colour_matrix and lens_shading");
@@ -300,7 +349,8 @@ impl Tuning {
                 return fail("calibration needs warm then cool light with at least 10% change in B/R, finite matrices and matching grids");
             }
         }
-        for s in t.lens_shading.iter().chain(t.calibration.iter().flatten().map(|c| &c.shading)) {
+        for s in t.lens_shading.iter().chain(&t.lens_falloff).chain(t.calibration.iter().flatten().map(|c| &c.shading))
+        {
             let cells = s.columns.checked_mul(s.rows).filter(|_| s.columns >= 2 && s.rows >= 2);
             for grid in [&s.r, &s.gr, &s.gb, &s.b] {
                 if Some(grid.len()) != cells || grid.iter().any(|v| !(v.is_finite() && *v > 0.0)) {
@@ -418,6 +468,17 @@ mod tests {
             assert_eq!(warning.contains("black_level"), black.is_none());
             assert!(warning.contains("exposure_delay, gain_delay, colour_matrix, lens_shading"));
         }
+    }
+
+    #[test]
+    fn falloff_becomes_a_grid() {
+        let falloff = format!("{MINIMAL}\nlens_falloff = [3.0, 0.5]\n");
+        let t = Tuning::parse(&falloff).unwrap();
+        assert!(t.measured_shading().is_none());
+        let gain = |x, y| t.shading().unwrap().at(0, x, y);
+        assert_eq!((gain(0.5, 0.5), gain(0.0, 1.0)), (1.0, 4.5));
+        assert!((gain(1.0, 0.5) - (1.0 + 3.0 * 0.64 + 0.5 * 0.64 * 0.64)).abs() < 1e-5);
+        assert!(Tuning::parse(&falloff.replace("3.0", "-3.0")).is_err());
     }
 
     #[test]

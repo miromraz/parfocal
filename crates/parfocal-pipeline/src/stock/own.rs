@@ -3,13 +3,66 @@
 
 use super::{
     anr::tuning as anr,
+    bps::{COLUMNS, MESH, ROWS},
     Tree::{self, List, Members, Number, Text},
 };
-use parfocal_3a::{Processor, Strength};
+use parfocal_3a::{LensShading, Processor, Strength, Tones, Tuning};
 
 const PASSES: usize = 4;
 /// Colours, noise, tones, sharpness: the stages that the processor insists on.
 const STAGES: f64 = 0xf3 as f64;
+
+/// What we know about a sensor and its lens.
+pub struct Own<'a> {
+    processor: Processor,
+    /// In codes of ten bits.
+    black: f64,
+    shading: Option<&'a LensShading>,
+    tones: Option<Tones>,
+}
+
+impl<'a> Own<'a> {
+    pub fn of(tuning: &'a Tuning) -> Option<Self> {
+        let black = tuning.black_level?[0].into();
+        Some(Self { processor: tuning.processor?, black, shading: tuning.shading(), tones: tuning.tones })
+    }
+
+    /// From light to the finished picture, both from 0 to 1.
+    fn shown(&self, light: f64) -> f64 {
+        srgb(self.tones.map_or(light, |tones| tones.apply(light)))
+    }
+
+    /// The opposite of `shown`.
+    fn light(&self, shown: f64) -> f64 {
+        let light = if shown <= 0.040_45 { shown / 12.92 } else { ((shown + 0.055) / 1.055).powf(2.4) };
+        self.tones.map_or(light, |tones| tones.light(light))
+    }
+
+    /// The standard deviation of one raw pixel in the finished picture, for a brightness from 0 to 255 there.
+    fn noise(&self, gain: f64, level: f64) -> f64 {
+        const WHITE: f64 = 959.0;
+        let Processor { read, shot, .. } = self.processor;
+        let light = self.light(level / 255.0);
+        let noise = ((read[0] + read[1] * gain).powi(2) + shot * gain * WHITE * light).sqrt() / WHITE;
+        // BPS cuts off what is below black.
+        255.0 * (self.shown((light + noise).min(1.0)) - self.shown((light - noise).max(0.0))) / 2.0
+    }
+
+    /// The correction of the lens shading makes noise stronger like the gain of the sensor. This is the gain that
+    /// counts at the square root of `square` between the centre and the corners.
+    fn gain_at(&self, gain: f64, square: f32) -> f64 {
+        let at = 0.5 + square.sqrt() / 2.0;
+        gain * self.shading.map_or(1.0, |shading| f64::from(shading.at(1, at, at)))
+    }
+}
+
+pub fn srgb(light: f64) -> f64 {
+    if light <= 0.003_130_8 {
+        12.92 * light
+    } else {
+        1.055 * light.powf(1.0 / 2.4) - 0.055
+    }
+}
 
 /// The noise of a finished picture against that of one raw pixel with the same brightness.
 struct Shares {
@@ -22,17 +75,9 @@ struct Shares {
 }
 
 /// Measured on recorded frames of the Galaxy A52's main camera, 4624 pixels made 1440.
-const LIVE: Shares = Shares { luma: 0.6, chroma: 1.4, smaller: 0.3, smaller_chroma: 0.0 };
-const PHOTO: Shares = Shares { luma: 1.0, chroma: 1.0, smaller: 0.3, smaller_chroma: 112.0 };
-
-/// The standard deviation of one raw pixel after the sRGB curve, for a brightness from 0 to 255 there.
-fn noise(own: &Processor, gain: f64, level: f64) -> f64 {
-    const WHITE: f64 = 959.0;
-    let root = (level / 255.0 + 0.055) / 1.055;
-    let (light, slope) = (root.powf(2.4), 1.055 / 2.4 * root.powf(-1.4));
-    let variance = (own.read[0] + own.read[1] * gain).powi(2) + own.shot * gain * WHITE * light;
-    255.0 * slope * variance.sqrt() / WHITE
-}
+const LIVE: Shares = Shares { luma: 0.26, chroma: 0.55, smaller: 0.3, smaller_chroma: 0.0 };
+/// Measured behind BPS on a computed grey picture with the noise of that camera.
+const PHOTO: Shares = Shares { luma: 0.67, chroma: 0.53, smaller: 0.25, smaller_chroma: 112.0 };
 
 /// The noise of this gain and its doubles is calculated, the rest lies between.
 const GAINS: [f64; 8] = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0];
@@ -59,26 +104,25 @@ fn unchanged(ltm_gamma: Tree, photo: bool) -> [(&'static str, Tree); 9] {
 }
 
 /// For the viewfinder and videos. IFE has already applied the colours and the tones.
-pub fn live(own: &Processor) -> Tree {
+pub fn live(own: &Own) -> Tree {
     let mut all = unchanged(ramp(65, 1024.0), false).map(|(name, node)| (name.into(), node)).to_vec();
     all.extend([
-        ("anr10".into(), noise_filter(own, &LIVE, own.live)),
+        ("anr10".into(), noise_filter(own, &LIVE, own.processor.live)),
         ("tf10".into(), over_time(own, &LIVE, false)),
-        ("asf30".into(), sharpening(own.live.sharpness)),
+        ("asf30".into(), sharpening(own.processor.live.sharpness)),
     ]);
     Members(all)
 }
 
 /// For a photo from a raw frame of this size: BPS applies the colours and the tones, IPE filters and sharpens.
-/// `black` is in codes of ten bits.
-pub fn photo(own: &Processor, black: f64, size: (u32, u32)) -> Tree {
+pub fn photo(own: &Own, size: (u32, u32)) -> Tree {
     let rows = |name: &str, values: Tree| List(vec![members([(name, list([0.0, 999.0])), ("v", values)])]);
     let mut still = unchanged(rows("lux", ramp(65, 1024.0)), true).map(|(name, node)| (name.into(), node)).to_vec();
     still.retain(|(name, _): &(String, Tree)| name != "gra");
     still.extend([
-        ("anr10".into(), noise_filter(own, &PHOTO, own.photo)),
+        ("anr10".into(), noise_filter(own, &PHOTO, own.processor.photo)),
         ("tf10".into(), over_time(own, &PHOTO, true)),
-        ("asf30".into(), sharpening(own.photo.sharpness)),
+        ("asf30".into(), sharpening(own.processor.photo.sharpness)),
         (
             "gra".into(),
             members([
@@ -88,11 +132,11 @@ pub fn photo(own: &Processor, black: f64, size: (u32, u32)) -> Tree {
             ]),
         ),
     ]);
-    members([("still", Members(still)), ("bps", developer(black, size))])
+    members([("still", Members(still)), ("bps", developer(own, size))])
 }
 
-/// The raw processor: black level, colours and the sRGB curve, everything else unchanged.
-fn developer(black: f64, (width, height): (u32, u32)) -> Tree {
+/// The raw processor: black level, lens shading, colours and tones, everything else unchanged.
+fn developer(own: &Own, (width, height): (u32, u32)) -> Tree {
     const FULL: f64 = 16383.0;
     let within = |key: &str, last: f64, node: Tree| List(vec![members([(key, list([1.0, last])), ("v", node)])]);
     let by_gain = |node| within("gain", 1000.0, node);
@@ -104,9 +148,13 @@ fn developer(black: f64, (width, height): (u32, u32)) -> Tree {
     let knees: Vec<f64> = (0..8).map(|i| 2048.0 * f64::from(i)).collect();
     let line = [&knees[..], &[0.0], &knees].concat().repeat(4);
     let tones = [vec![0.0; 15], vec![4096.0; 65], vec![1.0], vec![0.0; 9]].concat();
-    let srgb = (0..65)
-        .map(|i| f64::from(i) / 64.0)
-        .map(|v| 1024.0 * if v <= 0.003_130_8 { 12.92 * v } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 });
+    let shown = (0..65).map(|i| 1024.0 * own.shown(f64::from(i) / 64.0));
+    // For R, Gr, Gb and B.
+    let shading = (0..4 * MESH).map(|i| {
+        let (x, y) = (i % MESH % COLUMNS, i % MESH / COLUMNS);
+        let (x, y) = (x as f32 / (COLUMNS - 1) as f32, y as f32 / (ROWS - 1) as f32);
+        own.shading.map_or(1.0, |shading| shading.at(i / MESH, x, y).into())
+    });
     let mut raw_noise = vec![0.0; 215];
     for i in 0..6 {
         raw_noise[75 + 3 * i] = 1.0;
@@ -130,15 +178,15 @@ fn developer(black: f64, (width, height): (u32, u32)) -> Tree {
         ("lin", by_gain(by_cct(list(line)))),
         ("reserve", fill(1.0, 4)),
         ("gtm", within("drc", 1000.0, by_lux(list(tones)))),
-        ("bls", by_gain(by_cct(list([16.0 * black, 0.0, 0.0, 0.0, 0.0])))),
+        ("bls", by_gain(by_cct(list([16.0 * own.black, 0.0, 0.0, 0.0, 0.0])))),
         ("abf", by_contrast(list(raw_noise))),
         ("abf_anchors", list((1..=5).map(f64::from))),
         ("gic_noise", by_gain(fill(0.0, 1))),
         ("pdpc", by_contrast(list(dots))),
         ("demosaic", bytes(&[128, 128, 0, 0, 0x101, 0x101])),
         ("cst", bytes(&brightness)),
-        ("gamma", by_lux(list(srgb.collect::<Vec<_>>().repeat(3)))),
-        ("lsc", by_lux(by_cct(fill(1.0, 884)))),
+        ("gamma", by_lux(list(shown.collect::<Vec<_>>().repeat(3)))),
+        ("lsc", by_lux(by_cct(list(shading)))),
         ("gic", by_gain(fill(0.0, 69))),
         ("hnr_par", by_contrast(list(colour_noise))),
         ("hnr_anchors", list((1..=7).map(f64::from))),
@@ -239,7 +287,7 @@ fn no_colour_table() -> Tree {
 const LEVELS: usize = 17;
 
 /// How much to smooth, in units of the noise's standard deviation.
-fn noise_filter(own: &Processor, shares: &Shares, strength: Strength) -> Tree {
+fn noise_filter(own: &Own, shares: &Shares, strength: Strength) -> Tree {
     let words = |gain: f64| -> Vec<[f64; anr::WORDS]> {
         (0..PASSES).map(|pass| noise_words(own, shares, strength, gain, pass)).collect()
     };
@@ -267,8 +315,9 @@ fn noise_filter(own: &Processor, shares: &Shares, strength: Strength) -> Tree {
 }
 
 /// The words of `anr::words` for one size. Luma counts in 1/4 of a brightness level, chroma in whole ones.
-fn noise_words(own: &Processor, shares: &Shares, strength: Strength, gain: f64, pass: usize) -> [f64; anr::WORDS] {
+fn noise_words(own: &Own, shares: &Shares, strength: Strength, gain: f64, pass: usize) -> [f64; anr::WORDS] {
     const LUMA_STEPS: f64 = 4.0;
+    const GREY: f64 = 64.0;
     let mut w = [0.0; anr::WORDS];
     let mut put = |at: usize, values: &[f64]| w[at..at + values.len()].copy_from_slice(values);
     for at in [anr::LUMA, anr::CHROMA, anr::BLEND_LUMA, anr::BLEND_CHROMA] {
@@ -281,6 +330,23 @@ fn noise_words(own: &Processor, shares: &Shares, strength: Strength, gain: f64, 
     }
     for at in [anr::LENS_LUMA_BLEND, anr::LENS_FLAT_WEIGHT, anr::LENS_CHROMA_BLEND] {
         put(at, &[128.0]);
+    }
+    if own.shading.is_some() {
+        // Steps of the squared distance from the centre, 128 for no change.
+        let more: [f64; 17] = std::array::from_fn(|i| {
+            let more = own.noise(own.gain_at(gain, i as f32 / 16.0), GREY) / own.noise(gain, GREY);
+            (128.0 * more).round().min(2047.0)
+        });
+        put(anr::LENS, &[1.0]);
+        for at in [anr::LENS_X, anr::LENS_Y] {
+            put(at, &[8192.0]);
+        }
+        put(anr::LENS_WEIGHT, &[32768.0]);
+        put(anr::LENS_THRESHOLDS, &more.repeat(4));
+        put(anr::LENS_STRENGTH, &[128.0; 17]);
+        for at in [anr::LENS_LUMA_SHARE, anr::LENS_CHROMA_SHARE, anr::LENS_STRENGTH_SHARE] {
+            put(at, &[128.0]);
+        }
     }
     for at in [anr::LUMA_THRESHOLD_LIMIT, anr::CHROMA_THRESHOLD_LIMIT] {
         put(at, &[127.0]);
@@ -301,7 +367,7 @@ fn noise_words(own: &Processor, shares: &Shares, strength: Strength, gain: f64, 
     put(anr::CHROMA_EDGE + 1, &[6.0]);
     put(anr::CHROMA_BLEND, &[shares.smaller_chroma; 6]);
     let noise: [f64; LEVELS] = std::array::from_fn(|i| {
-        noise(own, gain, (16.0 * i as f64).clamp(4.0, 255.0)) * shares.smaller.powi(pass as i32)
+        own.noise(gain, (16.0 * i as f64).clamp(4.0, 255.0)) * shares.smaller.powi(pass as i32)
     });
     let mut table = |at: usize, by_luma: [f64; LEVELS], most: f64, pairs: usize| {
         put(at, &by_luma.map(|v| v.round().min(most)));
@@ -346,7 +412,7 @@ fn no_local_tones(photo: bool) -> Tree {
 
 /// The filter over time. Where nothing has moved since the last picture, most of it stays.
 /// A photo has no past, and the driver wants the same switches for all of its sizes.
-fn over_time(own: &Processor, shares: &Shares, photo: bool) -> Tree {
+fn over_time(own: &Own, shares: &Shares, photo: bool) -> Tree {
     let largest = |pass: usize| pass == 0 && !photo;
     // The driver checks the distances from the centre that `enable_lnr` brings.
     let fields = |largest: bool| {
@@ -389,10 +455,11 @@ fn over_time(own: &Processor, shares: &Shares, photo: bool) -> Tree {
 }
 
 /// How many levels of brightness a place in the next smaller size may differ from the past, and still count
-/// as the same.
-fn allowed_difference(own: &Processor, shares: &Shares, gain: f64) -> f64 {
+/// as the same. Half of the picture is farther from the centre than `HALF`.
+fn allowed_difference(own: &Own, shares: &Shares, gain: f64) -> f64 {
     const DARK_GREY: f64 = 48.0;
-    1.5 + 2.0 * noise(own, gain, DARK_GREY) * shares.luma * shares.smaller
+    const HALF: f32 = 0.5;
+    1.5 + 2.0 * own.noise(own.gain_at(gain, HALF), DARK_GREY) * shares.luma * shares.smaller
 }
 
 /// The values of one size in the order of `tf::Settings`.
@@ -492,12 +559,9 @@ mod tests {
     use super::super::{bps::bps, still::still, video::Video, Picture, Shot};
     use super::*;
 
-    const OWN: Processor = Processor {
-        read: [0.3, 0.07],
-        shot: 0.035,
-        live: Strength { luma: 1.0, chroma: 2.0, sharpness: 0.5 },
-        photo: Strength { luma: 1.0, chroma: 2.0, sharpness: 0.5 },
-    };
+    const TUNING: &str = "bit_depth = 10\nblack_level = [64, 64, 64, 64]\ngain = { m0 = 1, c0 = 0, m1 = 0, c1 = 32 }\n\
+        lens_falloff = [3.0, 0.5]\ntones = { contrast = 1.4, knee = 0.2 }\n[processor]\nread = [0.3, 0.07]\nshot = 0.035\n\
+        live = { luma = 1.0, chroma = 2.0, sharpness = 0.5 }\nphoto = { luma = 1.0, chroma = 2.0, sharpness = 0.5 }";
 
     fn shot(gain: f64, lux: f64) -> Shot {
         Shot {
@@ -515,18 +579,39 @@ mod tests {
 
     #[test]
     fn every_light_has_settings() {
-        let (live, photo) = (live(&OWN), photo(&OWN, 64.0, (4624, 3468)));
-        for (gain, lux) in [(1.0, 1.0), (3.8, 250.0), (200.0, 600.0)] {
-            let shot = shot(gain, lux);
-            Video::new(live.clone(), (1440, 1080), 3, 30).unwrap().controls(1, &shot, None).unwrap();
-            still(&photo, &shot, Picture { width: 4624, height: 3468, passes: 4 }).unwrap();
-            bps(&photo, &shot).unwrap();
+        let even = TUNING.replace("lens_falloff = [3.0, 0.5]\ntones = { contrast = 1.4, knee = 0.2 }", "");
+        for tuning in [TUNING, &even].map(|text| Tuning::parse(text).unwrap()) {
+            let own = Own::of(&tuning).unwrap();
+            let (live, photo) = (live(&own), photo(&own, (4624, 3468)));
+            for (gain, lux) in [(1.0, 1.0), (3.8, 250.0), (200.0, 600.0)] {
+                let shot = shot(gain, lux);
+                Video::new(live.clone(), (1440, 1080), 3, 30).unwrap().controls(1, &shot, None).unwrap();
+                still(&photo, &shot, Picture { width: 4624, height: 3468, passes: 4 }).unwrap();
+                bps(&photo, &shot).unwrap();
+            }
         }
     }
 
     #[test]
-    fn more_gain_smooths_larger_differences() {
-        let threshold = |gain| noise_words(&OWN, &LIVE, OWN.live, gain, 0)[anr::LUMA_THRESHOLDS[0] + 8];
+    fn more_noise_smooths_larger_differences() {
+        let tuning = Tuning::parse(TUNING).unwrap();
+        let own = Own::of(&tuning).unwrap();
+        let words = |gain| noise_words(&own, &LIVE, own.processor.live, gain, 0);
+        let threshold = |gain| words(gain)[anr::LUMA_THRESHOLDS[0] + 8];
         assert!(threshold(1.0) < threshold(8.0) && threshold(8.0) < threshold(64.0));
+        let corners = &words(8.0)[anr::LENS_THRESHOLDS..][..17];
+        assert_eq!(corners[0], 128.0);
+        assert!(corners.is_sorted() && corners[16] > 2.0 * corners[0]);
+    }
+
+    #[test]
+    fn noise_matches_the_curves() {
+        let tuning = Tuning::parse(TUNING).unwrap();
+        let own = Own::of(&tuning).unwrap();
+        for shown in [0.0, 0.01, 0.3, 0.9, 1.0] {
+            assert!((own.shown(own.light(shown)) - shown).abs() < 1e-4, "{shown}");
+        }
+        // In the dark only brighter pixels are left of the noise.
+        assert!((own.noise(64.0, 0.0) - 127.5 * own.shown((0.3 + 0.07 * 64.0) / 959.0)).abs() < 1e-6);
     }
 }
