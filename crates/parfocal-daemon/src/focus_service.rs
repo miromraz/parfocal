@@ -98,6 +98,9 @@ impl FocusService {
         if size.is_some_and(|size| if whole { size > LARGEST_PHASE_FILE } else { size != PHASE_FILE }) {
             return Err(unknown("file for phase images"));
         }
+        if range.0 > range.1 || !whole && !(range.0..=range.1).contains(&start.1) {
+            return Err(unknown("lens start"));
+        }
         let place = (fields.long(8) as i32).clamp(range.0, range.1);
         let start = if whole { (place, place) } else { start };
         Ok(Self {
@@ -251,8 +254,10 @@ impl FocusService {
             position
         } else {
             let (from, at) = self.known;
-            let share = f64::from(lens - at) / f64::from(code - at);
-            from + (f64::from(position - from) * share).round() as i32
+            let difference = |a: i32, b| a.checked_sub(b).map(f64::from).ok_or_else(|| unknown("lens position"));
+            let share = difference(lens, at)? / difference(code, at)?;
+            from.checked_add((difference(position, from)? * share).round() as i32)
+                .ok_or_else(|| unknown("lens position"))?
         };
         if !self.whole && fields.long(8) >= SETTLED {
             self.nearness.update(&Sharpness {
@@ -643,6 +648,32 @@ pub(crate) mod tests {
                 return got;
             }
             assert!(begin.elapsed() < Duration::from_secs(5), "no answer");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn a_profile_cannot_start_beyond_the_lens_stop() {
+        let (path, server) = serve("bad-start", |mut client| {
+            client.write_all(&[&b"A3H3"[..], &[0; 92]].concat()).unwrap();
+        });
+        assert!(FocusService::connect(&path, (187, 759), (365, 900)).is_err());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn invalid_lens_coordinates_fail_the_request() {
+        let (path, server) = serve("bad-focus", |mut client| {
+            client.write_all(&[&b"A3H3"[..], &[0; 92]].concat()).unwrap();
+            client.read_exact(&mut [0; 64 + CONTRAST_SIZE]).unwrap();
+            client.write_all(&answer(1, 50, i32::MIN as u32, 1)).unwrap();
+        });
+        let mut service = FocusService::connect(&path, (187, 759), (365, 251)).unwrap();
+        service.submit(&shot(), &statistics(77), None).unwrap();
+        server.join().unwrap();
+        let begin = Instant::now();
+        while let Ok(movement) = service.receive() {
+            assert!(movement.is_none() && begin.elapsed() < Duration::from_secs(5));
             thread::sleep(Duration::from_millis(1));
         }
     }
