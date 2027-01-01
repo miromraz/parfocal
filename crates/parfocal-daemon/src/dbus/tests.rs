@@ -27,15 +27,16 @@ pub(super) fn description() -> CameraDescription {
     }
 }
 
-fn register(daemon: &mut Daemon<SoftIspCamera>, id: &str) {
+fn register(daemon: &mut Daemon<Worker>, id: &str) {
     use parfocal_discovery::{Camera, MediaGraph};
     use parfocal_v4l2::{DeviceInfo, RawTopology};
 
     let info = DeviceInfo { driver: "test".into(), model: String::new(), bus_info: String::new(), media_version: 0 };
     let graph = MediaGraph::build(&Roots::default(), (1, 3), info, RawTopology::default().parse().unwrap()).unwrap();
     let camera = Camera { id: id.into(), sensor: 1, csiphy: None, lens: None, flash: None };
-    let stream = SoftIspCamera::new(crate::SharedDevice::new("unused".into()), Arc::new(graph), camera, None, (0, 0));
-    daemon.register(id.into(), vec![], stream).unwrap();
+    let stream =
+        crate::SoftIspCamera::new(crate::SharedDevice::new("unused".into()), Arc::new(graph), camera, None, (0, 0));
+    daemon.register(id.into(), vec![], Worker::new(stream).unwrap()).unwrap();
 }
 
 struct PrivateBus(Child);

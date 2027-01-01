@@ -4,6 +4,10 @@ use std::{collections::HashMap, io};
 
 pub trait CameraStream {
     fn start(&mut self, mode: Mode) -> io::Result<()>;
+    /// Clients that see a MemFd rely on the producer to synchronise the CPU caches.
+    fn start_mapped(&mut self, mode: Mode) -> io::Result<()> {
+        self.start(mode)
+    }
     fn buffers(&self) -> &[DmaBuf];
     fn release(&mut self, buffer: u32) -> io::Result<()>;
     fn control(&mut self, controls: Controls, focus: bool);
@@ -87,7 +91,8 @@ impl<C: CameraStream> Daemon<C> {
                 }
                 let c = self.cameras.get_mut(camera).unwrap();
                 if c.users == 0 {
-                    if let Err(e) = c.stream.start(mode) {
+                    let start = if buffers.mapped { c.stream.start_mapped(mode) } else { c.stream.start(mode) };
+                    if let Err(e) = start {
                         c.stream.stop();
                         return Err(e);
                     }
@@ -140,7 +145,7 @@ mod tests {
     use parfocal_v4l2::{FourCc, PixelFormat};
 
     #[cfg(feature = "dbus")]
-    impl Daemon<crate::SoftIspCamera> {
+    impl Daemon<crate::Worker> {
         pub(crate) fn simulate_restart(&mut self, id: &str) {
             self.cameras.get_mut(id).unwrap().users = 1;
         }

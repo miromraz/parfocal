@@ -36,6 +36,16 @@ struct Slot {
     busy: *mut u32,
 }
 
+impl Slot {
+    fn holders(&self) -> u32 {
+        if self.busy.is_null() {
+            return 0;
+        }
+        // SAFETY: add_buffer found the aligned shared count, remove_buffer clears it.
+        unsafe { AtomicU32::from_ptr(self.busy) }.load(Ordering::Acquire)
+    }
+}
+
 pub(super) struct Pool {
     choice: Choice,
     slots: Vec<Slot>,
@@ -69,6 +79,10 @@ impl Pool {
     }
 
     pub fn add(&mut self, raw: *mut pw_buffer) -> io::Result<()> {
+        // use_buffers can replace Busy without a Format change. Old readers still have the memory.
+        if self.slots.iter().any(|s| s.raw.is_null() && s.sent.is_some()) {
+            return Err(io::Error::other("PipeWire replaced buffers still in use"));
+        }
         let slot = self.slots.iter_mut().find(|s| s.raw.is_null()).ok_or_else(invalid)?;
         let f = self.choice.mode.format;
         // SAFETY: add_buffer supplies a live pw_buffer and writable SPA descriptors
@@ -144,14 +158,10 @@ impl Pool {
         // before a reader even increments Busy. Cross the next cycle, then
         // require the producer's own reference to be the only remaining one.
         for (i, slot) in self.slots.iter_mut().enumerate() {
-            if slot.dequeued && slot.sent.is_some_and(|cycle| self.cycle - cycle >= 2) {
-                // SAFETY: add_buffer found this aligned SPA_META_Busy counter.
-                // remove_buffer clears dequeued. PipeWire updates it atomically.
-                if unsafe { AtomicU32::from_ptr(slot.busy) }.load(Ordering::Acquire) == 1 {
-                    slot.sent = None;
-                    self.returned = true;
-                    release(i as u32)?;
-                }
+            if slot.dequeued && slot.sent.is_some_and(|cycle| self.cycle - cycle >= 2) && slot.holders() == 1 {
+                slot.sent = None;
+                self.returned = true;
+                release(i as u32)?;
             }
         }
         if self.slots.iter().all(|slot| slot.sent.is_some()) {
@@ -161,14 +171,8 @@ impl Pool {
                 return Err(io::Error::new(io::ErrorKind::TimedOut, "all camera buffers pinned"));
             }
             if !self.suspending && since.elapsed() > patience {
-                // SAFETY: as above
-                let busy = |slot: &Slot| {
-                    unsafe { slot.busy.as_mut() }.map(|n| unsafe { AtomicU32::from_ptr(n) }.load(Ordering::Acquire))
-                };
-                let slots = self
-                    .slots
-                    .iter()
-                    .map(|s| format!("{}/{}", s.sent.map_or(0, |n| self.cycle - n), busy(s).unwrap_or(0)));
+                let slots =
+                    self.slots.iter().map(|s| format!("{}/{}", s.sent.map_or(0, |n| self.cycle - n), s.holders()));
                 eprintln!(
                     "parfocald: node {}: taking back all buffers, age/holders {}",
                     stream.node_id(),
@@ -205,12 +209,6 @@ impl Pool {
         let now = unsafe { pipewire::sys::pw_stream_get_nsec(stream.as_raw_ptr()) } as i64;
         if now.saturating_sub(pts) >= SUSPEND_AFTER.as_nanos() as i64 {
             return Ok(false);
-        }
-        if !self.choice.dma {
-            // A client that takes this for ordinary memory does not get the caches ready. It fails for memory
-            // that is ordinary.
-            // SAFETY: the picture is finished, and the client does not have it yet.
-            let _ = unsafe { slot.memory.map() };
         }
         // SAFETY: exclusive dequeue from this stream. The metadata array is valid
         // until queue_buffer. Check each payload size before writing it.
@@ -310,5 +308,45 @@ pub(super) fn stream_error(stream: &Stream) {
     // safe wrapper requires a mutable Stream, unavailable through StreamRc.
     unsafe {
         pipewire::sys::pw_stream_set_error(stream.as_raw_ptr(), -libc::EIO, c"Camera stream failed".as_ptr());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replacing_buffers_without_format_retires_sent_memory() {
+        let mode = crate::output_modes(&[(128, 64)])[1];
+        let file = std::fs::File::open("/proc/self/exe").unwrap();
+        let memory = DmaBuf::from_fd(file.into()).unwrap();
+        let buffers = (0..3).map(|_| memory.try_clone().unwrap()).collect();
+        let mut pool = Pool::new(Choice { mode, dma: false }, buffers).unwrap();
+        // SAFETY: initialise the fields that add_buffer uses below.
+        let (mut raw, mut spa, mut busy, mut meta, mut data, mut chunk): (
+            pw_buffer,
+            spa_buffer,
+            spa_meta_busy,
+            spa_meta,
+            spa_data,
+            spa_chunk,
+        ) = unsafe { std::mem::zeroed() };
+        raw.buffer = &mut spa;
+        spa.n_datas = 1;
+        spa.datas = &mut data;
+        data.chunk = &mut chunk;
+        spa.n_metas = 1;
+        spa.metas = &mut meta;
+        meta.type_ = SPA_META_Busy;
+        meta.size = size_of::<spa_meta_busy>() as u32;
+        meta.data = ptr::from_mut(&mut busy).cast();
+        pool.add(&mut raw).unwrap();
+        let count = unsafe { AtomicU32::from_ptr(ptr::addr_of_mut!(busy.count)) };
+        count.store(2, Ordering::Release);
+        assert_eq!(pool.slots[0].holders(), 2);
+        pool.slots[0].sent = Some(1);
+        pool.remove(&mut raw);
+        assert_eq!(pool.slots[0].holders(), 0);
+        assert!(pool.add(&mut raw).is_err());
     }
 }

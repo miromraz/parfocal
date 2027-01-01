@@ -7,8 +7,8 @@ mod tests;
 mod torch;
 
 use crate::{
-    CameraDescription, Daemon, Flash, FrameReply, Order, Part, Picture, PipeWireFrontend, RawReply, Reply,
-    SoftIspCamera, Status,
+    CameraDescription, Daemon, Flash, FrameReply, Order, Part, Picture, PipeWireFrontend, RawReply, Reply, Status,
+    Worker,
 };
 use camera::Camera;
 use parfocal_3a::Manual;
@@ -219,7 +219,7 @@ impl Bus {
         self.wake.as_fd()
     }
 
-    fn apply(&mut self, daemon: &mut Daemon<SoftIspCamera>) -> bool {
+    fn apply(&mut self, daemon: &mut Daemon<Worker>) -> bool {
         for _ in 0..CAPACITY {
             if self.wake.recv(&mut [0]).is_err() {
                 break;
@@ -233,47 +233,53 @@ impl Bus {
                 }
                 Command::Focus(id, n) if daemon.incarnation(&id) == Some(n) => {
                     if let Some(camera) = daemon.active(&id) {
-                        camera.trigger_focus();
+                        camera.apply(|c| c.trigger_focus());
                     }
                 }
                 Command::Show(id, n, part) if daemon.incarnation(&id) == Some(n) => {
-                    daemon.camera(&id).unwrap().show(part);
+                    daemon.camera(&id).unwrap().apply(move |c| c.show(part));
                 }
                 Command::FocusOn(id, n, part) if daemon.incarnation(&id) == Some(n) => {
-                    daemon.camera(&id).unwrap().focus_on(part);
+                    daemon.camera(&id).unwrap().apply(move |c| c.focus_on(part));
                 }
                 Command::MeterOn(id, n, part) if daemon.incarnation(&id) == Some(n) => {
-                    daemon.camera(&id).unwrap().meter_on(part);
+                    daemon.camera(&id).unwrap().apply(move |c| c.meter_on(part));
                 }
                 Command::Prepare(id, n, mode, lending) if daemon.incarnation(&id) == Some(n) => {
-                    if let Err(e) = daemon.camera(&id).unwrap().prepare_photos(mode, lending) {
-                        eprintln!("{id}: {e}");
-                    }
+                    daemon.camera(&id).unwrap().apply(move |c| {
+                        if let Err(e) = c.prepare_photos(mode, lending) {
+                            eprintln!("{id}: {e}");
+                        }
+                    });
                 }
                 Command::PrepareVideo(id, n, hdr) if daemon.incarnation(&id) == Some(n) => {
-                    if let Err(e) = daemon.camera(&id).unwrap().prepare_video(hdr) {
-                        eprintln!("{id}: {e}");
-                    }
+                    daemon.camera(&id).unwrap().apply(move |c| {
+                        if let Err(e) = c.prepare_video(hdr) {
+                            eprintln!("{id}: {e}");
+                        }
+                    });
                 }
                 Command::Raws(id, n, count, reply) if daemon.incarnation(&id) == Some(n) => {
-                    daemon.camera(&id).unwrap().lend_raws(count, reply);
+                    daemon.camera(&id).unwrap().apply(move |c| c.lend_raws(count, reply));
                 }
                 Command::Expose(id, n, frames) if daemon.incarnation(&id) == Some(n) => {
-                    if let Err(e) = daemon.camera(&id).unwrap().expose_raws(&frames) {
-                        eprintln!("{id}: {e}");
-                    }
+                    daemon.camera(&id).unwrap().apply(move |c| {
+                        if let Err(e) = c.expose_raws(&frames) {
+                            eprintln!("{id}: {e}");
+                        }
+                    });
                 }
                 Command::LeaveTones(id, n, to) if daemon.incarnation(&id) == Some(n) => {
-                    daemon.camera(&id).unwrap().leave_tones(to);
+                    daemon.camera(&id).unwrap().apply(move |c| c.leave_tones(to));
                 }
                 Command::Photo(id, n, order, flash, reply) if daemon.incarnation(&id) == Some(n) => {
-                    daemon.camera(&id).unwrap().take_photo(order, flash, reply);
+                    daemon.camera(&id).unwrap().apply(move |c| c.take_photo(order, flash, reply));
                 }
                 Command::Raw(id, n, reply) if daemon.incarnation(&id) == Some(n) => {
-                    daemon.camera(&id).unwrap().take_raw(reply);
+                    daemon.camera(&id).unwrap().apply(move |c| c.take_raw(reply));
                 }
                 Command::Pictures(id, n, reply) if daemon.incarnation(&id) == Some(n) => {
-                    drop(reply.try_send(daemon.camera(&id).unwrap().pictures()));
+                    daemon.camera(&id).unwrap().apply(move |c| drop(reply.try_send(c.pictures())));
                 }
                 Command::Prefer(id, n, revision) => {
                     self.revision = revision;
@@ -304,7 +310,7 @@ impl Bus {
         previous != self.preferred
     }
 
-    pub fn dispatch(&mut self, daemon: &mut Daemon<SoftIspCamera>, frontend: &PipeWireFrontend) {
+    pub fn dispatch(&mut self, daemon: &mut Daemon<Worker>, frontend: &PipeWireFrontend) {
         let changed = self.apply(daemon);
         if !changed && self.preferred.is_none() {
             return;
@@ -342,7 +348,7 @@ impl Bus {
     /// Never wait for the bus. If the previous sample is still queued, retry next poll.
     pub fn publish<'a>(
         &mut self,
-        daemon: &mut Daemon<SoftIspCamera>,
+        daemon: &mut Daemon<Worker>,
         cameras: impl Iterator<Item = &'a CameraDescription> + Clone,
     ) {
         let now = Instant::now();

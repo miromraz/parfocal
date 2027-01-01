@@ -2,7 +2,7 @@
 //! mainline yet.
 
 use crate::{
-    ipe::{converter, existing, unpadded, SIMPLE},
+    ipe::{converter, existing, give_output, unpadded, SIMPLE},
     stock::{bps::bps, still::still, Picture, Shot, Tree},
     titan170::shot,
     Error, IspSettings, Result,
@@ -83,7 +83,7 @@ impl Photo {
     }
 
     pub fn give(&mut self, output: u32) -> Result<()> {
-        self.free.push_back(output);
+        give_output(&mut self.free, self.outputs.len(), None, output)?;
         self.develop()
     }
 

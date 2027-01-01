@@ -19,19 +19,21 @@ use parfocal_pipeline::{
 use parfocal_softisp::{output_format, Demosaic, IspParams, SoftIsp, VulkanIsp, ARGB8888, NV12, YUYV};
 use parfocal_v4l2::{DmaBuf, Frame, PixelFormat, Rect};
 use std::{
-    cell::RefCell,
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     fs,
     io::{self, Read, Write},
     mem,
-    os::{fd::BorrowedFd, unix::net::UnixStream},
+    os::{
+        fd::BorrowedFd,
+        unix::{fs::OpenOptionsExt, net::UnixStream},
+    },
     path::{Path, PathBuf},
-    rc::Rc,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Weak,
+        mpsc::{self, Receiver, TryRecvError},
+        Arc, Mutex, Weak,
     },
-    thread::{self, JoinHandle},
+    thread,
     time::{Duration, Instant},
 };
 
@@ -66,7 +68,9 @@ const PREVIEW_COLUMNS: u32 = 2048;
 const UHD_COLUMNS: u32 = 3264;
 /// The ISP cannot measure less than this.
 const METER: (u32, u32) = (32, 32);
-const STALLED: Duration = Duration::from_secs(2);
+// Main on the Galaxy A52 can need two seconds, even after waiting for a previous close.
+const STARTUP: Duration = Duration::from_secs(8);
+pub(crate) const STALLED: Duration = Duration::from_secs(2);
 /// The GPU needs a tenth of this for the largest picture.
 const GPU_STUCK: Duration = Duration::from_secs(1);
 const PROCESSING: usize = 2;
@@ -88,22 +92,37 @@ const CLOSING: Duration = Duration::from_millis(2500);
 
 pub struct SharedDevice {
     path: PathBuf,
-    open: RefCell<Weak<CaptureDevice>>,
+    open: Mutex<Weak<CaptureDevice>>,
+    owners: Mutex<HashMap<u32, Weak<AtomicBool>>>,
     /// The last viewfinder's session, for a photo that follows. Services take one client at a time.
-    kept: RefCell<Kept>,
+    kept: Mutex<Kept>,
 }
 
 impl SharedDevice {
-    pub fn new(path: PathBuf) -> Rc<Self> {
-        Rc::new(Self { path, open: RefCell::default(), kept: RefCell::default() })
+    pub fn new(path: PathBuf) -> Arc<Self> {
+        Arc::new(Self { path, open: Mutex::default(), owners: Mutex::default(), kept: Mutex::default() })
+    }
+
+    fn reserve(&self, sensor: u32, owner: &Arc<AtomicBool>) -> bool {
+        let mut owners = self.owners.lock().unwrap();
+        if owners.get(&sensor).is_some_and(|o| o.strong_count() > 0) {
+            return false;
+        }
+        owners.insert(sensor, Arc::downgrade(owner));
+        true
+    }
+
+    pub fn busy(&self) -> bool {
+        self.owners.lock().unwrap().values().any(|o| o.strong_count() > 0)
     }
 
     fn get(&self) -> io::Result<Arc<CaptureDevice>> {
-        if let Some(device) = self.open.borrow().upgrade() {
+        let mut open = self.open.lock().unwrap();
+        if let Some(device) = open.upgrade() {
             return Ok(device);
         }
         let device = CaptureDevice::open(&self.path).map_err(io::Error::other)?;
-        *self.open.borrow_mut() = Arc::downgrade(&device);
+        *open = Arc::downgrade(&device);
         Ok(device)
     }
 }
@@ -123,14 +142,43 @@ pub struct StockTuning {
     all_pixels: Option<Arc<[u8]>>,
 }
 
+fn read_tree(path: &Path) -> io::Result<Arc<[u8]>> {
+    const LIMIT: u64 = 4 * 1024 * 1024;
+    let file = fs::File::options().read(true).custom_flags(libc::O_NONBLOCK).open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() > LIMIT {
+        return Err(io::Error::other("expected a regular file of at most 4 MiB"));
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(LIMIT + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > LIMIT {
+        return Err(io::Error::other("tuning exceeds 4 MiB"));
+    }
+    parfocal_pipeline::check_stock_tuning(&bytes).map_err(io::Error::other)?;
+    Ok(bytes.into())
+}
+
 impl StockTuning {
     /// Files beside our tuning: `NAME.tree`, `NAME-video.tree` for recordings, `NAME-video4k.tree`,
     /// `NAME-video60.tree`, `NAME-slow.tree` for slow motion, `NAME-videohdr.tree` for merged
     /// exposures, `NAME-supersteady.tree`, `NAME-photo.tree`, `NAME-photo-merged.tree` for photos of
     /// several frames, and `NAME-photo-full.tree` for those with all pixels of the sensor.
     pub fn beside(tuning: &Path) -> Self {
+        Self::scan(tuning, |message| eprintln!("{message}"))
+    }
+
+    pub fn scan(tuning: &Path, mut warn: impl FnMut(String)) -> Self {
         let name = tuning.file_stem().unwrap_or_default().to_string_lossy();
-        let read = |what: &str| fs::read(tuning.with_file_name(format!("{name}{what}.tree"))).ok().map(Arc::from);
+        let mut read = |what: &str| {
+            let path = tuning.with_file_name(format!("{name}{what}.tree"));
+            read_tree(&path)
+                .inspect_err(|e| {
+                    if e.kind() != io::ErrorKind::NotFound {
+                        warn(format!("{}: {e}", path.display()));
+                    }
+                })
+                .ok()
+        };
         Self {
             pictures: read(""),
             video: read("-video"),
@@ -206,7 +254,7 @@ struct Chosen {
 }
 
 pub struct SoftIspCamera {
-    device: Rc<SharedDevice>,
+    device: Arc<SharedDevice>,
     graph: Arc<MediaGraph>,
     camera: Camera,
     tuning: Option<Tuning>,
@@ -236,8 +284,6 @@ pub struct SoftIspCamera {
     /// while it negotiates, and an app does it between two pictures.
     expires: Option<Instant>,
     running: Option<Running>,
-    /// Waits for a start that was cancelled, and closes the hardware after it.
-    leaving: Option<JoinHandle<()>>,
 }
 
 /// The types are parameters so that tests can make each part fail.
@@ -246,7 +292,8 @@ struct Running<C = CaptureBackend, I = VulkanIsp> {
     /// `None` while `worker` has them.
     parts: Option<Parts<C, I>>,
     /// Starts capture. That takes two seconds for sensors with a long register list.
-    worker: Option<JoinHandle<io::Result<Parts<C, I>>>>,
+    worker: Option<Receiver<io::Result<Parts<C, I>>>>,
+    start_by: Instant,
     cancelled: Arc<AtomicBool>,
     outputs: Arc<[DmaBuf]>,
     free: VecDeque<u32>,
@@ -320,7 +367,7 @@ impl SoftIspCamera {
     }
 
     pub fn new(
-        device: Rc<SharedDevice>,
+        device: Arc<SharedDevice>,
         graph: Arc<MediaGraph>,
         camera: Camera,
         tuning: Option<Tuning>,
@@ -354,7 +401,6 @@ impl SoftIspCamera {
             painter: None,
             expires: None,
             running: None,
-            leaving: None,
         }
     }
 
@@ -621,8 +667,21 @@ impl SoftIspCamera {
     /// After an error the stream has to be stopped.
     pub fn process(&mut self) -> io::Result<Vec<Finished>> {
         let Some(r) = &mut self.running else { return Ok(vec![]) };
-        if let Some(worker) = r.worker.take_if(|w| w.is_finished()) {
-            r.parts = Some(join(worker)?);
+        if r.parts.is_none() {
+            if Instant::now() >= r.start_by {
+                r.cancelled.store(true, Ordering::Relaxed);
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "camera startup timed out"));
+            }
+            let Some(worker) = &r.worker else {
+                self.try_start()?;
+                return Ok(vec![]);
+            };
+            r.parts = Some(match worker.try_recv() {
+                Ok(parts) => parts?,
+                Err(TryRecvError::Empty) => return Ok(vec![]),
+                Err(TryRecvError::Disconnected) => return Err(io::Error::other("starting the camera panicked")),
+            });
+            r.worker = None;
             r.last_frame = Instant::now();
             self.halves = r.parts.as_ref().is_some_and(|p| p.started.control.shares());
             self.aim()?;
@@ -704,7 +763,7 @@ impl SoftIspCamera {
         }
         if let Some(Parts { isp, mut capture, started, session }) = r.parts.take() {
             if let Some(session) = session.filter(|_| photo.is_some()) {
-                *self.device.kept.borrow_mut() = session.keep();
+                *self.device.kept.lock().unwrap() = session.keep();
             }
             self.reached = Some((started.control.reached(), started.line_ns));
             r.first_sequence = r.next_sequence;
@@ -712,7 +771,10 @@ impl SoftIspCamera {
             r.used = None;
             let job = self.job(r.mode, r.cancelled.clone(), r.outputs.clone());
             (r.raws, r.hdr) = (job.raws, job.plain.is_some());
-            r.worker = Some(thread::Builder::new().name("parfocal-start".into()).spawn(move || {
+            let exposure =
+                if photo.is_some() { STALLED + 2 * Duration::from_micros(PHOTO_US.into()) } else { Duration::ZERO };
+            r.start_by = Instant::now() + STARTUP + exposure;
+            r.worker = Some(start_worker(r.cancelled.clone(), move || {
                 capture.teardown().map_err(io::Error::other)?;
                 if let Some(photo) = photo {
                     photo.take(&job, &mut capture);
@@ -744,6 +806,26 @@ impl SoftIspCamera {
         isp.set_crop(Some(aim.0))
     }
 
+    fn try_start(&mut self) -> io::Result<()> {
+        let Some(r) = &self.running else { return Ok(()) };
+        if !self.device.reserve(self.camera.sensor, &r.cancelled) {
+            return Ok(());
+        }
+        let job = self.job(r.mode, r.cancelled.clone(), r.outputs.clone());
+        let (device, generic) = (self.device.clone(), self.generic);
+        let worker = start_worker(r.cancelled.clone(), move || {
+            job.check()?;
+            let device = device.get()?;
+            job.check()?;
+            let backend = if generic { CaptureBackend::generic(device) } else { CaptureBackend::new(device) };
+            let mut isp = VulkanIsp::new()?;
+            isp.import_output(&job.outputs, job.mode.format)?;
+            job.run(isp, backend)
+        })?;
+        self.running.as_mut().unwrap().worker = Some(worker);
+        Ok(())
+    }
+
     fn job(&self, mode: Mode, cancelled: Arc<AtomicBool>, outputs: Arc<[DmaBuf]>) -> Job {
         let (hardware, stock) = self.stock.plan(mode);
         let plain = (stock, services_for(&self.services, mode, false));
@@ -767,7 +849,7 @@ impl SoftIspCamera {
             services,
             plain,
             mains_hz: self.mains_hz,
-            kept: self.device.kept.borrow().clone(),
+            kept: self.device.kept.lock().unwrap().clone(),
             cancelled,
             outputs,
         }
@@ -809,8 +891,17 @@ fn merge(user: Manual, app: Controls, halves: bool) -> Manual {
     }
 }
 
-fn join<T>(worker: JoinHandle<io::Result<T>>) -> io::Result<T> {
-    worker.join().unwrap_or_else(|_| Err(io::Error::other("starting the camera panicked")))
+fn start_worker<T: Send + 'static>(
+    owner: Arc<AtomicBool>,
+    start: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> io::Result<Receiver<io::Result<T>>> {
+    // A cancelled start drops its hardware here, even if it finished just before Stop.
+    let (send, receive) = mpsc::sync_channel(0);
+    thread::Builder::new().name("parfocal-start".into()).spawn(move || {
+        drop(send.send(start()));
+        drop(owner);
+    })?;
+    Ok(receive)
 }
 
 type Guides = (Option<Arc<[u8]>>, Vec<ControlService>);
@@ -1628,36 +1719,26 @@ fn requeue(capture: &mut impl PipelineBackend, frame: &Frame) -> io::Result<()> 
     Ok(())
 }
 
-impl CameraStream for SoftIspCamera {
-    fn start(&mut self, mode: Mode) -> io::Result<()> {
+impl SoftIspCamera {
+    pub(crate) fn start_with(&mut self, mode: Mode, outputs: Arc<[DmaBuf]>) -> io::Result<()> {
         self.stop();
         if self.stopped.is_some_and(|at| at.elapsed() > SAME_APP) {
             let automatic = self.reached.filter(|_| !self.manual_exposure);
             self.reached = automatic.map(|(r, line_ns)| (r.exposure.into(), line_ns));
         }
         self.forget();
-        let mut isp = VulkanIsp::new()?;
-        // From the heap and not from the GPU, whose memory has no CPU cache: recorders copy every picture.
-        let output = |_| DmaBuf::allocate(mode.format.size as usize).map_err(io::Error::other);
-        let outputs: Arc<[DmaBuf]> = (0..pool(mode)).map(output).collect::<io::Result<_>>()?;
-        isp.import_output(&outputs, mode.format)?;
-        let cancelled = Arc::<AtomicBool>::default();
-        let device = self.device.get()?;
-        let backend = if self.generic { CaptureBackend::generic(device) } else { CaptureBackend::new(device) };
-        let job = self.job(mode, cancelled.clone(), outputs.clone());
-        let (raws, hdr) = (job.raws, job.plain.is_some());
-        let leaving = self.leaving.take();
-        let worker = thread::Builder::new().name("parfocal-start".into()).spawn(move || {
-            if let Some(previous) = leaving {
-                let _ = previous.join();
-            }
-            job.run(isp, backend)
-        })?;
+        self.starting(mode, outputs);
+        self.try_start()
+    }
+
+    fn starting(&mut self, mode: Mode, outputs: Arc<[DmaBuf]>) {
+        let (raws, hdr) = (self.raws(mode), self.merges(mode));
         self.running = Some(Running {
             mode,
             parts: None,
-            worker: Some(worker),
-            cancelled,
+            worker: None,
+            start_by: Instant::now() + STARTUP,
+            cancelled: Arc::default(),
             free: (0..outputs.len() as u32).collect(),
             lent: HashSet::new(),
             outputs,
@@ -1682,7 +1763,18 @@ impl CameraStream for SoftIspCamera {
             first_sequence: 0,
             next_sequence: 0,
         });
-        Ok(())
+    }
+}
+
+pub(crate) fn allocate(mode: Mode) -> io::Result<Arc<[DmaBuf]>> {
+    // From the heap and not from the GPU, whose memory has no CPU cache: recorders copy every picture.
+    let output = |_| DmaBuf::allocate(mode.format.size as usize).map_err(io::Error::other);
+    (0..pool(mode)).map(output).collect()
+}
+
+impl CameraStream for SoftIspCamera {
+    fn start(&mut self, mode: Mode) -> io::Result<()> {
+        self.start_with(mode, allocate(mode)?)
     }
 
     fn buffers(&self) -> &[DmaBuf] {
@@ -1691,11 +1783,9 @@ impl CameraStream for SoftIspCamera {
 
     fn release(&mut self, buffer: u32) -> io::Result<()> {
         let Some(r) = &mut self.running else { return Ok(()) };
-        let known = (buffer as usize) < r.outputs.len() && !r.processing.iter().any(|p| p.output == buffer);
-        if !known || r.free.contains(&buffer) {
+        if buffer as usize >= r.outputs.len() || !r.lent.remove(&buffer) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "a client returned a buffer it does not have"));
         }
-        r.lent.remove(&buffer);
         r.free.push_back(buffer);
         Ok(())
     }
@@ -1718,14 +1808,11 @@ impl CameraStream for SoftIspCamera {
         let used = self.wanted();
         self.manual_exposure = used.exposure_us.is_some() || used.gain.is_some();
         r.cancelled.store(true, Ordering::Relaxed);
-        if let Some(worker) = r.worker.take() {
-            // The driver can take two seconds to return.
-            let wait = move || drop(worker.join());
-            self.leaving = thread::Builder::new().name("parfocal-stop".into()).spawn(wait).ok();
+        if r.parts.is_none() {
             return;
         }
         if let Some(session) = r.parts.as_mut().and_then(|p| p.session.take()) {
-            *self.device.kept.borrow_mut() = session.keep();
+            *self.device.kept.lock().unwrap() = session.keep();
         }
         let drained = r.drain();
         let (reached, stopped) = r.close();
@@ -1739,15 +1826,11 @@ impl CameraStream for SoftIspCamera {
 impl Drop for SoftIspCamera {
     fn drop(&mut self) {
         self.stop();
-        // Otherwise the media device stays busy, and at exit its links stay changed.
-        if let Some(leaving) = self.leaving.take() {
-            let _ = leaving.join();
-        }
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::service::{
         tests::{greeting, reply, serve},
@@ -1757,7 +1840,90 @@ mod tests {
     use parfocal_discovery::FocusSocket;
     use parfocal_pipeline::{ControlTiming, PhaseFrame, RawStatistics, FOCUS_BLOCK};
     use parfocal_v4l2::BayerOrder;
-    use std::sync::{mpsc, Mutex};
+
+    pub(crate) fn camera() -> SoftIspCamera {
+        use parfocal_discovery::Roots;
+        use parfocal_v4l2::{DeviceInfo, RawTopology};
+
+        let info =
+            DeviceInfo { driver: "test".into(), model: String::new(), bus_info: String::new(), media_version: 0 };
+        let graph =
+            MediaGraph::build(&Roots::default(), (1, 3), info, RawTopology::default().parse().unwrap()).unwrap();
+        let camera = Camera { id: "test".into(), sensor: 1, csiphy: None, lens: None, flash: None };
+        SoftIspCamera::new(SharedDevice::new("unused".into()), Arc::new(graph), camera, None, (1280, 720))
+    }
+
+    fn blocked_start(camera: &mut SoftIspCamera) -> mpsc::Sender<()> {
+        let (hold, wait) = mpsc::channel::<()>();
+        camera.starting(output_modes(&[(1280, 720)])[0], [].into());
+        let r = camera.running.as_mut().unwrap();
+        assert!(camera.device.reserve(1, &r.cancelled));
+        r.worker = Some(
+            start_worker(r.cancelled.clone(), move || {
+                let _ = wait.recv_timeout(Duration::from_secs(2));
+                Err(io::ErrorKind::Interrupted.into())
+            })
+            .unwrap(),
+        );
+        hold
+    }
+
+    #[test]
+    fn a_stuck_start_has_its_own_deadline() {
+        let mut camera = camera();
+        let _hold = blocked_start(&mut camera);
+        let r = camera.running.as_mut().unwrap();
+        r.last_frame -= STALLED;
+        r.start_by -= STALLED;
+        assert!(camera.process().unwrap().is_empty());
+        camera.running.as_mut().unwrap().start_by -= STARTUP;
+        assert_eq!(camera.process().unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(camera.running.as_ref().unwrap().cancelled.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn dropping_a_camera_during_start_does_not_wait_for_the_driver() {
+        let mut camera = camera();
+        let hold = blocked_start(&mut camera);
+        let device = camera.device.clone();
+        let begin = Instant::now();
+        camera.stop();
+        camera.starting(output_modes(&[(1280, 720)])[0], [].into());
+        assert!(camera.process().unwrap().is_empty());
+        assert!(camera.running.as_ref().unwrap().worker.is_none());
+        drop(camera);
+        assert!(begin.elapsed() < Duration::from_millis(500));
+        assert!(!device.reserve(1, &Arc::default()));
+        assert!(device.reserve(2, &Arc::default()));
+        drop(hold);
+        while !device.reserve(1, &Arc::default()) {
+            assert!(begin.elapsed() < Duration::from_secs(1));
+            thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn damaged_stock_tuning_does_not_enable_a_mode() {
+        let dir = std::env::temp_dir().join(format!("parfocal-{}-stock", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("test.toml");
+        fs::write(dir.join("test.tree"), b"d\0\0\0\0").unwrap();
+        fs::write(dir.join("test-videohdr.tree"), b"d\x01").unwrap();
+        fs::write(dir.join("test-video60.tree"), b"n").unwrap();
+        fs::write(dir.join("test-video4k.tree"), b"d\0\0\0\0trailing").unwrap();
+        fs::File::create(dir.join("test-photo.tree")).unwrap().set_len(4 * 1024 * 1024 + 1).unwrap();
+        fs::create_dir(dir.join("test-video.tree")).unwrap();
+        let mut warnings = Vec::new();
+        let stock = StockTuning::scan(&path, |warning| warnings.push(warning));
+        fs::remove_dir_all(dir).unwrap();
+        assert!(stock.pictures.is_some() && stock.slow.is_none());
+        assert!(stock.hdr.is_none() && stock.photos.is_none() && stock.video.is_none());
+        assert!(stock.fast.is_none() && stock.uhd.is_none());
+        assert_eq!(warnings.len(), 5);
+        for what in ["video", "video60", "video4k", "videohdr", "photo"] {
+            assert!(warnings.iter().any(|w| w.contains(&format!("test-{what}.tree: "))));
+        }
+    }
 
     #[test]
     fn offered_sizes_fit_the_sensor() {
@@ -2203,6 +2369,7 @@ mod tests {
                 },
             }),
             worker: None,
+            start_by: Instant::now() + STARTUP,
             cancelled: Arc::default(),
             outputs: [].into(),
             free: (0..OUTPUT_BUFFERS).collect(),
@@ -2437,6 +2604,20 @@ mod tests {
         let large = [(3840, 2176, 30), (4032, 2272, 30), (1920, 1088, 60), (1280, 736, 240)];
         assert!(large.iter().all(|&(w, h, fps)| count(w, h, fps) == MORE_BUFFERS));
         assert!([(4032, 3024, 15), (2016, 1136, 30)].iter().all(|&(w, h, fps)| count(w, h, fps) == OUTPUT_BUFFERS));
+    }
+
+    #[test]
+    fn a_direct_output_already_back_at_the_processor_cannot_be_returned_twice() {
+        let mut camera = camera();
+        let output = DmaBuf::from_fd(fs::File::open("/proc/self/exe").unwrap().into()).unwrap();
+        camera.starting(output_modes(&[(1280, 720)])[0], [output].into());
+        let r = camera.running.as_mut().unwrap();
+        r.free.clear();
+        r.lent.insert(0);
+        camera.release(0).unwrap();
+        camera.running.as_mut().unwrap().free.clear();
+        assert_eq!(camera.release(0).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert!(camera.running.as_ref().unwrap().free.is_empty());
     }
 
     #[test]

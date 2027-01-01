@@ -3,8 +3,8 @@
 
 use parfocal_3a::Tuning;
 use parfocal_daemon::{
-    flash, largest, output_modes, CameraDescription, Daemon, Finished, Frontend, PipeWireFrontend, SharedDevice,
-    SoftIspCamera, StockTuning,
+    flash, largest, output_modes, wait, CameraDescription, Daemon, Finished, Frontend, PipeWireFrontend, SharedDevice,
+    SoftIspCamera, StockTuning, Worker,
 };
 use parfocal_discovery::{BackendKind, Camera, Facing, MediaGraph, Monitor, Profiles, Roots};
 use parfocal_pipeline::{camss, generic};
@@ -73,7 +73,7 @@ const QUICK_LOOKS: u32 = 5;
 /// Nothing reports that a login made the devices accessible.
 const SLOW: Duration = Duration::from_secs(10);
 
-type Devices = HashMap<PathBuf, Rc<SharedDevice>>;
+type Devices = HashMap<PathBuf, Arc<SharedDevice>>;
 
 #[derive(Default)]
 struct Scan {
@@ -147,7 +147,7 @@ fn find_cameras(profiles: &Profiles, mains_hz: Option<u32>, devices: &mut Device
             let stock = resolved
                 .tuning
                 .filter(|_| processor)
-                .map_or_else(StockTuning::default, |t| StockTuning::beside(&t.path));
+                .map_or_else(StockTuning::default, |t| StockTuning::scan(&t.path, |m| scan.messages.push(m)));
             let modes =
                 [output_modes(&sizes), stock.output_modes(&sizes, &resolved.services, !camss::delivers_whole(&graph))]
                     .concat();
@@ -215,7 +215,7 @@ fn run(data: &std::path::Path, mains_hz: Option<u32>) -> Result<()> {
             return Err(io::Error::last_os_error().into());
         }
     }
-    let profiles = Profiles::load(data)?;
+    let profiles = Arc::new(Profiles::load(data)?);
     let board = Roots::default().board_compatible().unwrap_or_default();
     platform_led(&profiles, &board).iter().for_each(|led| flash::clear(led));
     // Listen before looking, so that no change is missed.
@@ -225,18 +225,30 @@ fn run(data: &std::path::Path, mains_hz: Option<u32>) -> Result<()> {
     let mut frontend = PipeWireFrontend::new(move |event| handler.borrow_mut().handle(event))?;
     #[cfg(feature = "dbus")]
     let mut bus = parfocal_daemon::dbus::Bus::start(&profiles);
-    let mut cameras = Cameras { mains_hz, ..Default::default() };
+    let mut cameras = Cameras::default();
     let (mut look, mut looks) = (Some(Instant::now()), 0);
+    let mut scan = None;
     while !STOP.load(Ordering::Relaxed) {
-        if look.is_some_and(|at| at <= Instant::now()) {
-            let complete = cameras.update(&profiles, &daemon, &mut frontend)?;
+        if scan.is_none() && look.is_some_and(|at| at <= Instant::now()) {
+            look = None;
+            // Probing gain and focus takes the same driver locks as changing them.
+            let (profiles, mut devices) = (profiles.clone(), cameras.devices.clone());
+            scan = Some(std::thread::Builder::new().name("parfocal-scan".into()).spawn(move || {
+                let result = find_cameras(&profiles, mains_hz, &mut devices).map_err(|e| e.to_string());
+                (devices, result)
+            })?);
+        }
+        if let Some(done) = scan.take_if(|job| job.is_finished()) {
+            let (devices, result) = done.join().map_err(|_| "camera discovery panicked")?;
+            cameras.devices = devices;
+            let complete = cameras.update(result?, &daemon, &mut frontend)?;
             looks += 1;
             // The last parts of a new camera can come a moment after it.
-            look = match complete {
+            look = look.or_else(|| match complete {
                 true if looks > 1 => None,
                 false if looks > QUICK_LOOKS => Some(Instant::now() + SLOW),
                 _ => Some(Instant::now() + Duration::from_secs(1)),
-            };
+            });
         }
         let published = &cameras.published;
 
@@ -249,11 +261,11 @@ fn run(data: &std::path::Path, mains_hz: Option<u32>) -> Result<()> {
         let mut streaming = false;
         for Published { description: camera, .. } in published {
             if let Some(stream) = daemon.borrow_mut().active(&camera.id) {
-                fds.extend(stream.poll_fds().map(|fd| fd.as_raw_fd()));
+                fds.push(stream.poll_fd().as_raw_fd());
                 streaming = true;
             }
         }
-        wait(&fds, if streaming { 30 } else { 1000 })?;
+        wait(&fds, if streaming || scan.is_some() { 30 } else { 1000 })?;
 
         #[cfg(feature = "dbus")]
         if let Some(bus) = &mut bus {
@@ -270,7 +282,7 @@ fn run(data: &std::path::Path, mains_hz: Option<u32>) -> Result<()> {
             (look, looks) = (Some(Instant::now()), 0);
         }
         for Published { description: camera, .. } in published {
-            let done = daemon.borrow_mut().active(&camera.id).map(SoftIspCamera::process);
+            let done = daemon.borrow_mut().active(&camera.id).map(Worker::process);
             let result = match done {
                 Some(Ok(frames)) => frames.iter().try_for_each(|f| publish(&mut frontend, &camera.id, f)),
                 Some(Err(e)) => Err(e),
@@ -290,6 +302,12 @@ fn run(data: &std::path::Path, mains_hz: Option<u32>) -> Result<()> {
             }
         }
     }
+    drop(frontend);
+    drop(daemon);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while cameras.devices.values().any(|d| d.busy()) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
     Ok(())
 }
 
@@ -299,7 +317,6 @@ fn publish(frontend: &mut PipeWireFrontend, id: &str, f: &Finished) -> io::Resul
 
 #[derive(Default)]
 struct Cameras {
-    mains_hz: Option<u32>,
     published: Vec<Published>,
     devices: Devices,
     complaints: HashSet<String>,
@@ -309,11 +326,11 @@ impl Cameras {
     /// Returns false when something is missing that can work later.
     fn update(
         &mut self,
-        profiles: &Profiles,
-        daemon: &Rc<RefCell<Daemon<SoftIspCamera>>>,
+        scan: Scan,
+        daemon: &Rc<RefCell<Daemon<Worker>>>,
         frontend: &mut PipeWireFrontend,
     ) -> Result<bool> {
-        let Scan { mut found, unknown, mut messages } = find_cameras(profiles, self.mains_hz, &mut self.devices)?;
+        let Scan { mut found, unknown, mut messages } = scan;
         let mut complete = unknown.is_empty();
         let (keep, gone): (_, Vec<_>) =
             self.published.drain(..).partition(|old| stays(old, found.iter().map(|(new, _)| new), &unknown));
@@ -333,7 +350,7 @@ impl Cameras {
         found.retain(|(new, _)| !self.published.contains(new));
         for (new, stream) in found {
             let Published { description: camera, .. } = &new;
-            let registered = daemon.borrow_mut().register(camera.id.clone(), vec![], stream);
+            let registered = daemon.borrow_mut().register(camera.id.clone(), vec![], Worker::new(stream)?);
             if let Err(e) = registered {
                 messages.push(format!("{}: {e}", camera.id));
                 continue;
@@ -364,18 +381,6 @@ fn stays<'a>(
 ) -> bool {
     let (path, id) = (&old.hardware.0, &old.description.id);
     found.any(|new| new == old) || unknown.iter().any(|(p, i)| p == path && i.as_ref().is_none_or(|i| i == id))
-}
-
-fn wait(fds: &[RawFd], timeout_ms: i32) -> io::Result<()> {
-    let mut list: Vec<_> = fds.iter().map(|&fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 }).collect();
-    // SAFETY: the array lives across the call and has the given length.
-    if unsafe { libc::poll(list.as_mut_ptr(), list.len() as _, timeout_ms) } < 0 {
-        let e = io::Error::last_os_error();
-        if e.kind() != io::ErrorKind::Interrupted {
-            return Err(e);
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]

@@ -19,6 +19,16 @@ let mut frontend = PipeWireFrontend::new(move |event| owner.borrow_mut().handle(
 frontend.add_camera(description)?;
 ```
 
+In parfocald the backend is a `Worker` per camera. Dispatch allocates the
+output buffers and polls the worker's socket. The worker polls the driver,
+applies controls and prepares CPU access for MemFd frames. If it stops
+responding for two seconds, dispatch ends that stream. An ioctl may still be
+running. Its camera remains reserved until teardown finishes.
+
+Startup has its own eight-second deadline, with extra time for full-resolution
+exposures. Cancelling a start never waits for the driver. A new start on the
+same sensor waits within its own deadline for the old job to finish.
+
 * On Format, the synchronous Start handler supplies 3–64 **fresh** output
   DMA-BUFs. Sensor startup can run separately. Eight buffers are a useful
   starting point. The frontend duplicates the descriptors before the callback
@@ -88,6 +98,11 @@ and skips busy slots. This depends on clients respecting SPA_META_Busy.
 The metadata cannot fence an arbitrary client that keeps reading after
 returning a buffer.
 
+PipeWire's `impl_port_use_buffers` can replace the buffers without another
+Format event. If a removed slot still has a frame outstanding, its new Busy
+counter says nothing about the old readers. End the stream and negotiate
+fresh memory.
+
 NV12 has two blocks where the client maps the memory, one for each plane. A
 client that negotiates the DMA_DRM format gets both planes in one block, with
 the usual offset between them. GStreamer's `v4l2h264enc` hands each memory to
@@ -149,5 +164,7 @@ By default memfds stand in for camera memory and only the mapped path is
 tested. With `UDMABUF=1` it uses /dev/udmabuf and also checks explicit
 DMA_DRM NV12 import. The example dates the first four synthetic frames two
 seconds in the past to reproduce a backlog during another camera's startup.
+The test also opens a second pool of the same format and suspends one reader
+across several triggers while another keeps receiving frames.
 
 AI assistance was used to develop this frontend and the tests.

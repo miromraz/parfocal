@@ -32,6 +32,13 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+pub fn check_stock_tuning(data: &[u8]) -> Result<()> {
+    match stock::Tree::parse(data)? {
+        stock::Tree::Members(_) => Ok(()),
+        _ => Err(Error::Unsupported("the tuning must have named members".into())),
+    }
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
