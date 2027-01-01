@@ -16,6 +16,7 @@ mkdir wp
 cp /usr/share/wireplumber/wireplumber.conf wp/
 cleanup(){
     status=$?
+    if [[ -n ${paused:-} ]]; then kill -CONT "$paused" 2>/dev/null || true; fi
     if ((status)); then tail -n 4 *.log; cat source.log; fi
     kill $(jobs -pr) 2>/dev/null || true
     wait || true
@@ -71,6 +72,27 @@ capture b 8 video/x-raw,format=NV12 65000
 wait "$a"
 sleep .4
 capture c 5 video/x-raw,format=YUY2
+sleep .4
+# Another pool of the same format. Stop the entire reader, including its graph thread,
+# across several triggers while a second client keeps consuming the frames.
+capture fast 40 video/x-raw,format=YUY2 &
+fast=$!
+wait_frame fast
+GST_DEBUG_NO_COLOR=1 GST_DEBUG=pipewirepool:5 gst-launch-1.0 -v pipewiresrc target-object=parfocal.test num-buffers=12 \
+    ! video/x-raw,format=YUY2,width=128,height=64,framerate=30/1 ! identity silent=false sleep-time=43000 \
+    ! filesink buffer-mode=unbuffered location=paused.bin sync=false >paused.log 2>&1 &
+paused=$!
+wait_frame paused
+for _ in {1..3}; do
+    kill -STOP "$paused"
+    sleep .12
+    kill -CONT "$paused"
+    sleep .06
+done
+wait "$fast"
+timeout 5 tail --pid="$paused" -f /dev/null
+wait "$paused"
+unset paused
 sleep .4
 if [[ -n ${UDMABUF:-} ]]; then
     capture dma 12 "video/x-raw(memory:DMABuf),format=DMA_DRM,drm-format=NV12"
@@ -180,8 +202,11 @@ a = verify("a",37,12288)
 b = verify("b",8,12288)
 assert min(a) > 4, "published the stale startup frames"
 assert len(a & b) >= 3 and max(a)>max(b)
-verify("c",5,16384)
-expected = ["NV12","YUYV"]
+c = verify("c",5,16384)
+fast = verify("fast",40,16384)
+paused = verify("paused",12,16384)
+assert max(c) < min(fast) and len(fast & paused) >= 3
+expected = ["NV12","YUYV","YUYV"]
 if Path("dma.log").exists():
     verify("dma",12,12288)
     expected += ["NV12"]
