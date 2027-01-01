@@ -1,5 +1,5 @@
 # GalaxyCore GC5035. Black level measured. The driver's gain code is the total gain times 256.
-# Not measured yet: colour_matrix, lens_shading.
+# Not measured yet: lens_shading.
 bit_depth = 10
 black_level = [64, 64, 64, 64]
 gain = { m0 = 1, c0 = 0, m1 = 0, c1 = 256 }
@@ -25,3 +25,8 @@ brightness = [
     [460.0, 460.0, 0.108],
 ]
 contrast = [[0.0, 1.0], [0.5, 0.78], [1.0, 0.72], [1.5, 0.71], [2.0, 0.69], [3.0, 0.6], [5.0, 0.43]]
+
+# The depth camera has no colour filter. This is the mean of four equal pixels.
+[[colour_matrix]]
+temperature_k = 5000
+rows = [[0.25, 0.5, 0.25], [0.25, 0.5, 0.25], [0.25, 0.5, 0.25]]
