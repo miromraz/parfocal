@@ -55,7 +55,7 @@ as well as above. The other way round, the lamps get much too warm. The index of
 photos that were left out got worse. With our own gains, one scene with lamps gets too warm, since these were already 8 %
 too red there.
 
-Our white balance itself is wrong where a manual exposure leaves the picture three stops too dark: blue has one step of
+Our white balance itself is wrong where a manual exposure leaves the picture over two stops too dark: blue has one step of
 the sensor there, and the gain for it came out 44 % too high. With automatic exposure it was within 9 % of Android's on
 the photos of the main camera.
 
