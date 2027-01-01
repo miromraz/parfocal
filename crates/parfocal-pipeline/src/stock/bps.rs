@@ -37,9 +37,9 @@ const GIC_NOISE: u32 = 1 << 14;
 
 const WHITE: f64 = 16383.0;
 /// Points of the lens shading in each direction, in the tuning and in the hardware.
-const COLUMNS: usize = 17;
-const ROWS: usize = 13;
-const MESH: usize = COLUMNS * ROWS;
+pub(super) const COLUMNS: usize = 17;
+pub(super) const ROWS: usize = 13;
+pub(super) const MESH: usize = COLUMNS * ROWS;
 
 /// Light index, colour temperature, and how many times brighter the phone's lamp makes the scene.
 pub(super) type ShadingLight = (f64, f64, f64);

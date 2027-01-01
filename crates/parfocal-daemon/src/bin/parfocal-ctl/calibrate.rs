@@ -362,7 +362,7 @@ fn save(path: &Path, command: &str, measure: impl FnOnce(&mut Tuning) -> Result<
     let stripped = base(&original, key)?;
     let mut t = Tuning::parse(&stripped)?;
     let conflict =
-        if key == "noise" { t.noise.is_some() } else { t.shading().is_some() || !t.colour_matrix.is_empty() };
+        if key == "noise" { t.noise.is_some() } else { t.measured_shading().is_some() || !t.colour_matrix.is_empty() };
     if conflict {
         return Err(
             format!("conflicting {key} settings outside the calibration markers, check {}", path.display()).into()

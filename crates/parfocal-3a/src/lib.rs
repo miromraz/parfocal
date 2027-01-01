@@ -13,7 +13,7 @@ pub use exposure::{Exposure, ExposureLimits, MeanLumaExposure};
 pub use focus::{ContrastFocus, FocusState};
 pub use tuning::{
     light_index, Calibration, ColourMatrix, ExposurePlan, GainModel, LensRange, LensShading, Noise, NoiseModel,
-    Processor, Strength, Tuning, TuningError,
+    Processor, Strength, Tones, Tuning, TuningError,
 };
 pub use white_balance::GreyWorld;
 

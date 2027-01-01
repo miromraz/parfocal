@@ -205,38 +205,75 @@ processors where there is no `.tree` file. It has the measured noise of the sens
 for live pictures and photos. `stock/own.rs` makes the complete settings from them. Every part
 that is not listed here leaves the picture as it is.
 
-* IFE (live) or BPS (photo) apply black level, white balance, colour matrix and the sRGB curve.
-* The spatial filter of IPE smooths differences up to `luma` and `chroma` standard deviations of the noise.
+* IFE (live) or BPS (photo) apply black level, lens shading, white balance, colour matrix, the contrast curve and the
+  sRGB curve.
+* The spatial filter of IPE smooths differences up to `luma` and `chroma` standard deviations of the noise. This noise
+  follows from the gain, the brightness, the curves and the correction of the lens shading, so it grows towards the corners.
 * The filter over time keeps up to 3/4 of the earlier picture where a place in the quarter-size picture
   has changed by less than 1.5 levels plus two standard deviations of its noise.
 * The sharpening adds `sharpness` times the difference from a Gaussian mean of one pixel. 2 is the most.
 
-The noise of the main camera comes from raw frames of a Galaxy A52. The strengths were chosen on 1 January 2027 by
-comparing pictures with the Android pictures of the same raw frames, in three lights. No value was taken
-from the manufacturer's tuning. All numbers below are for brightness from 0 to 255.
+Two more settings stand at the top of the file and also work without `[processor]`:
+
+* `lens_falloff = [a, b]` corrects a lens with the gain 1 + a r² + b r⁴ in all colours, r = 1 in the corners of a 4:3
+  sensor. A grid measured with `calibrate-shading` or `calibrate-colour` replaces it.
+* `tones = { contrast, knee }` shows light x as (1 + knee) x^contrast / (x^contrast + knee) before the sRGB curve, for
+  IFE and BPS. It never clips. The GPU path does not have it yet.
+
+The noise of the main camera comes from raw frames of a Galaxy A52. The other numbers were fitted on 1 January 2027
+on pictures: our result against the Android picture of the same raw frame. No value was taken from the
+manufacturer's tuning. All numbers below are for brightness from 0 to 255.
+
+### Brightness
+
+One falloff and one curve fit four indoor photos, with gains from 3.8 to 60.8. The rest differs by 0.03 to 0.12 stops
+(median). The photo at gain 27 was not used for the first fit, which was off by 0.03 stops there. These photos show no
+local tone mapping by Android, so there is none here either. There are no raw frames in daylight to compare with.
+Android allows a larger range there, so its curve may differ.
+
+|Photo, gain|Mean before|ours|Android|
+|---:|---:|---:|---:|
+|3.8|9.2|13.8|11.0|
+|27|60.4|112.9|112.2|
+|31.75|55.7|103.5|104.1|
+|60.8|22.3|39.1|37.1|
+
+|Android's brightness|17|40|72|97|130|160|193|
+|---|---:|---:|---:|---:|---:|---:|---:|
+|Before|15|17|38|45|45|67|89|
+|Ours|21|39|69|94|125|161|195|
+
+The first four columns are from gain 60.8, the others from 31.75. "Before" is the GPU path, calculated on a PC. Very dark
+parts come out too bright because BPS cuts off the noise below black, which raises the mean.
+
+### Noise and detail
 
 |Main camera|Gain|Noise, darker / brighter flat parts|Colour noise U, V|Flicker|Detail, coarse to fine|Overshoot|
 |---|---:|---:|---:|---:|---:|---:|
-|Live 1440x1080, before the filters|31.75|2.55 / 2.10|8.3, 4.9|2.32|.21 .08 .05 .03|3 %|
-|ours|31.75|0.81 / 0.69|0.7, 0.5|0.59|.28 .14 .09 .05|14 %|
-|Android|31.75|4.02 / 2.89|1.7, 0.8|2.02|.29 .18 .13 .07|28 %|
-|Live, before the filters|60.8|3.86 / 3.98|9.2, 7.9|4.03|.23 .16 .13 .11|8 %|
-|ours|60.8|0.58 / 2.28|0.7, 0.6|0.53|.24 .18 .17 .13|5 %|
-|Android|60.8|3.10 / 3.48|1.0, 1.1|2.38|.22 .10 .08 .07|10 %|
-|Photo 4624x3468, GPU path|31.75|3.87 / 4.80|20.5, 13.9|—|.25 .16 .12 .08|7 %|
-|ours|31.75|1.59 / 1.85|0.1, 0.1|—|.24 .17 .16 .10|8 %|
-|Android|31.75|3.32 / 1.60|0.2, 0.0|—|.34 .16 .10 .07|36 %|
-|Photo, GPU path|60.8|4.52 / 7.97|16.2, 12.3|—|.60 .43 .28 .14|—|
-|ours|60.8|1.45 / 3.53|0.5, 0.3|—|.24 .00 .00 .00|—|
-|Android|60.8|3.11 / 2.56|0.2, 0.1|—|.24 .23 .17 .08|—|
+|Live 1440x1080, before the filters|31.75|2.55 / 2.10|8.3, 4.9|2.31|.21 .08 .04 .02|3 %|
+|ours|31.75|1.01 / 0.73|1.0, 0.7|0.49|.28 .14 .08 .04|14 %|
+|Android|31.75|4.02 / 2.89|1.7, 0.8|2.01|.29 .17 .13 .06|28 %|
+|Live, before the filters|60.8|3.86 / 3.98|9.2, 7.9|4.03|.21 .13 .11 .09|8 %|
+|ours|60.8|1.31 / 1.59|1.0, 0.9|0.73|.19 .09 .08 .06|6 %|
+|Android|60.8|3.10 / 3.48|1.0, 1.1|2.37|.22 .09 .07 .06|10 %|
+|Photo 4624x3468, GPU path|27|2.66 / 2.24|3.4, 2.1|—|.19 .06 .01 .01|6 %|
+|ours|27|2.65 / 1.77|0.3, 0.2|—|.24 .12 .07 .05|11 %|
+|Android|27|2.43 / 1.48|0.1, 0.2|—|.33 .17 .10 .05|23 %|
+|Photo, GPU path|31.75|2.78 / 2.33|4.0, 2.3|—|.16 .04 .01 .00|6 %|
+|ours|31.75|2.30 / 1.55|0.4, 0.1|—|.20 .08 .04 .00|9 %|
+|Android|31.75|3.32 / 1.60|0.2, 0.0|—|.33 .14 .06 .04|36 %|
+|Photo, GPU path|60.8|4.93 / 3.76|4.7, 3.3|—|.22 .17 .09 .04|—|
+|ours|60.8|2.06 / 3.74|0.4, 0.3|—|.24 .14 .11 .07|—|
+|Android|60.8|3.11 / 2.56|0.2, 0.1|—|.20 .17 .12 .06|—|
 
 * The live rows start from recorded inputs of IPE. Brightness and colours were first fitted to the Android
-  picture, in place of our own IFE. The GPU path was calculated on a PC. Before the comparison, photos got the
-  large-scale brightness and a linear fit of the colours of the Android photo.
-* Detail is the amplitude in textured blocks for four bands up to half a cycle per pixel, against a coarser band,
-  with the noise of flat blocks subtracted. At the highest gain that leaves nothing of the three finer bands in our photo.
-* Our photos have no local tone mapping. Before the fit the mean was 56 instead of 104 at gain 31.75, 21 instead
-  of 36 at 60.8.
+  picture, in place of our own IFE. The photos are as they come out. The GPU path was calculated on a PC and stays
+  darker, which also makes its noise smaller.
+* Detail is the amplitude in textured blocks for four bands up to half a cycle per pixel, against a coarser band.
+  The noise of the 16 flat blocks nearest in brightness and distance from the centre is subtracted. An average over all
+  flat blocks left nothing of a known texture at high gain.
+* The colours are weaker than Android's: the mean distance from grey is 9 instead of 28 at gain 31.75. The sensor still
+  needs a colour matrix.
 
 The programs of both photo processors and of the filter over time still need the driver's template files,
 which come from Android.

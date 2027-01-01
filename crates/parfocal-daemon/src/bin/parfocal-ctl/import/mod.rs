@@ -289,7 +289,7 @@ pub fn run(out: &mut impl Write, from: Option<&Path>, data: &Path) -> super::Res
 }
 
 fn measured(own: &Tuning, camera: &Camera) -> bool {
-    (camera.indoor.is_some() && !own.colour_matrix.is_empty()) || own.shading().is_some()
+    (camera.indoor.is_some() && !own.colour_matrix.is_empty()) || own.measured_shading().is_some()
 }
 
 fn additions(path: &Path, blob: &Blob, camera: &Camera) -> Result<String> {

@@ -199,9 +199,9 @@ impl StockTuning {
     /// Our own settings, unless there is something from the manufacturer.
     pub fn or_own(self, tuning: Option<&Tuning>, raw: (u32, u32)) -> Self {
         let none = self.pictures.is_none() && self.video.is_none() && self.photos.is_none();
-        let own = tuning.filter(|_| none).and_then(|t| Some((t.processor?, t.black_level?[0].into())));
-        let Some((processor, black)) = own else { return self };
-        let [pictures, photos] = parfocal_pipeline::own_tuning(&processor, black, raw).map(|tree| Some(tree.into()));
+        let own = tuning.filter(|_| none).and_then(|t| parfocal_pipeline::own_tuning(t, raw));
+        let Some(own) = own else { return self };
+        let [pictures, photos] = own.map(|tree| Some(tree.into()));
         Self { pictures, photos, own: true, ..self }
     }
 
@@ -1304,6 +1304,7 @@ pub(crate) fn isp_settings<'a>(
         colour_matrix: used.colour_matrix,
         lens_shading: tuning.and_then(Tuning::shading),
         daylight: tuning.and_then(|t| Some((&t.calibration.as_ref()?[1].shading, used.shading_mix))),
+        tones: tuning.and_then(|t| t.tones),
         shading_gains: None,
         crop,
         meter,

@@ -308,6 +308,7 @@ mod tests {
                 colour_matrix: [[0.0; 3]; 3],
                 lens_shading: None,
                 daylight: None,
+                tones: None,
                 shading_gains: None,
                 crop: Rect { left: 0, top: 0, width, height },
                 meter: None,
