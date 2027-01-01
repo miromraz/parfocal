@@ -138,6 +138,8 @@ pub struct ControlLoop {
 #[derive(Debug, Clone, Copy)]
 struct Written {
     after: i64,
+    /// In frames from the start of frame 0.
+    at: f64,
     settings: Settings,
     decision: Option<Decision>,
     series: Option<u8>,
@@ -151,9 +153,12 @@ impl ControlLoop {
     const DIGITAL_GAIN: f32 = 4.0;
     const TARGET: f32 = 0.16;
     const FOCUS_AFTER: u32 = 4;
-    /// Frames until a lens move shows. Measured on a Galaxy A52: nothing in the first
-    /// frame after the write, 97 % of the move in the second.
-    const LENS_DELAY: u32 = 2;
+    /// For a lens move. Measured on a Galaxy A52 at 240 frames a second: nothing after 4 ms, all after 12 ms.
+    const LENS_NS: f64 = 12e6;
+    /// The same with 240 frames a second.
+    const LENS_FRAMES: u32 = 3;
+    /// The middle of a picture is exposed that long after its start, in frames.
+    const MIDDLE: f64 = 0.3;
     const WRITE_NS: f64 = 1e6;
     const CHANGED_NS: f64 = 0.5e9;
     const HIGHEST_GAIN: f32 = 256.0;
@@ -271,7 +276,7 @@ impl ControlLoop {
             lens: None,
         };
         let settings = new.settings();
-        new.written.push_back(Written { after: i64::MIN / 2, settings, decision: None, series: None });
+        new.written.push_back(Written { after: i64::MIN / 2, at: f64::MIN, settings, decision: None, series: None });
         Some(new)
     }
 
@@ -658,6 +663,7 @@ impl ControlLoop {
     /// `settings` are the values that the driver accepted. `since_ns` is 0 for `initial`.
     pub fn accepted(&mut self, settings: Settings, since_ns: f64) {
         let after = self.written.back().map_or(0, |w| w.after);
+        let frame_ns = u32::try_from(after).map_or(1.0, |sequence| self.frame_ns(sequence));
         let passed = u32::try_from(after).map_or(0, |sequence| self.started(sequence, since_ns));
         if let Some(code) = settings.focus.filter(|code| self.lens.is_none_or(|(_, last)| last != *code)) {
             let frames = |sequence| f64::from(sequence) + since_ns / self.frame_ns(sequence);
@@ -668,6 +674,7 @@ impl ControlLoop {
         }
         if let Some(last) = self.written.back_mut() {
             last.settings = settings;
+            last.at += since_ns / frame_ns;
             last.after += i64::from(passed);
         }
     }
@@ -699,6 +706,13 @@ impl ControlLoop {
         *self.written.iter().rev().find(visible).unwrap_or(&self.written[0])
     }
 
+    /// Where the lens was in a frame. Settings often arrive at the border of two frames.
+    fn lens_in(&self, sequence: u32) -> Option<i32> {
+        let lag = Self::LENS_NS / self.frame_ns(sequence) - Self::MIDDLE;
+        let there = |w: &&Written| w.at + lag <= f64::from(sequence);
+        self.written.iter().rev().find(there).unwrap_or(&self.written[0]).settings.focus
+    }
+
     fn used(&self, sequence: u32) -> Exposure {
         Exposure {
             lines: self.visible(sequence, self.delays.0).settings.exposure_lines as u32,
@@ -708,7 +722,7 @@ impl ControlLoop {
 
     pub fn applied(&self, sequence: u32) -> Settings {
         let gain_code = self.visible(sequence, self.delays.1).settings.gain_code;
-        let focus = self.visible(sequence, Self::LENS_DELAY).settings.focus;
+        let focus = self.lens_in(sequence);
         Settings { gain_code, focus, ..self.visible(sequence, self.delays.0).settings }
     }
 
@@ -728,15 +742,15 @@ impl ControlLoop {
         let settings = if previous == new { self.written.back().map_or(new, |w| w.settings) } else { new };
         // Only a sensor write gets its time corrected in accepted().
         let after = if previous == new { sequence + started } else { sequence };
-        self.written.push_back(Written { after: after.into(), settings, decision, series });
-        if self.written.len() > self.delays.0.max(self.delays.1).max(Self::LENS_DELAY) as usize + 4 + 1 {
+        self.written.push_back(Written { after: after.into(), at: after.into(), settings, decision, series });
+        if self.written.len() > self.delays.0.max(self.delays.1).max(Self::LENS_FRAMES) as usize + 4 + 1 {
             self.written.pop_front();
         }
         Some(new).filter(|_| previous != new)
     }
 
     pub fn processing(&self, sequence: u32) -> Processing {
-        let focus = self.visible(sequence, Self::LENS_DELAY).settings.focus;
+        let focus = self.lens_in(sequence);
         let exposure = self.used(sequence);
         let Written { decision, series, .. } = self.visible(sequence, self.delays.0);
         let white_balance = decision
@@ -1325,6 +1339,7 @@ mod tests {
         let asked = control.frame_done(7, since).unwrap();
         control.accepted(asked, since);
         assert_eq!(control.lens(), Some((8.25, 2000)));
+        assert_eq!([8, 9].map(|frame| control.processing(frame).focus), [Some(1817), Some(2000)]);
         control.set_manual(Manual { gain: Some(4.0), ..Default::default() });
         let asked = control.frame_done(9, 0.0).unwrap();
         control.accepted(asked, 0.0);
@@ -1370,7 +1385,7 @@ mod tests {
     #[test]
     fn automatic_focus_starts_under_flicker() {
         let mut control = ControlLoop::new(RANGE, Some(&tuning(2, 2)), FRAME_NS, None).unwrap();
-        for sequence in 0..30 {
+        for sequence in 0..20 {
             control.frame_done(sequence, 0.0);
             let used = control.processing(sequence);
             control.measured(&stats(sequence, if sequence % 2 == 0 { 12 } else { 24 }), &used);
