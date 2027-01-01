@@ -226,6 +226,7 @@ pub struct SoftIspCamera {
     manual_exposure: bool,
     halves: bool,
     focus_wanted: bool,
+    queue: Arc<photos::Queue>,
     photos_wanted: bool,
     photo_mode: Wish,
     lending: u32,
@@ -345,6 +346,7 @@ impl SoftIspCamera {
             manual_exposure: false,
             halves: false,
             focus_wanted: false,
+            queue: Arc::default(),
             photos_wanted: false,
             photo_mode: Wish::default(),
             lending: 0,
@@ -500,7 +502,11 @@ impl SoftIspCamera {
 
     fn suit(&mut self) -> io::Result<()> {
         let other = |r: &Running| r.raws != self.raws(r.mode) || r.hdr != self.merges(r.mode);
-        if self.running.as_ref().is_some_and(|r| r.parts.is_some() && other(r)) {
+        if let Some(r) = self.running.as_ref().filter(|r| r.parts.is_some() && other(r)) {
+            // The first Take can itself start the raw stream.
+            if r.raws == 0 && self.raws(r.mode) > 0 {
+                return self.restart_after(None);
+            }
             self.restart()?;
         }
         Ok(())
@@ -554,6 +560,10 @@ impl SoftIspCamera {
         Ok(())
     }
 
+    pub fn collecting(&self) -> bool {
+        self.running.as_ref().is_some_and(|r| r.all_pixels.is_some() || r.flash.is_some() || r.photos.collecting())
+    }
+
     /// The stream goes on, or for all pixels pauses for two seconds. A photo with flash shows the
     /// moment about three seconds later. A burst has none.
     pub fn take_photo(&mut self, order: Order, flash: Flash, reply: Reply) {
@@ -565,9 +575,11 @@ impl SoftIspCamera {
         }
         let burst = order == Order::Burst;
         let waits = r.all_pixels.is_some() || r.flash.is_some();
-        if waits || if burst { !r.photos.burst_fits() } else { r.photos.busy() } {
+        let exclusive = order == Order::Full || flash != Flash::Off;
+        if waits || !r.photos.fits(if exclusive { Order::Full } else { order }) {
             return reply(Err(io::Error::new(io::ErrorKind::ResourceBusy, "another photo is not finished")));
         }
+        let reply = if exclusive { r.photos.alone(reply) } else { reply };
         if order == Order::Full {
             if self.stock.all_pixels.is_none() {
                 return reply(no("no tuning for photos with all pixels"));
@@ -597,7 +609,7 @@ impl SoftIspCamera {
         if r.all_pixels.is_some() || r.flash.is_some() || r.photos.busy() {
             return reply(Err(io::Error::new(io::ErrorKind::ResourceBusy, "another photo is not finished")));
         }
-        r.all_pixels = Some(Whole::Raw(reply));
+        r.all_pixels = Some(Whole::Raw(r.photos.alone(reply)));
     }
 
     pub fn poll_fds(&self) -> impl Iterator<Item = BorrowedFd<'_>> {
@@ -668,12 +680,17 @@ impl SoftIspCamera {
         let size = all_pixels_size(area);
         let target = (aim(controls, area, size, r.mode).0, size);
         let faces = r.faces().into_iter().filter_map(|f| moved(f, (started.aim.0, started.raw), target));
-        let photo = AllPixels { stock: stock.clone(), alone: r.photos.reserve(), faces: faces.collect(), reply };
+        let photo = AllPixels { stock: stock.clone(), collecting: r.photos.reserve(), faces: faces.collect(), reply };
         self.photos_wanted |= matches!(photo.reply, Whole::Photo(_));
         self.restart_after(Some(photo))
     }
 
     pub fn restart(&mut self) -> io::Result<()> {
+        if let Some(r) = &mut self.running {
+            r.photos.cancel();
+            r.flash = None;
+            r.all_pixels = None;
+        }
         self.restart_after(None)
     }
 
@@ -888,24 +905,23 @@ enum Whole {
 
 struct AllPixels {
     stock: Arc<[u8]>,
-    alone: Arc<()>,
+    collecting: Arc<()>,
     faces: Vec<Part>,
     reply: Whole,
 }
 
 impl AllPixels {
     fn take(self, job: &Job, backend: &mut CaptureBackend) {
-        let Self { stock, alone, faces, reply } = self;
+        let Self { stock, collecting, faces, reply } = self;
         let raw = all_pixels(job, backend, faces);
+        drop(collecting);
         let _ = backend.teardown();
         let develop = move || match reply {
             Whole::Photo(reply) => {
                 let photo = raw.and_then(|raw| raw.develop(&stock, None, false));
-                drop(alone);
                 reply(photo);
             }
             Whole::Raw(reply) => {
-                drop(alone);
                 reply(raw.and_then(Raw::frame));
             }
         };
@@ -1647,7 +1663,13 @@ impl CameraStream for SoftIspCamera {
             outputs,
             waiting: VecDeque::new(),
             processing: VecDeque::new(),
-            photos: Photos::new(&self.stock.photos, &self.stock.merged, self.photo_mode, self.lending),
+            photos: Photos::new(
+                &self.stock.photos,
+                &self.stock.merged,
+                self.photo_mode,
+                self.lending,
+                self.queue.clone(),
+            ),
             all_pixels: None,
             flash: None,
             led: Led::new(self.flash.clone()),
@@ -2325,10 +2347,25 @@ mod tests {
     }
 
     #[test]
+    fn a_photo_leaves_buffers_for_the_stream() {
+        let mut r = running();
+        let (tx, rx) = mpsc::channel();
+        parts(&mut r).capture.raws =
+            (0..3).map(|_| DmaBuf::from_fd(fs::File::open("/proc/self/exe").unwrap().into()).unwrap()).collect();
+        r.photos.ask(Box::new(move |photo| tx.send(photo.unwrap_err().kind()).unwrap()), false, vec![]);
+        parts(&mut r).capture.raws_ready.extend(0..3);
+        r.advance(None, &mut vec![]).unwrap();
+        assert_eq!(rx.try_recv(), Ok(io::ErrorKind::ResourceBusy));
+        assert_eq!(parts(&mut r).capture.raws_given, [0, 1, 2]);
+        assert!(!r.photos.collecting());
+    }
+
+    #[test]
     fn a_photo_without_raw_frames_fails() {
         let mut r = running();
         let (tx, rx) = mpsc::channel();
-        parts(&mut r).capture.raws = vec![DmaBuf::from_fd(fs::File::open("/proc/self/exe").unwrap().into()).unwrap()];
+        parts(&mut r).capture.raws =
+            (0..RAWS).map(|_| DmaBuf::from_fd(fs::File::open("/proc/self/exe").unwrap().into()).unwrap()).collect();
         r.photos.ask(Box::new(move |photo| tx.send(photo.err().map(|e| e.kind())).unwrap()), false, vec![]);
         r.advance(None, &mut vec![]).unwrap();
         r.photos.age(Duration::from_secs(15));

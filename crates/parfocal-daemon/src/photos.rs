@@ -20,8 +20,8 @@ use std::{
         fd::{AsFd, FromRawFd, OwnedFd},
         unix::net::UnixStream,
     },
-    sync::Arc,
-    thread::{self, JoinHandle},
+    sync::{Arc, Mutex, Weak},
+    thread,
     time::{Duration, Instant},
 };
 
@@ -36,6 +36,7 @@ const PATIENCE: Duration = Duration::from_secs(10);
 const EVERY: i32 = 3;
 /// Photos of a burst at once. While the hardware finishes one, it develops the next.
 const WORKERS: usize = 6;
+const PHOTOS: usize = 3;
 const WAITING: usize = 16;
 /// How many frames later than asked an exposure can show.
 const LATE: u32 = 6;
@@ -127,6 +128,20 @@ struct Series {
     lit: Option<Range<i64>>,
 }
 
+/// Workers can outlive a stream.
+#[derive(Default)]
+pub(crate) struct Queue {
+    normal: Arc<()>,
+    burst: Arc<()>,
+    alone: Arc<()>,
+}
+
+impl Queue {
+    fn workers(&self) -> usize {
+        Arc::strong_count(&self.normal) + Arc::strong_count(&self.burst) - 2
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Photos {
     tuning: Option<Arc<[u8]>>,
@@ -136,8 +151,8 @@ pub(crate) struct Photos {
     scene: Option<Scene>,
     wanted: Option<Wanted>,
     series: Option<Series>,
-    /// Shared while a photo with all pixels is in the works, which needs a lot of memory.
-    alone: Arc<()>,
+    queue: Arc<Queue>,
+    whole: Arc<()>,
     held: VecDeque<(Frame, Processing)>,
     unused: Vec<u32>,
     burst: VecDeque<Reply>,
@@ -145,7 +160,7 @@ pub(crate) struct Photos {
     pub hold: usize,
     borrower: Option<(usize, RawReply)>,
     away: Vec<(UnixStream, Vec<u32>)>,
-    workers: Vec<(JoinHandle<()>, Vec<u32>)>,
+    lent: Vec<(u32, Weak<()>)>,
 }
 
 pub(crate) struct Taken<'a> {
@@ -156,18 +171,59 @@ pub(crate) struct Taken<'a> {
 }
 
 impl Photos {
-    pub fn new(tuning: &Option<Arc<[u8]>>, merged: &Option<Arc<[u8]>>, mode: Wish, hold: u32) -> Self {
+    pub fn new(
+        tuning: &Option<Arc<[u8]>>,
+        merged: &Option<Arc<[u8]>>,
+        mode: Wish,
+        hold: u32,
+        queue: Arc<Queue>,
+    ) -> Self {
         let choice = merged.as_ref().map(|data| Choice::new(data)).transpose();
         let choice = choice.inspect_err(|e| eprintln!("photos of one frame only: {e}")).ok().flatten();
-        Self { tuning: tuning.clone(), merged: merged.clone(), choice, mode, hold: hold as usize, ..Default::default() }
+        Self {
+            tuning: tuning.clone(),
+            merged: merged.clone(),
+            choice,
+            mode,
+            queue,
+            hold: hold as usize,
+            ..Default::default()
+        }
+    }
+
+    pub fn collecting(&self) -> bool {
+        self.wanted.is_some()
+            || self.series.as_ref().is_some_and(|s| s.wanted.is_some())
+            || !self.burst.is_empty()
+            || Arc::strong_count(&self.whole) > 1
     }
 
     pub fn busy(&self) -> bool {
-        self.collects() || !self.burst.is_empty() || !self.workers.is_empty()
+        !self.fits(Order::Full)
     }
 
-    fn collects(&self) -> bool {
-        self.wanted.is_some() || self.series.is_some() || Arc::strong_count(&self.alone) > 1
+    pub fn fits(&self, order: Order) -> bool {
+        if self.wanted.is_some()
+            || self.series.is_some()
+            || self.borrower.is_some()
+            || Arc::strong_count(&self.queue.alone) > 1
+        {
+            return false;
+        }
+        let workers = self.queue.workers();
+        match order {
+            Order::Burst => self.burst.len() < WAITING && Arc::strong_count(&self.queue.normal) == 1,
+            Order::Normal => self.burst.is_empty() && Arc::strong_count(&self.queue.burst) == 1 && workers < PHOTOS,
+            Order::Full => self.burst.is_empty() && workers == 0,
+        }
+    }
+
+    pub fn alone<T: 'static>(&self, reply: Box<dyn FnOnce(T) + Send>) -> Box<dyn FnOnce(T) + Send> {
+        let reservation = self.queue.alone.clone();
+        Box::new(move |result| {
+            drop(reservation);
+            reply(result);
+        })
     }
 
     pub fn ask(&mut self, reply: Reply, enlarge: bool, faces: Vec<Part>) {
@@ -205,15 +261,14 @@ impl Photos {
         self.held.drain(..).try_for_each(|(frame, _)| capture.give_raw(frame.index)).map_err(io::Error::other)
     }
 
-    pub fn burst_fits(&self) -> bool {
-        !self.collects() && self.burst.len() < WAITING
-    }
-
     pub fn ask_burst(&mut self, reply: Reply) {
         self.burst.push_back(reply);
     }
 
     pub fn lend(&mut self, count: usize, reply: RawReply) {
+        if self.collecting() {
+            return reply(Err(io::Error::new(io::ErrorKind::ResourceBusy, "a photo needs the raw frames")));
+        }
         self.borrower = Some((count, reply));
     }
 
@@ -256,14 +311,21 @@ impl Photos {
     }
 
     pub fn reserve(&self) -> Arc<()> {
-        self.alone.clone()
+        self.whole.clone()
+    }
+
+    pub fn cancel(&mut self) {
+        self.wanted = None;
+        self.series = None;
+        self.burst.clear();
+        self.borrower = None;
     }
 
     /// The stream starts over with other buffers. A photo in the thread still gets finished.
     pub fn forget_frames(&mut self) {
         self.held.clear();
         self.unused.clear();
-        self.workers.iter_mut().for_each(|(_, lent)| lent.clear());
+        self.lent.clear();
         self.burst_frame = None;
         self.away.clear();
         if let Some(series) = self.series.take() {
@@ -277,6 +339,22 @@ impl Photos {
         }
     }
 
+    fn loan(&mut self, index: u32) -> Arc<()> {
+        let loan = Arc::new(());
+        self.lent.push((index, Arc::downgrade(&loan)));
+        loan
+    }
+
+    fn reclaim(&mut self) {
+        self.lent.retain(|(index, loan)| {
+            if loan.strong_count() == 0 {
+                self.unused.push(*index);
+                return false;
+            }
+            true
+        });
+    }
+
     pub fn advance(
         &mut self,
         capture: &mut impl HardwareIspBackend,
@@ -284,10 +362,8 @@ impl Photos {
         taken: Taken,
         expose: impl FnOnce(&[f32]) -> io::Result<Vec<Decision>>,
     ) -> io::Result<()> {
-        let (finished, others) = mem::take(&mut self.workers).into_iter().partition(|(thread, _)| thread.is_finished());
-        self.workers = others;
-        let returned = Vec::into_iter(finished).flat_map(|(_, lent)| lent);
-        for index in self.unused.drain(..).chain(returned) {
+        self.reclaim();
+        for index in self.unused.drain(..) {
             capture.give_raw(index).map_err(io::Error::other)?;
         }
         for (mut lease, indices) in mem::take(&mut self.away) {
@@ -304,6 +380,10 @@ impl Photos {
             if let Some((_, reply)) = self.borrower.take() {
                 reply(Err(io::Error::new(io::ErrorKind::Unsupported, "no raw frames beside this stream")));
             }
+            if let Some(series) = self.series.take() {
+                control.series([]);
+                self.wanted = series.wanted;
+            }
             let wanted = self.wanted.take().map(|wanted| wanted.reply);
             for reply in wanted.into_iter().chain(self.burst.drain(..)) {
                 reply(Err(io::Error::new(io::ErrorKind::Unsupported, "no raw frames beside this stream")));
@@ -311,18 +391,27 @@ impl Photos {
             return Ok(());
         };
         let buffers = buffers.iter().map(DmaBuf::try_clone).collect::<Result<Vec<_>, _>>().map_err(io::Error::other)?;
-        let lent: usize = self.workers.iter().map(|(_, lent)| lent.len()).sum();
+        let lent = self.lent.len();
+        let room = buffers.len().saturating_sub(CAPTURING + lent + away);
         if let Some(wanted) = self.wanted.take() {
-            let room = buffers.len().saturating_sub(CAPTURING + lent + away);
-            self.begin(wanted, room, control, expose);
+            self.begin(wanted, control, expose);
+        }
+        let short = |s: &mut Series| s.wanted.is_some() && s.frames.len() + s.missing.len() > room + lent;
+        if let Some(series) = self.series.take_if(short) {
+            self.unused.extend(series.frames.into_iter().map(|(frame, _)| frame.index));
+            control.series([]);
+            if let Some(wanted) = series.wanted {
+                (wanted.reply)(Err(io::Error::new(io::ErrorKind::ResourceBusy, "too few raw buffers")));
+            }
+        }
+        if let Some(s) = self.series.as_mut().filter(|s| s.wanted.is_some() && s.frames.len() >= room) {
+            s.since = Instant::now();
         }
         while let Some(frame) = capture.take_raw().map_err(io::Error::other)? {
             let used = control.processing(frame.sequence);
             let unused = match &mut self.series {
                 // A slow borrower leaves the driver without buffers. Those frames come once more.
-                Some(s) if s.wanted.is_none() && s.frames.len() + CAPTURING + lent + away >= buffers.len() => {
-                    Some((frame, used))
-                }
+                Some(s) if s.frames.len() >= room => Some((frame, used)),
                 Some(series) if !series.lit(&frame, &used, taken.line_ns, raw.height) => Some((frame, used)),
                 Some(series) => series.take(frame, used, control),
                 None => Some((frame, used)),
@@ -333,8 +422,7 @@ impl Photos {
                 None => {}
             }
             let collected = self.series.as_ref().map_or(0, |series| series.frames.len());
-            let others = CAPTURING + lent + away + collected;
-            while self.held.len() > HELD.max(self.hold).min(buffers.len().saturating_sub(others)) {
+            while self.held.len() > HELD.max(self.hold).min(room.saturating_sub(collected)) {
                 let oldest = self.held.pop_front().map(|(frame, _)| frame.index);
                 oldest.map_or(Ok(()), |index| capture.give_raw(index)).map_err(io::Error::other)?;
             }
@@ -381,7 +469,7 @@ impl Photos {
                 capture.give_raw(frame.index).map_err(io::Error::other)?;
             }
         }
-        let newest = self.held.back().map(|(frame, _)| frame.sequence).filter(|_| self.workers.len() < WORKERS);
+        let newest = self.held.back().map(|(frame, _)| frame.sequence).filter(|_| self.queue.workers() < WORKERS);
         let later = |n: u32| self.burst_frame.is_none_or(|last| n.wrapping_sub(last) as i32 >= EVERY);
         if newest.is_some_and(later) {
             if let Some(reply) = self.burst.pop_front() {
@@ -395,6 +483,7 @@ impl Photos {
                     &buffers,
                     raw,
                     &taken,
+                    self.queue.burst.clone(),
                 );
             }
         }
@@ -412,7 +501,9 @@ impl Photos {
             series.shorten(&mut self.unused);
         }
         let Series { wanted, plan, frames, lit, .. } = series;
-        wanted.map_or(Ok(()), |wanted| self.develop(wanted, plan, frames, lit.is_some(), &buffers, raw, &taken))
+        wanted.map_or(Ok(()), |wanted| {
+            self.develop(wanted, plan, frames, lit.is_some(), &buffers, raw, &taken, self.queue.normal.clone())
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -425,8 +516,9 @@ impl Photos {
         buffers: &[DmaBuf],
         format: PixelFormat,
         taken: &Taken,
+        worker: Arc<()>,
     ) -> io::Result<()> {
-        let lent = frames.iter().map(|(frame, _)| frame.index).collect();
+        let loans = frames.iter().map(|(frame, _)| self.loan(frame.index)).collect();
         let own = |(frame, used): (Frame, Processing)| Ok((frame, buffers[frame.index as usize].try_clone()?, used));
         let photo = Raw {
             frames: frames
@@ -444,15 +536,30 @@ impl Photos {
             flash,
         };
         let (data, merged) = (self.tuning.clone().unwrap_or_default(), self.merged.clone());
-        let develop = move || reply(photo.develop(&data, merged.as_deref(), enlarge));
-        self.workers.push((thread::Builder::new().name("parfocal-photo".into()).spawn(develop)?, lent));
+        let develop = move || {
+            let mut photo = photo;
+            let result = if photo.frames.len() > 1 {
+                photo.save_raws(loans).and_then(|()| {
+                    // One merge at a time: its buffers and libraries can take almost a gigabyte.
+                    static MERGE: Mutex<()> = Mutex::new(());
+                    let _turn = MERGE.lock().unwrap_or_else(|e| e.into_inner());
+                    photo.develop(&data, merged.as_deref(), enlarge)
+                })
+            } else {
+                let result = photo.develop(&data, merged.as_deref(), enlarge);
+                drop(loans);
+                result
+            };
+            drop(worker);
+            reply(result);
+        };
+        thread::Builder::new().name("parfocal-photo".into()).spawn(develop)?;
         Ok(())
     }
 
     fn begin(
         &mut self,
         wanted: Wanted,
-        room: usize,
         control: &mut ControlLoop,
         expose: impl FnOnce(&[f32]) -> io::Result<Vec<Decision>>,
     ) {
@@ -483,9 +590,6 @@ impl Photos {
                     chosen = plan(Wish::Plain);
                 }
             }
-        }
-        if chosen.kind == Kind::Night && chosen.exposures().len() > room {
-            chosen = Plan::equal(Kind::Night, room);
         }
         let number = |stop: Option<f32>| stop.and_then(|s| stops.iter().position(|v| *v == s)).map(|i| i as u8);
         let mut missing: VecDeque<_> = match chosen.exposures() {
@@ -542,7 +646,9 @@ impl Series {
     }
 
     fn take(&mut self, frame: Frame, used: Processing, control: &mut ControlLoop) -> Option<(Frame, Processing)> {
-        if self.missing.front() == Some(&used.series) {
+        // An exposure number left in the sensor from the previous series can mean a different exposure.
+        let ours = used.series.is_none() || self.asked.is_some() || self.lit.is_some();
+        if ours && self.missing.front() == Some(&used.series) {
             self.missing.pop_front();
             self.frames.push((frame, used));
             return None;
@@ -581,6 +687,17 @@ pub(crate) struct Raw {
 }
 
 impl Raw {
+    // A processor failure can make the developer read all the frames again.
+    fn save_raws(&mut self, loans: Vec<Arc<()>>) -> io::Result<()> {
+        for ((_, raw, _), _loan) in self.frames.iter_mut().zip(loans) {
+            let saved = DmaBuf::allocate(raw.size()).map_err(io::Error::other)?;
+            // SAFETY: the loan excludes the driver, and only this worker knows the copy.
+            unsafe { saved.write(&raw.map().map_err(io::Error::other)?).map_err(io::Error::other)? };
+            *raw = saved;
+        }
+        Ok(())
+    }
+
     pub fn frame(self) -> io::Result<RawFrame> {
         let format = self.format;
         let order = BayerOrder::ALL.into_iter().find(|order| order.packed() == format.fourcc);
@@ -672,6 +789,64 @@ mod tests {
     use super::*;
     use crate::service::tests::decision_for_tests;
     use parfocal_3a::SensorRange;
+
+    #[test]
+    fn three_photos_can_develop_but_only_one_can_collect() {
+        let mut photos = Photos::default();
+        let mut workers = vec![];
+        for _ in 0..3 {
+            assert!(photos.fits(Order::Normal));
+            photos.ask(Box::new(drop), false, vec![]);
+            assert!(photos.collecting());
+            assert!(!photos.fits(Order::Normal));
+            photos.wanted.take();
+            workers.push(photos.queue.normal.clone());
+            assert!(!photos.collecting());
+            assert!(!photos.fits(Order::Full));
+            assert!(!photos.fits(Order::Burst));
+        }
+        assert!(!photos.fits(Order::Normal));
+        photos.forget_frames();
+        assert!(!photos.fits(Order::Normal));
+        workers.remove(1);
+        assert!(photos.fits(Order::Normal));
+        drop(workers);
+        assert!(!photos.busy());
+        let reply = photos.alone::<()>(Box::new(drop));
+        assert!(!photos.fits(Order::Normal) && !photos.fits(Order::Burst));
+        reply(());
+        assert!(!photos.busy());
+        photos.ask_lit(Box::new(drop), false, vec![], decision_for_tests());
+        assert!(photos.collecting());
+        photos.cancel();
+        assert!(!photos.collecting() && !photos.busy());
+    }
+
+    #[test]
+    fn each_raw_returns_once_even_if_a_worker_fails_or_outlives_the_pool() {
+        let mut photos = Photos::default();
+        let mut loans: Vec<_> = (0..7).map(|i| photos.loan(i)).collect();
+        loans.remove(2);
+        photos.reclaim();
+        assert_eq!(photos.unused, [2]);
+        loans.drain(2..4);
+        photos.reclaim();
+        assert_eq!(photos.unused, [2, 3, 4]);
+        drop(loans);
+        photos.reclaim();
+        photos.reclaim();
+        photos.unused.sort_unstable();
+        assert_eq!(photos.unused, [0, 1, 2, 3, 4, 5, 6]);
+        let old = photos.loan(0);
+        photos.forget_frames();
+        let new = photos.loan(0);
+        drop(old);
+        photos.reclaim();
+        assert!(photos.unused.is_empty());
+        drop(new);
+        photos.reclaim();
+        assert_eq!(photos.unused, [0]);
+    }
 
     #[test]
     fn discarded_raw_frames_go_back_to_the_driver() {
