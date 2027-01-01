@@ -361,7 +361,10 @@ impl ExposureService {
                 return Ok(None);
             }
             let gains = [photo.gain, photo.isp_gain, photo.safe_gain];
-            if !gains.iter().all(|v| v.is_finite() && *v > 0.0) || !photo.contrast.is_finite() {
+            if !fields.sensor_controls(at)
+                || !gains.iter().all(|v| v.is_finite() && *v > 0.0)
+                || !photo.contrast.is_finite()
+            {
                 return Err(unknown("photo exposure"));
             }
             Ok(Some(photo))
@@ -392,6 +395,11 @@ fn add_known_blocks(data: &[u8], request: &mut Vec<u8>) -> Option<()> {
 pub(crate) struct Fields<'a>(pub &'a [u8]);
 
 impl Fields<'_> {
+    fn sensor_controls(&self, at: usize) -> bool {
+        let [frame, lines, analogue, digital] = [0, 4, 8, 12].map(|i| self.long(at + i));
+        (1..=frame).contains(&lines) && [frame, analogue, digital].iter().all(|&v| i32::try_from(v).is_ok())
+    }
+
     pub fn long(&self, at: usize) -> u32 {
         u32::from_le_bytes([0, 1, 2, 3].map(|i| self.0[at + i]))
     }
@@ -469,7 +477,7 @@ fn decision(data: &[u8]) -> io::Result<Decision> {
         // What the image processor can take: 4 bits before the point, factors below 64
         && light.matrix.is_none_or(|m| m.iter().all(|v| v.abs() < 15.9))
         && light.tones.is_none_or(|t| t[..64].iter().all(|v| *v < 1 << 18) && t[64..].iter().all(|v| (*v as i32).unsigned_abs() < 1 << 25))
-        && decision.exposure_lines > 0;
+        && fields.sensor_controls(16);
     valid.then_some(decision).ok_or_else(|| unknown("decision"))
 }
 
@@ -701,6 +709,16 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn sensor_controls_fit_signed_driver_values() {
+        for at in [16, 20, 24, 28] {
+            let mut answer = reply(5, 9, 2000);
+            answer[at..at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+            assert!(decision(&answer).is_err());
+        }
+        assert!(decision(&reply(5, 9, 3501)).is_err());
+    }
+
+    #[test]
     fn refuses_the_most_negative_tone_slope() {
         let mut answer = bright(reply(5, 9, 2000), [0; 3]);
         answer[3] = b'3';
@@ -759,6 +777,10 @@ pub(crate) mod tests {
             }
             client.write_all(&answer).unwrap();
             client.read_exact(&mut request).unwrap();
+            answer[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
+            client.write_all(&answer).unwrap();
+            client.read_exact(&mut request).unwrap();
+            answer[12..16].copy_from_slice(&2000u32.to_le_bytes());
             answer[24..28].copy_from_slice(&f32::NAN.to_le_bytes());
             client.write_all(&answer).unwrap();
         });
@@ -772,6 +794,7 @@ pub(crate) mod tests {
         let first = photos[0].unwrap();
         assert_eq!((first.gain, first.isp_gain, first.safe_gain, first.contrast), (4.0, 1.5, 3.5, 2.0));
         assert!(service.photos(&[None; 5]).is_err());
+        assert!(service.photos(&[None]).is_err());
         assert!(service.photos(&[None]).is_err());
         server.join().unwrap();
     }
