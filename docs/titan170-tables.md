@@ -26,5 +26,5 @@ in frames of the main sensor with its test pattern.
 
 A gain that no code has becomes the nearest one, at most 9.1% away (44/16
 becomes 48/16). So the scale is not rounded before. The widths of the
-kernels are a choice, not a measurement: a Gaussian with a sigma of 3/8 to
-6/8 of the kernel's radius, from the finest to the coarsest grain.
+kernels, 0.55 to 0.75 of the radius, are not properties of the hardware:
+with them, as much noise is left as with the kernels that Android uses.

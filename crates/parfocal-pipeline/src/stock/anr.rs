@@ -269,6 +269,6 @@ mod tests {
             let hash = |hash: u64, value: &u32| (hash ^ u64::from(*value)).wrapping_mul(0x100_0000_01b3);
             sum = sum.wrapping_add(out.regs.iter().flatten().chain(&out.iq).fold(seed, hash));
         }
-        assert_eq!(sum, 0xc7ee_98fa_c18f_fcd6);
+        assert_eq!(sum, 0x48a24da9a1178628);
     }
 }

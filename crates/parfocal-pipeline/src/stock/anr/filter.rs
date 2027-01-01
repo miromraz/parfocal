@@ -109,7 +109,7 @@ fn luma_kernels(c: &Words, w: &mut Registers) {
         }
         _ => {
             if size != 0 {
-                w[192] = gaussian(c[KERNEL_GRAIN].min(3), if size <= 3 { size } else { 4 });
+                w[192] = gaussian(c[KERNEL_GRAIN], if size <= 3 { size } else { 4 });
             }
             [READY_MODE; 2]
         }
@@ -119,8 +119,8 @@ fn luma_kernels(c: &Words, w: &mut Registers) {
     w[195] = luma_derivatives(&c[LUMA_DERIVATIVES[0]..]);
 }
 
-/// A Gaussian that is wider for coarse grain. The widths are a choice. Measured is where the
-/// shifts act, that the hardware divides by the sum, and that only the first two shifts can be 3.
+/// A Gaussian whose width leaves as much noise as Android's kernel of that size does. Measured is
+/// where the shifts act, that the hardware divides by the sum, and that only the first two can be 3.
 fn gaussian(grain: u32, radius: u32) -> u32 {
     /// Of the pixels with each shift, the radius of the kernel and the squared distances.
     const PLACES: [(u32, &[u32]); 11] = [
@@ -136,7 +136,7 @@ fn gaussian(grain: u32, radius: u32) -> u32 {
         (4, &[32]),
         (4, &[17, 20, 25]),
     ];
-    let sigma = f64::from(radius * (3 + grain)) / 8.0;
+    let sigma = f64::from(radius) * [0.75, 0.75, 0.7, 0.55][grain.min(3) as usize];
     let wanted = PLACES.map(|(reach, squares)| {
         let sum: f64 = squares.iter().map(|square| (f64::from(*square) / (-2.0 * sigma * sigma)).exp()).sum();
         if reach <= radius {
@@ -361,7 +361,8 @@ mod tests {
 
     #[test]
     fn kernels_are_gaussians() {
-        assert_eq!(gaussian(0, 1), 0x7800_0003);
-        assert_eq!([0, 1, 2, 3].map(|grain| gaussian(grain, 4)), [0x2800_ccd9, 0x8_d4d9, 0x808_cc90, 0xa2b_5490]);
+        // Weights of 5, 2 and 1
+        assert_eq!(gaussian(0, 1), 0x0800_0008);
+        assert_eq!([0, 2, 3].map(|grain| gaussian(grain, 4)), [0xa2b_5490, 0x28_cc90, 0x29_54d9]);
     }
 }
