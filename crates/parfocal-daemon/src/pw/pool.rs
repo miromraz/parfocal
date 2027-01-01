@@ -69,6 +69,10 @@ impl Pool {
     }
 
     pub fn add(&mut self, raw: *mut pw_buffer) -> io::Result<()> {
+        // use_buffers can replace Busy without a Format change. Old readers still have the memory.
+        if self.slots.iter().any(|s| s.raw.is_null() && s.sent.is_some()) {
+            return Err(io::Error::other("PipeWire replaced buffers still in use"));
+        }
         let slot = self.slots.iter_mut().find(|s| s.raw.is_null()).ok_or_else(invalid)?;
         let f = self.choice.mode.format;
         // SAFETY: add_buffer supplies a live pw_buffer and writable SPA descriptors
@@ -310,5 +314,41 @@ pub(super) fn stream_error(stream: &Stream) {
     // safe wrapper requires a mutable Stream, unavailable through StreamRc.
     unsafe {
         pipewire::sys::pw_stream_set_error(stream.as_raw_ptr(), -libc::EIO, c"Camera stream failed".as_ptr());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replacing_buffers_without_format_retires_sent_memory() {
+        let mode = crate::output_modes(&[(128, 64)])[1];
+        let file = std::fs::File::open("/proc/self/exe").unwrap();
+        let memory = DmaBuf::from_fd(file.into()).unwrap();
+        let buffers = (0..3).map(|_| memory.try_clone().unwrap()).collect();
+        let mut pool = Pool::new(Choice { mode, dma: false }, buffers).unwrap();
+        // SAFETY: initialise the fields that add_buffer uses below.
+        let (mut raw, mut spa, mut busy, mut meta, mut data, mut chunk): (
+            pw_buffer,
+            spa_buffer,
+            spa_meta_busy,
+            spa_meta,
+            spa_data,
+            spa_chunk,
+        ) = unsafe { std::mem::zeroed() };
+        raw.buffer = &mut spa;
+        spa.n_datas = 1;
+        spa.datas = &mut data;
+        data.chunk = &mut chunk;
+        spa.n_metas = 1;
+        spa.metas = &mut meta;
+        meta.type_ = SPA_META_Busy;
+        meta.size = size_of::<spa_meta_busy>() as u32;
+        meta.data = ptr::from_mut(&mut busy).cast();
+        pool.add(&mut raw).unwrap();
+        pool.slots[0].sent = Some(1);
+        pool.remove(&mut raw);
+        assert!(pool.add(&mut raw).is_err());
     }
 }
