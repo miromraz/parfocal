@@ -2,6 +2,7 @@
 //! (LRME). The driver of both is not in mainline yet.
 
 use crate::{
+    photo::check,
     stock::{
         motion::smaller,
         video::{without_grain, Video, PASSES, TF_RESET},
@@ -22,6 +23,8 @@ const PROCESSOR: &str = "qcom-icp-ipe-video";
 pub(crate) const SIMPLE: &str = "qcom-icp-ipe";
 const ESTIMATOR: &str = "qcom-lrme";
 const PAGE: u32 = 4096;
+/// After so many lost pictures in a row, the GPU has to do without this processor.
+const GIVE_UP: u32 = 10;
 const NV12: FourCc = FourCc(u32::from_le_bytes(*b"NV12"));
 
 /// A picture size that the processor has a program for.
@@ -151,6 +154,8 @@ pub(crate) struct Ipe {
     target: u32,
     last: Option<(u32, u32)>,
     remembered: Option<u32>,
+    /// Since the last picture that came out.
+    failed: u32,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -215,6 +220,7 @@ impl Ipe {
             target: 0,
             last: None,
             remembered: None,
+            failed: 0,
         };
         Ok((ipe, format))
     }
@@ -277,6 +283,10 @@ impl Ipe {
         if let Some(good) = self.processor.finish()? {
             let Some(Job { frame, .. }) = self.jobs.pop_front() else { unreachable!("it works on the first job") };
             self.remembered = good.then_some(frame.sequence);
+            self.failed = if good { 0 } else { self.failed + 1 };
+            if self.failed == GIVE_UP {
+                check(good, PROCESSOR)?;
+            }
             done = Some(Done {
                 input: frame.index,
                 frame: Frame { index: self.target, bytes_used: self.size, corrupt: !good, ..frame },
