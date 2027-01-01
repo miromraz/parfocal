@@ -13,6 +13,7 @@ lens = { min = 187, max = 759, default = 282 }
 # Fitted on the pictures of a Galaxy A52, see docs/own-tuning.md.
 lens_falloff = [3.1, 0.45]
 tones = { contrast = 1.46, knee = 0.18 }
+colours = [[1.71, -0.44, -0.27], [-0.38, 1.92, -0.54], [-0.06, -0.42, 1.48]]
 # Exposure and colours follow what stock Android on the Galaxy A52 answers to computed scenes, see docs/own-control.md.
 colour_response = [1.0, 1.0]
 
