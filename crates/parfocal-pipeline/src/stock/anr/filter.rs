@@ -64,46 +64,36 @@ const CHROMA_GAINS: [[u32; 4]; 4] = [[16, 16, 16, 16], [16, 19, 26, 29], [16, 25
 
 /// A code of 6 bits for each kernel size. The other registers have 3/4 and 1/2 of the gains.
 fn flatness_gains(scale: u32, gains: &[[u32; 4]]) -> [u32; 3] {
-    /// The scales 16 to 80 in the steps that the original has.
-    const STEPS: [u32; 65] = [
-        16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 32, 32, 33, 34, 35,
-        36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55,
-        56, 64, 64, 64, 64, 64, 64, 64, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75,
-        76, 77, 78, 79, 80,
-    ];
-    /// What the hardware calls a gain of 0 to 80 16ths.
-    const CODES: [u32; 81] = [
-        32, 32, 32, 35, 35, 35, 35, 35, 35, 35, 36, 36, 36, 37, 37, 38, 42, 6, 5, 4,
-        4, 4, 3, 3, 3, 3, 44, 44, 44, 45, 45, 46, 2, 14, 13, 12, 12, 12, 11, 11,
-        11, 11, 11, 11, 1, 1, 1, 1, 1, 1, 1, 1, 51, 51, 51, 51, 51, 51, 52, 52,
-        52, 53, 53, 54, 9, 22, 21, 20, 20, 20, 19, 19, 19, 19, 19, 19, 0, 0, 0, 0,
-        0,
-    ];
-    let step = STEPS[scale.clamp(16, 80) as usize - 16];
+    let scale = scale.clamp(16, 80);
     let mut words = [0; 3];
     for (i, row) in gains.iter().enumerate() {
-        let (low, high, part) = match step {
-            0..=30 => (row[0], row[1], step - 16),
-            31..=56 => (row[1], row[2], (step - 32) >> 1),
-            _ => (row[2], row[3], step - 64),
+        let (low, high, part) = match scale {
+            0..=31 => (row[0], row[1], scale - 16),
+            32..=63 => (row[1], row[2], (scale - 32) >> 1),
+            _ => (row[2], row[3], scale - 64),
         };
         let gain = (((high - low) * part + (low << 4)) >> 4).min(80);
         for (word, gain) in words.iter_mut().zip([gain, ((gain * 3) >> 2).max(16), (gain >> 1).max(16)]) {
-            *word |= CODES[gain as usize] << (6 * i);
+            *word |= gain_code(gain) << (6 * i);
         }
     }
     words
 }
 
+/// The code with the nearest gain in 16ths. The hardware adds or subtracts two powers of two.
+/// Measured on a Galaxy A52 on 2027-01-01, see docs/titan170-tables.md.
+fn gain_code(gain: u32) -> u32 {
+    let distance = |code: &u32| {
+        let (first, second) =
+            ([16, 32, 64, 16][((code >> 3) & 3) as usize], [64, 32, 16, 8, 4, 2, 1, 16][(code & 7) as usize]);
+        let has: u32 = if code >> 5 == 0 { first + second } else { first.saturating_sub(second) };
+        (has.max(gain) << 16) / has.min(gain).max(1)
+    };
+    (0..64).min_by_key(distance).unwrap_or(0)
+}
+
 /// From the tuning, unless the weights add up to more than 256, or ready ones.
 fn luma_kernels(c: &Words, w: &mut Registers) {
-    /// Finished registers by grain and by the size of the edge kernel (other, 1, 2, 3).
-    const READY: [[u32; 4]; 4] = [
-        [0xa2b5490, 0x8000008, 0x18004cd9, 0x1008cc90],
-        [0xa2b5490, 0x8000008, 0x18004cd9, 0x1008cc90],
-        [0x28cc90, 0x2800005a, 0x10002290, 0x954d9],
-        [0x2954d9, 0x5800005b, 0x18000299, 0x1000ccd9],
-    ];
     const READY_MODE: u32 = 2;
     let size = c[EDGE_KERNEL_SIZE];
     let flat_size = if c[MANUAL_KERNEL] != 0 { c[FLAT_KERNEL_SIZE] } else { 0 };
@@ -119,7 +109,7 @@ fn luma_kernels(c: &Words, w: &mut Registers) {
         }
         _ => {
             if size != 0 {
-                w[192] = READY[c[KERNEL_GRAIN].min(3) as usize][if size <= 3 { size as usize } else { 0 }];
+                w[192] = gaussian(c[KERNEL_GRAIN], if size <= 3 { size } else { 4 });
             }
             [READY_MODE; 2]
         }
@@ -129,10 +119,56 @@ fn luma_kernels(c: &Words, w: &mut Registers) {
     w[195] = luma_derivatives(&c[LUMA_DERIVATIVES[0]..]);
 }
 
+/// A Gaussian whose width leaves as much noise as Android's kernel of that size does. Measured is
+/// where the shifts act, that the hardware divides by the sum, and that only the first two can be 3.
+fn gaussian(grain: u32, radius: u32) -> u32 {
+    /// Of the pixels with each shift, the radius of the kernel and the squared distances.
+    const PLACES: [(u32, &[u32]); 11] = [
+        (1, &[1]),
+        (1, &[2]),
+        (2, &[4]),
+        (2, &[8]),
+        (2, &[5]),
+        (3, &[9]),
+        (3, &[18]),
+        (3, &[10, 13]),
+        (4, &[16]),
+        (4, &[32]),
+        (4, &[17, 20, 25]),
+    ];
+    let sigma = f64::from(radius) * [0.75, 0.75, 0.7, 0.55][grain.min(3) as usize];
+    let wanted = PLACES.map(|(reach, squares)| {
+        let sum: f64 = squares.iter().map(|square| (f64::from(*square) / (-2.0 * sigma * sigma)).exp()).sum();
+        if reach <= radius {
+            sum / squares.len() as f64
+        } else {
+            0.0
+        }
+    });
+    let sum =
+        |weights: &[f64; 11]| weights.iter().zip(SHIFTS).map(|(w, (_, pixels))| w * f64::from(pixels)).sum::<f64>();
+    let all = 1.0 + sum(&wanted);
+    let kernel = |centre: u32| {
+        let mut values = [0; 12];
+        values[0] = centre;
+        let mut weights = [0.0; 11];
+        for (i, wanted) in wanted.iter().enumerate().filter(|(_, wanted)| **wanted > 0.0) {
+            values[i + 1] =
+                (f64::from(centre) * wanted).log2().round().clamp(0.0, if i < 2 { 3.0 } else { 2.0 }) as u32;
+            weights[i] = f64::from(1 << values[i + 1]);
+        }
+        let total = f64::from(centre) + sum(&weights);
+        let errors = std::array::from_fn(|i| (weights[i] / total - wanted[i] / all).powi(2));
+        Some(((f64::from(centre) / total - 1.0 / all).powi(2) + sum(&errors), manual_kernel(&values)?))
+    };
+    (4..48).filter_map(kernel).min_by(|a, b| a.0.total_cmp(&b.0)).map_or(0, |(_, word)| word)
+}
+
+/// Where each shift is, and how many pixels have that weight.
+const SHIFTS: [(u32, u32); 11] =
+    [(3, 4), (6, 4), (9, 4), (11, 4), (13, 8), (15, 4), (17, 4), (19, 16), (21, 4), (23, 4), (25, 24)];
+
 fn manual_kernel(values: &[u32]) -> Option<u32> {
-    /// Where each shift is, and how many pixels times 1/4 have that weight.
-    const SHIFTS: [(u32, u32); 11] =
-        [(3, 4), (6, 4), (9, 4), (11, 4), (13, 8), (15, 4), (17, 4), (19, 16), (21, 4), (23, 4), (25, 24)];
     let centre = values[0];
     let shift = match centre {
         32.. => 5,
@@ -309,5 +345,24 @@ fn chroma_thresholds(c: &Words, grey: Grey, w: &mut Registers) {
     if grey.round == 1 {
         w[223] = field(c[GREY_ROUND_SCALE], 0, 6);
         w[224] = field(c[GREY_ROUND_OFFSET], 0, 7);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codes_have_the_nearest_gain() {
+        // 1 + 4, 1 + 1, 2 - 1/2 and 4 - 1 of the hardware.
+        assert_eq!([80, 32, 24, 48].map(gain_code), [0, 2, 3, 1]);
+        assert_eq!([19, 22, 25, 44].map(gain_code), [20, 24, 24, 48].map(gain_code));
+    }
+
+    #[test]
+    fn kernels_are_gaussians() {
+        // Weights of 5, 2 and 1
+        assert_eq!(gaussian(0, 1), 0x0800_0008);
+        assert_eq!([0, 2, 3].map(|grain| gaussian(grain, 4)), [0xa2b_5490, 0x28_cc90, 0x29_54d9]);
     }
 }
