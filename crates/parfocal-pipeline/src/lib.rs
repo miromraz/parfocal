@@ -40,6 +40,16 @@ pub fn check_stock_tuning(data: &[u8]) -> Result<()> {
     }
 }
 
+/// Our own settings of the image processors in the form of the manufacturer's: for live pictures, and for photos
+/// from raw frames of this size and black level.
+pub fn own_tuning(processor: &parfocal_3a::Processor, black: f64, size: (u32, u32)) -> [Vec<u8>; 2] {
+    [stock::own::live(processor), stock::own::photo(processor, black, size)].map(|tree| {
+        let mut data = vec![];
+        tree.encode(&mut data);
+        data
+    })
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

@@ -4,7 +4,7 @@ use crate::{
     choice::Plan,
     helper::{Helper, Light},
     ipe::{existing, unpadded},
-    photo::{check, processors, rehearse, send, DEVELOPER, FINISHER, NV12, PYRAMID},
+    photo::{check, processors, raw_shot, rehearse, send, DEVELOPER, FINISHER, NV12, PYRAMID},
     stock::{
         bps::{bps, change_shading, shading_mesh},
         lens::Lens,
@@ -186,7 +186,7 @@ impl Developer {
     fn develop(&self, frames: &[(&DmaBuf, IspSettings)], plan: &Plan) -> Result<Made> {
         let raws = frames.iter().map(|(buffer, s)| Raw {
             buffer,
-            shot: shot(s),
+            shot: raw_shot(&self.tree, s),
             exposure_ns: s.exposure_ns,
             gain: s.gain,
             shading: s.shading_gains,

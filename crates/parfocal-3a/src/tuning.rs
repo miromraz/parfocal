@@ -34,6 +34,8 @@ pub struct Tuning {
     /// How strongly the sensor sees red and blue against green, compared with the Samsung GW1P.
     /// With this, white balance looks for the colours of usual lights. Without it, it makes the mean grey.
     pub colour_response: Option<[f32; 2]>,
+    /// For the image processors of Titan 170, where the manufacturer's tuning is missing.
+    pub processor: Option<Processor>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -112,6 +114,27 @@ pub struct Noise {
     pub black: [f32; 4],
     pub read: f32,
     pub shot: f32,
+}
+
+/// The noise of one pixel in sensor codes, and how strong the filters are.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Processor {
+    /// Standard deviation in the dark: a fixed part, and one that grows with the gain.
+    pub read: [f64; 2],
+    /// Variance for each code of signal and each step of gain.
+    pub shot: f64,
+    pub live: Strength,
+    pub photo: Strength,
+}
+
+/// `luma` and `chroma`: differences up to this many standard deviations of the noise are smoothed.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Strength {
+    pub luma: f64,
+    pub chroma: f64,
+    pub sharpness: f64,
 }
 
 impl NoiseModel {
@@ -250,6 +273,17 @@ impl Tuning {
                 return fail(
                     "noise needs rising gains, black below white and finite non-negative variance with positive slope",
                 );
+            }
+        }
+        if let Some(p) = &t.processor {
+            let strengths = [p.live, p.photo].map(|s| [s.luma, s.chroma, s.sharpness]);
+            let mut all = p.read.iter().chain([&p.shot]).chain(strengths.as_flattened());
+            if !all.all(|v| (0.0..=100.0).contains(v)) {
+                return fail("processor has a value outside 0 to 100");
+            }
+            // More does not fit into the processor's fields.
+            if [p.live, p.photo].iter().any(|s| s.sharpness > 2.0) {
+                return fail("processor has a sharpness above 2");
             }
         }
         if let Some([a, b]) = &t.calibration {
@@ -430,6 +464,7 @@ mod tests {
             format!("{MINIMAL}lens = {{ min = 9, max = 5, default = 7 }}"),
             format!("{MINIMAL}lens = {{ min = 5, max = 9, default = 0 }}"),
             MINIMAL.replace("bit_depth", "bit_dept"),
+            include_str!("../../../data/tuning/samsung,s5kgw1p.toml").replace("sharpness = 2.0", "sharpness = 2.1"),
             format!("{MINIMAL}[lens_shading]\ncolumns = 2\nrows = 2\nr = [1.0]\ngr = []\ngb = []\nb = []\n"),
         ];
         for text in bad {

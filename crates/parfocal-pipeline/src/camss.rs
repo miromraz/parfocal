@@ -566,7 +566,8 @@ impl CaptureBackend {
             program = program.or(of_whole(format, size));
             let (width, height) = (last.width, last.height);
             let nodes = metadata(graph, last_link.source.entity)?;
-            let stock = self.tuning.clone().map(|tree| Stock { tree, alone: program.is_none() });
+            let stock = self.tuning.clone().filter(|tree| tree.member("ife").is_some());
+            let stock = stock.map(|tree| Stock { tree, alone: program.is_none() });
             let readout = (format.width, format.height);
             let picture = program.map_or((width, height), |p| p.output);
             active.isp = Some(Titan170::open(nodes, readout, (width, height), picture, whole_readout, view, stock)?);

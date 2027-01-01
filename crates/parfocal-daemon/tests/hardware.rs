@@ -43,6 +43,7 @@ fn cameras() -> Vec<Found> {
             let sizes = camss::sizes(&graph, &camera).unwrap();
             let name = resolved.label.unwrap_or_else(|| camera.id.clone());
             let area = largest(&sizes).unwrap();
+            let stock = stock.map(|stock| stock.or_own(tuning.as_ref(), area));
             let processor = std::env::var_os("PARFOCAL_GPU").is_none()
                 && camss::processor(&graph, &camera)
                     .inspect_err(|e| eprintln!("{name}: {e}, the GPU makes the pictures"))

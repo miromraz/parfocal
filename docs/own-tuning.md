@@ -198,7 +198,52 @@ by signal level. Texture can look like noise in this estimate.
 The filter reduced fine variation but also lowered edge contrast.
 No chart was available to test the measured light line.
 
+## Own settings for BPS and IPE
+
+A `[processor]` section in a sensor's TOML file turns on the noise filters, the sharpening and the photo
+processors where there is no `.tree` file. It has the measured noise of the sensor and three strengths each
+for live pictures and photos. `stock/own.rs` makes the complete settings from them. Every part
+that is not listed here leaves the picture as it is.
+
+* IFE (live) or BPS (photo) apply black level, white balance, colour matrix and the sRGB curve.
+* The spatial filter of IPE smooths differences up to `luma` and `chroma` standard deviations of the noise.
+* The filter over time keeps up to 3/4 of the earlier picture where a place in the quarter-size picture
+  has changed by less than 1.5 levels plus two standard deviations of its noise.
+* The sharpening adds `sharpness` times the difference from a Gaussian mean of one pixel. 2 is the most.
+
+The noise of the main camera comes from raw frames of a Galaxy A52. The strengths were chosen on 1 January 2027 by
+comparing pictures with the Android pictures of the same raw frames, in three lights. Nothing was read
+from the manufacturer's tuning. All numbers below are for brightness from 0 to 255.
+
+|Main camera|Gain|Noise, darker / brighter flat parts|Colour noise U, V|Flicker|Detail, coarse to fine|Overshoot|
+|---|---:|---:|---:|---:|---:|---:|
+|Live 1440x1080, before the filters|31.75|2.55 / 2.10|8.3, 4.9|2.32|.21 .08 .05 .03|3 %|
+|ours|31.75|0.81 / 0.69|0.7, 0.5|0.59|.28 .14 .09 .05|14 %|
+|Android|31.75|4.02 / 2.89|1.7, 0.8|2.02|.29 .18 .13 .07|28 %|
+|Live, before the filters|60.8|3.86 / 3.98|9.2, 7.9|4.03|.23 .16 .13 .11|8 %|
+|ours|60.8|0.58 / 2.28|0.7, 0.6|0.53|.24 .18 .17 .13|5 %|
+|Android|60.8|3.10 / 3.48|1.0, 1.1|2.38|.22 .10 .08 .07|10 %|
+|Photo 4624x3468, GPU path|31.75|3.87 / 4.80|20.5, 13.9|—|.25 .16 .12 .08|7 %|
+|ours|31.75|1.59 / 1.85|0.1, 0.1|—|.24 .17 .16 .10|8 %|
+|Android|31.75|3.32 / 1.60|0.2, 0.0|—|.34 .16 .10 .07|36 %|
+|Photo, GPU path|60.8|4.52 / 7.97|16.2, 12.3|—|.60 .43 .28 .14|—|
+|ours|60.8|1.45 / 3.53|0.5, 0.3|—|.24 .00 .00 .00|—|
+|Android|60.8|3.11 / 2.56|0.2, 0.1|—|.24 .23 .17 .08|—|
+
+* The live rows start from recorded inputs of IPE. Brightness and colours were first fitted to the Android
+  picture, in place of our own IFE. The GPU path was calculated on a PC. Before the comparison, photos got the
+  large-scale brightness and a linear fit of the colours of the Android photo.
+* Detail is the amplitude in textured blocks for four bands up to half a cycle per pixel, against a coarser band,
+  with the noise of flat blocks subtracted. At the highest gain that leaves nothing of the three finer bands in our photo.
+* Our photos have no local tone mapping. Before the fit the mean was 56 instead of 104 at gain 31.75, 21 instead
+  of 36 at 60.8.
+
+The programs of both photo processors and of the filter over time still need the driver's template files,
+which come from Android.
+
 ## Hardware limits
+
+This section is from before the settings above and still holds for the other cameras.
 
 The tree-free IFE already accepts a black offset, gains, matrix, sRGB and
 lens grid. It now receives interpolated grids. The public BPS and IPE paths
