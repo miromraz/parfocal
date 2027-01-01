@@ -133,7 +133,6 @@ fn developer(black: f64, (width, height): (u32, u32)) -> Tree {
         ("bls", by_gain(by_cct(list([16.0 * black, 0.0, 0.0, 0.0, 0.0])))),
         ("abf", by_contrast(list(raw_noise))),
         ("abf_anchors", list((1..=5).map(f64::from))),
-        ("gic_noise", by_gain(fill(0.0, 1))),
         ("pdpc", by_contrast(list(dots))),
         ("demosaic", bytes(&[128, 128, 0, 0, 0x101, 0x101])),
         ("cst", bytes(&brightness)),
