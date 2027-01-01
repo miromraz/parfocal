@@ -70,7 +70,7 @@ const UHD_COLUMNS: u32 = 3264;
 const METER: (u32, u32) = (32, 32);
 // Main on the Galaxy A52 can need two seconds, even after waiting for a previous close.
 const STARTUP: Duration = Duration::from_secs(8);
-const STALLED: Duration = Duration::from_secs(2);
+pub(crate) const STALLED: Duration = Duration::from_secs(2);
 /// The GPU needs a tenth of this for the largest picture.
 const GPU_STUCK: Duration = Duration::from_secs(1);
 const PROCESSING: usize = 2;
@@ -110,6 +110,10 @@ impl SharedDevice {
         }
         owners.insert(sensor, Arc::downgrade(owner));
         true
+    }
+
+    pub fn busy(&self) -> bool {
+        self.owners.lock().unwrap().values().any(|o| o.strong_count() > 0)
     }
 
     fn get(&self) -> io::Result<Arc<CaptureDevice>> {
@@ -795,6 +799,7 @@ impl SoftIspCamera {
         let worker = start_worker(r.cancelled.clone(), move || {
             job.check()?;
             let device = device.get()?;
+            job.check()?;
             let backend = if generic { CaptureBackend::generic(device) } else { CaptureBackend::new(device) };
             let mut isp = VulkanIsp::new()?;
             isp.import_output(&job.outputs, job.mode.format)?;
@@ -802,34 +807,6 @@ impl SoftIspCamera {
         })?;
         self.running.as_mut().unwrap().worker = Some(worker);
         Ok(())
-    }
-
-    fn starting(&mut self, mode: Mode, outputs: Arc<[DmaBuf]>) {
-        let (raws, hdr) = (self.raws(mode), self.merges(mode));
-        self.running = Some(Running {
-            mode,
-            parts: None,
-            worker: None,
-            start_by: Instant::now() + STARTUP,
-            cancelled: Arc::default(),
-            free: (0..outputs.len() as u32).collect(),
-            lent: HashSet::new(),
-            outputs,
-            waiting: VecDeque::new(),
-            processing: VecDeque::new(),
-            photos: Photos::new(&self.stock.photos, &self.stock.merged, self.photo_mode, self.lending),
-            all_pixels: None,
-            flash: None,
-            led: Led::new(self.flash.clone()),
-            raws,
-            hdr,
-            used: None,
-            pictures: VecDeque::new(),
-            last_frame: Instant::now(),
-            restarts: 0,
-            first_sequence: 0,
-            next_sequence: 0,
-        });
     }
 
     fn job(&self, mode: Mode, cancelled: Arc<AtomicBool>, outputs: Arc<[DmaBuf]>) -> Job {
@@ -1726,19 +1703,56 @@ fn requeue(capture: &mut impl PipelineBackend, frame: &Frame) -> io::Result<()> 
     Ok(())
 }
 
-impl CameraStream for SoftIspCamera {
-    fn start(&mut self, mode: Mode) -> io::Result<()> {
+impl SoftIspCamera {
+    pub(crate) fn start_with(&mut self, mode: Mode, outputs: Arc<[DmaBuf]>) -> io::Result<()> {
         self.stop();
         if self.stopped.is_some_and(|at| at.elapsed() > SAME_APP) {
             let automatic = self.reached.filter(|_| !self.manual_exposure);
             self.reached = automatic.map(|(r, line_ns)| (r.exposure.into(), line_ns));
         }
         self.forget();
-        // From the heap and not from the GPU, whose memory has no CPU cache: recorders copy every picture.
-        let output = |_| DmaBuf::allocate(mode.format.size as usize).map_err(io::Error::other);
-        let outputs: Arc<[DmaBuf]> = (0..pool(mode)).map(output).collect::<io::Result<_>>()?;
         self.starting(mode, outputs);
         self.try_start()
+    }
+
+    fn starting(&mut self, mode: Mode, outputs: Arc<[DmaBuf]>) {
+        let (raws, hdr) = (self.raws(mode), self.merges(mode));
+        self.running = Some(Running {
+            mode,
+            parts: None,
+            worker: None,
+            start_by: Instant::now() + STARTUP,
+            cancelled: Arc::default(),
+            free: (0..outputs.len() as u32).collect(),
+            lent: HashSet::new(),
+            outputs,
+            waiting: VecDeque::new(),
+            processing: VecDeque::new(),
+            photos: Photos::new(&self.stock.photos, &self.stock.merged, self.photo_mode, self.lending),
+            all_pixels: None,
+            flash: None,
+            led: Led::new(self.flash.clone()),
+            raws,
+            hdr,
+            used: None,
+            pictures: VecDeque::new(),
+            last_frame: Instant::now(),
+            restarts: 0,
+            first_sequence: 0,
+            next_sequence: 0,
+        });
+    }
+}
+
+pub(crate) fn allocate(mode: Mode) -> io::Result<Arc<[DmaBuf]>> {
+    // From the heap and not from the GPU, whose memory has no CPU cache: recorders copy every picture.
+    let output = |_| DmaBuf::allocate(mode.format.size as usize).map_err(io::Error::other);
+    (0..pool(mode)).map(output).collect()
+}
+
+impl CameraStream for SoftIspCamera {
+    fn start(&mut self, mode: Mode) -> io::Result<()> {
+        self.start_with(mode, allocate(mode)?)
     }
 
     fn buffers(&self) -> &[DmaBuf] {
@@ -1796,7 +1810,7 @@ impl Drop for SoftIspCamera {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::service::{
         tests::{greeting, reply, serve},
@@ -1807,7 +1821,7 @@ mod tests {
     use parfocal_pipeline::{ControlTiming, PhaseFrame, RawStatistics, FOCUS_BLOCK};
     use parfocal_v4l2::BayerOrder;
 
-    fn camera() -> SoftIspCamera {
+    pub(crate) fn camera() -> SoftIspCamera {
         use parfocal_discovery::Roots;
         use parfocal_v4l2::{DeviceInfo, RawTopology};
 

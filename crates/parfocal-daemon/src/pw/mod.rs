@@ -56,14 +56,14 @@ impl State {
             self.properties = self.fresh;
             self.control(false)?;
         }
-        let mut buffers = BufferOffer::default();
+        let mut buffers = BufferOffer { mapped: !choice.dma, ..Default::default() };
         (self.handler.borrow_mut())(FrontendEvent::Start {
             camera: &self.camera.id,
             mode: choice.mode,
             buffers: &mut buffers,
         })?;
-        let count = buffers.0.len();
-        match Pool::new(choice, buffers.0) {
+        let count = buffers.buffers.len();
+        match Pool::new(choice, buffers.buffers) {
             Ok(pool) => self.pool = Some(pool),
             Err(e) => {
                 (self.handler.borrow_mut())(FrontendEvent::Stop { camera: &self.camera.id })?;

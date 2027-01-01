@@ -12,6 +12,8 @@ mod service;
 mod session;
 mod shading_service;
 mod stream;
+mod worker;
+pub use worker::{wait, Worker};
 
 pub use daemon::{CameraStream, Daemon};
 pub use flash::Flash;
@@ -82,11 +84,14 @@ pub struct Controls {
 
 /// PipeWire needs the count before the callback of a Start returns.
 #[derive(Default)]
-pub struct BufferOffer(Vec<DmaBuf>);
+pub struct BufferOffer {
+    buffers: Vec<DmaBuf>,
+    mapped: bool,
+}
 
 impl BufferOffer {
     pub fn share_buffers(&mut self, buffers: &[DmaBuf]) -> io::Result<()> {
-        self.0 = buffers.iter().map(DmaBuf::try_clone).collect::<Result<_, _>>().map_err(io::Error::other)?;
+        self.buffers = buffers.iter().map(DmaBuf::try_clone).collect::<Result<_, _>>().map_err(io::Error::other)?;
         Ok(())
     }
 }
