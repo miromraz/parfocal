@@ -73,7 +73,7 @@ const QUICK_LOOKS: u32 = 5;
 /// Nothing reports that a login made the devices accessible.
 const SLOW: Duration = Duration::from_secs(10);
 
-type Devices = HashMap<PathBuf, Rc<SharedDevice>>;
+type Devices = HashMap<PathBuf, Arc<SharedDevice>>;
 
 #[derive(Default)]
 struct Scan {
