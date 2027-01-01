@@ -36,6 +36,16 @@ struct Slot {
     busy: *mut u32,
 }
 
+impl Slot {
+    fn holders(&self) -> u32 {
+        if self.busy.is_null() {
+            return 0;
+        }
+        // SAFETY: add_buffer found the aligned shared count, remove_buffer clears it.
+        unsafe { AtomicU32::from_ptr(self.busy) }.load(Ordering::Acquire)
+    }
+}
+
 pub(super) struct Pool {
     choice: Choice,
     slots: Vec<Slot>,
@@ -149,9 +159,7 @@ impl Pool {
         // require the producer's own reference to be the only remaining one.
         for (i, slot) in self.slots.iter_mut().enumerate() {
             if slot.dequeued && slot.sent.is_some_and(|cycle| self.cycle - cycle >= 2) {
-                // SAFETY: add_buffer found this aligned SPA_META_Busy counter.
-                // remove_buffer clears dequeued. PipeWire updates it atomically.
-                if unsafe { AtomicU32::from_ptr(slot.busy) }.load(Ordering::Acquire) == 1 {
+                if slot.holders() == 1 {
                     slot.sent = None;
                     self.returned = true;
                     release(i as u32)?;
@@ -165,14 +173,10 @@ impl Pool {
                 return Err(io::Error::new(io::ErrorKind::TimedOut, "all camera buffers pinned"));
             }
             if !self.suspending && since.elapsed() > patience {
-                // SAFETY: as above
-                let busy = |slot: &Slot| {
-                    unsafe { slot.busy.as_mut() }.map(|n| unsafe { AtomicU32::from_ptr(n) }.load(Ordering::Acquire))
-                };
                 let slots = self
                     .slots
                     .iter()
-                    .map(|s| format!("{}/{}", s.sent.map_or(0, |n| self.cycle - n), busy(s).unwrap_or(0)));
+                    .map(|s| format!("{}/{}", s.sent.map_or(0, |n| self.cycle - n), s.holders()));
                 eprintln!(
                     "parfocald: node {}: taking back all buffers, age/holders {}",
                     stream.node_id(),
@@ -347,8 +351,12 @@ mod tests {
         meta.size = size_of::<spa_meta_busy>() as u32;
         meta.data = ptr::from_mut(&mut busy).cast();
         pool.add(&mut raw).unwrap();
+        let count = unsafe { AtomicU32::from_ptr(ptr::addr_of_mut!(busy.count)) };
+        count.store(2, Ordering::Release);
+        assert_eq!(pool.slots[0].holders(), 2);
         pool.slots[0].sent = Some(1);
         pool.remove(&mut raw);
+        assert_eq!(pool.slots[0].holders(), 0);
         assert!(pool.add(&mut raw).is_err());
     }
 }
