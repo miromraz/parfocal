@@ -19,12 +19,15 @@ pub struct Own<'a> {
     black: f64,
     shading: Option<&'a LensShading>,
     tones: Option<Tones>,
+    /// How much the colour matrix strengthens the noise of brightness and of colours.
+    matrix: [f64; 2],
 }
 
 impl<'a> Own<'a> {
     pub fn of(tuning: &'a Tuning) -> Option<Self> {
         let black = tuning.black_level?[0].into();
-        Some(Self { processor: tuning.processor?, black, shading: tuning.shading(), tones: tuning.tones })
+        let matrix = tuning.matrix().map_or([1.0; 2], |rows| stronger(rows.map(|row| row.map(f64::from))));
+        Some(Self { processor: tuning.processor?, black, shading: tuning.shading(), tones: tuning.tones, matrix })
     }
 
     /// From light to the finished picture, both from 0 to 1.
@@ -56,6 +59,20 @@ impl<'a> Own<'a> {
     }
 }
 
+/// For equal noise in all three colours of the sensor.
+fn stronger(matrix: [[f64; 3]; 3]) -> [f64; 2] {
+    // BT.601.
+    const Y: [f64; 3] = [0.299, 0.587, 0.114];
+    const U: [f64; 3] = [-0.169, -0.331, 0.5];
+    const V: [f64; 3] = [0.5, -0.419, -0.081];
+    let square = |row: [f64; 3]| row.iter().map(|v| v * v).sum::<f64>();
+    let through = |row: [f64; 3]| std::array::from_fn(|i| (0..3).map(|j| row[j] * matrix[j][i]).sum());
+    [
+        (square(through(Y)) / square(Y)).sqrt(),
+        ((square(through(U)) + square(through(V))) / (square(U) + square(V))).sqrt(),
+    ]
+}
+
 pub fn srgb(light: f64) -> f64 {
     if light <= 0.003_130_8 {
         12.92 * light
@@ -75,7 +92,7 @@ struct Shares {
 }
 
 /// Measured on recorded frames of the Galaxy A52's main camera, 4624 pixels made 1440.
-const LIVE: Shares = Shares { luma: 0.26, chroma: 0.55, smaller: 0.3, smaller_chroma: 0.0 };
+const LIVE: Shares = Shares { luma: 0.17, chroma: 0.26, smaller: 0.3, smaller_chroma: 0.0 };
 /// Measured behind BPS on a computed grey picture with the noise of that camera.
 const PHOTO: Shares = Shares { luma: 0.67, chroma: 0.53, smaller: 0.25, smaller_chroma: 112.0 };
 
@@ -374,10 +391,11 @@ fn noise_words(own: &Own, shares: &Shares, strength: Strength, gain: f64, pass: 
         put(at + LEVELS + 8, &[most, 0.0]);
         put(at + LEVELS + 10, &[16.0, 0.0].repeat(pairs));
     };
-    let luma = noise.map(|n| n * shares.luma * LUMA_STEPS * strength.luma);
-    let chroma = noise.map(|n| n * shares.chroma * strength.chroma);
+    let [luma_noise, chroma_noise] = [shares.luma * own.matrix[0], shares.chroma * own.matrix[1]];
+    let luma = noise.map(|n| n * luma_noise * LUMA_STEPS * strength.luma);
+    let chroma = noise.map(|n| n * chroma_noise * strength.chroma);
     // How much brightness may differ where colours are smoothed.
-    let near = noise.map(|n| n * shares.luma * LUMA_STEPS * 3.0);
+    let near = noise.map(|n| n * luma_noise * LUMA_STEPS * 3.0);
     let [by_luma, others @ ..] = anr::LUMA_THRESHOLDS;
     table(by_luma, luma, 1023.0, 5);
     others.map(|at| table(at, [255.0; LEVELS], 255.0, 2));
@@ -458,7 +476,7 @@ fn over_time(own: &Own, shares: &Shares, photo: bool) -> Tree {
 fn allowed_difference(own: &Own, shares: &Shares, gain: f64) -> f64 {
     const DARK_GREY: f64 = 48.0;
     const HALF: f32 = 0.5;
-    1.5 + 2.0 * own.noise(own.gain_at(gain, HALF), DARK_GREY) * shares.luma * shares.smaller
+    1.5 + 2.0 * own.noise(own.gain_at(gain, HALF), DARK_GREY) * shares.luma * own.matrix[0] * shares.smaller
 }
 
 /// The values of one size in the order of `tf::Settings`.
@@ -610,6 +628,11 @@ mod tests {
         for shown in [0.0, 0.01, 0.3, 0.9, 1.0] {
             assert!((own.shown(own.light(shown)) - shown).abs() < 1e-4, "{shown}");
         }
+        // Three times the colours, the same brightness.
+        let colourful = [[2.4, -1.2, -0.2], [-0.6, 1.8, -0.2], [-0.6, -1.2, 2.8]];
+        assert_eq!(stronger([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]), [1.0, 1.0]);
+        let [luma, chroma] = stronger(colourful);
+        assert!((luma - 1.0).abs() < 0.05 && (chroma - 3.0).abs() < 0.1, "{luma} {chroma}");
         // In the dark only brighter pixels are left of the noise.
         assert!((own.noise(64.0, 0.0) - 127.5 * own.shown((0.3 + 0.07 * 64.0) / 959.0)).abs() < 1e-6);
     }
