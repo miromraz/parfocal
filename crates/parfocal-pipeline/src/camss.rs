@@ -991,7 +991,10 @@ impl HardwareIspBackend for CaptureBackend {
     }
 
     fn shown(&mut self, sequence: u32) -> Result<Rect> {
-        self.isp()?.shown(sequence)
+        match self.photo() {
+            Some(photo) => Ok(photo.whole()),
+            None => self.isp()?.shown(sequence),
+        }
     }
 
     fn take_statistics(&mut self) -> Result<Option<FrameStats>> {

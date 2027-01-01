@@ -82,6 +82,10 @@ impl Photo {
         &self.outputs
     }
 
+    pub fn whole(&self) -> Rect {
+        Rect { left: 0, top: 0, width: self.raw.width, height: self.raw.height }
+    }
+
     pub fn give(&mut self, output: u32) -> Result<()> {
         give_output(&mut self.free, self.outputs.len(), None, output)?;
         self.develop()
