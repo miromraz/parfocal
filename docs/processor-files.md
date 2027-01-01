@@ -1,7 +1,8 @@
 # Files for the photo and video processors of the Galaxy A52
 
 The kernel driver of the two picture processors in the Snapdragon 720G (BPS and IPE) loads one file for each
-size and kind of job, `/lib/firmware/qcom/sm7125/a52q-bps-*.bin` and `a52q-ipe-*.bin`. parfocal makes them:
+size and kind of job, `/lib/firmware/qcom/sm7125/a52q-bps-*.bin` and `a52q-ipe-*.bin`. parfocal makes them. The Debian
+package does it when it is installed on the phone, otherwise run:
 
     sudo parfocal-ctl processor-files /lib/firmware/qcom/sm7125
 

@@ -30,8 +30,9 @@ into `/etc/parfocal/tuning`, where you can also put your own. Upgrades never tou
 that the package did not bring, and ask before they replace one that you changed. Both stay when you
 remove the package, and your own files even when you purge it.
 
-On the Galaxy A52, `sudo parfocal-ctl processor-files /lib/firmware/qcom/sm7125` writes what the driver of the
-photo and video processors loads, see `docs/processor-files.md`.
+On the Galaxy A52 the installation also writes what the driver of the photo and video processors loads into
+`/usr/lib/firmware/qcom/sm7125`, see `docs/processor-files.md`. Files that exist stay as they are, and these stay when you
+remove the package. The firmware `CAMERA_ICP.elf` has to come from your phone.
 
 ## Install without a package
 

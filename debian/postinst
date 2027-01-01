@@ -3,6 +3,10 @@ set -e
 
 #DEBHELPER#
 
+if [ "$1" = configure ] && grep -qsz '^samsung,a52q$' /proc/device-tree/compatible; then
+    parfocal-ctl processor-files /usr/lib/firmware/qcom/sm7125 >/dev/null || :
+fi
+
 if [ "$1" = configure ] && [ -d /run/systemd/system ]; then
     udevadm control --reload || :
     udevadm trigger --subsystem-match=media --subsystem-match=video4linux --subsystem-match=dma_heap || :
