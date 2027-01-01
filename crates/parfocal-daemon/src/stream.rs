@@ -20,7 +20,7 @@ use parfocal_softisp::{output_format, Demosaic, IspParams, SoftIsp, VulkanIsp, A
 use parfocal_v4l2::{DmaBuf, Frame, PixelFormat, Rect};
 use std::{
     cell::RefCell,
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     fs,
     io::{self, Read, Write},
     mem,
@@ -240,8 +240,10 @@ struct Running<C = CaptureBackend, I = VulkanIsp> {
     /// Starts capture. That takes two seconds for sensors with a long register list.
     worker: Option<JoinHandle<io::Result<Parts<C, I>>>>,
     cancelled: Arc<AtomicBool>,
-    outputs: Vec<DmaBuf>,
+    outputs: Arc<[DmaBuf]>,
     free: VecDeque<u32>,
+    /// Those that clients have.
+    lent: HashSet<u32>,
     /// Frames that no ISP had time for yet. A recording waits for it, a viewfinder skips them.
     waiting: VecDeque<Frame>,
     processing: VecDeque<Submitted>,
@@ -283,6 +285,8 @@ struct Started {
     control: ControlLoop,
     line_ns: f64,
     processed: bool,
+    /// The image processor writes into `outputs`, without the GPU.
+    direct: bool,
     raw: (u32, u32),
     aim: Aim,
     size: u32,
@@ -662,7 +666,7 @@ impl SoftIspCamera {
             r.first_sequence = r.next_sequence;
             r.photos.forget_frames();
             r.used = None;
-            let job = self.job(r.mode, r.cancelled.clone());
+            let job = self.job(r.mode, r.cancelled.clone(), r.outputs.clone());
             (r.raws, r.hdr) = (job.raws, job.plain.is_some());
             r.worker = Some(thread::Builder::new().name("parfocal-start".into()).spawn(move || {
                 capture.teardown().map_err(io::Error::other)?;
@@ -687,13 +691,16 @@ impl SoftIspCamera {
         }
         started.aim = aim;
         started.control.view_changed();
+        if started.direct {
+            return self.restart();
+        }
         if started.processed {
             return Ok(());
         }
         isp.set_crop(Some(aim.0))
     }
 
-    fn job(&self, mode: Mode, cancelled: Arc<AtomicBool>) -> Job {
+    fn job(&self, mode: Mode, cancelled: Arc<AtomicBool>, outputs: Arc<[DmaBuf]>) -> Job {
         let (hardware, stock) = self.stock.plan(mode);
         let plain = (stock, services_for(&self.services, mode, false));
         let merged = self.merges(mode).then(|| (self.stock.hdr.clone(), services_for(&self.services, mode, true)));
@@ -718,6 +725,7 @@ impl SoftIspCamera {
             mains_hz: self.mains_hz,
             kept: self.device.kept.borrow().clone(),
             cancelled,
+            outputs,
         }
     }
 }
@@ -777,6 +785,7 @@ struct Job {
     mains_hz: Option<u32>,
     kept: Kept,
     cancelled: Arc<AtomicBool>,
+    outputs: Arc<[DmaBuf]>,
 }
 
 impl Job {
@@ -1069,7 +1078,9 @@ fn capture(
         _ if records(mode) => RECORDER_BUFFERS,
         _ => CAPTURE_BUFFERS,
     };
-    let buffers = backend.allocate_dmabufs(count).map_err(io::Error::other)?;
+    let direct = processed && records(mode) && config.format == mode.format && raw == size && aim.0 == whole(raw);
+    let direct = direct && backend.write_into(&job.outputs).map_err(io::Error::other)?;
+    let buffers = if direct { &job.outputs } else { backend.allocate_dmabufs(count).map_err(io::Error::other)? };
     let count = buffers.len() as u32;
     let frame = config.format.stride * config.format.height;
     let bytes = if !processed {
@@ -1083,7 +1094,9 @@ fn capture(
         isp.set_crop(Some(aim.0))?;
         frame
     } else {
-        isp.import_processed(buffers, config.format)?;
+        if !direct {
+            isp.import_processed(buffers, config.format)?;
+        }
         if let Some(session) = &mut session {
             session.find_faces(&job.services, buffers, config.format);
         }
@@ -1094,12 +1107,13 @@ fn capture(
             .set_isp(&isp_settings(job.tuning.as_ref(), &control.processing(0), raw, line_ns, aim))
             .map_err(io::Error::other)?;
     }
-    for index in 0..count {
+    // `advance` gives the clients' buffers.
+    for index in 0..if direct { 0 } else { count } {
         backend.queue_request(index, &FrameControls::default()).map_err(io::Error::other)?;
     }
     job.check()?;
     backend.start().map_err(io::Error::other)?;
-    Ok((Started { control, line_ns, processed, raw, aim, size: bytes }, session))
+    Ok((Started { control, line_ns, processed, direct, raw, aim, size: bytes }, session))
 }
 
 /// CLOCK_MONOTONIC, like the times of frames.
@@ -1273,6 +1287,10 @@ fn aim(controls: Controls, area: (u32, u32), raw: (u32, u32), mode: Mode) -> Aim
     (shown, controls.window.map(|w| meter(w, (app, area), (shown, raw))))
 }
 
+fn whole((width, height): (u32, u32)) -> Rect {
+    Rect { left: 0, top: 0, width, height }
+}
+
 /// What a part of the unzoomed picture is of the largest raw size.
 fn of_area(part: Part, area: (u32, u32), mode: Mode) -> Part {
     let shown = view(None, area, (mode.format.width, mode.format.height));
@@ -1334,6 +1352,11 @@ impl<C: HardwareIspBackend, I: SoftIsp<Error = io::Error> + Send + 'static> Runn
         let Some(Parts { isp, capture, started, session }) = &mut self.parts else { return Ok(()) };
         if self.processing.front().is_some_and(|p| p.since.elapsed() > GPU_STUCK) {
             return Err(io::Error::new(io::ErrorKind::TimedOut, "the GPU does not finish"));
+        }
+        if started.direct {
+            for buffer in self.free.drain(..) {
+                capture.queue_request(buffer, &FrameControls::default()).map_err(io::Error::other)?;
+            }
         }
         let mut frames = vec![];
         while let Some(frame) = capture.handle_frame_done().map_err(io::Error::other)? {
@@ -1431,7 +1454,8 @@ impl<C: HardwareIspBackend, I: SoftIsp<Error = io::Error> + Send + 'static> Runn
         let (hidden, good): (Vec<_>, Vec<_>) =
             good.into_iter().partition(|f| started.control.processing(f.sequence).series.is_some());
         self.waiting.extend(good);
-        let room = (PROCESSING - self.processing.len()).min(self.free.len());
+        let room =
+            if started.direct { self.waiting.len() } else { (PROCESSING - self.processing.len()).min(self.free.len()) };
         let patience = match self.mode {
             mode if slow(mode) => SLOW_BUFFERS as usize / 2,
             mode if records(mode) => 2,
@@ -1443,11 +1467,11 @@ impl<C: HardwareIspBackend, I: SoftIsp<Error = io::Error> + Send + 'static> Runn
         }
         let mut last = None;
         for frame in self.waiting.drain(..room.min(self.waiting.len())) {
-            let output = self.free[0];
+            let output = if started.direct { frame.index } else { self.free[0] };
             let used = started.control.processing(frame.sequence);
             let whole = view(None, started.raw, (self.mode.format.width, self.mode.format.height));
             let mut zoom = f64::from(whole.width) / f64::from(started.aim.0.width);
-            if started.processed {
+            if started.processed && !started.direct {
                 let mut locate = |part| capture.locate(frame.sequence, part).map_err(io::Error::other);
                 let part = locate(started.aim.0)?;
                 isp.set_crop(Some(part))?;
@@ -1466,8 +1490,10 @@ impl<C: HardwareIspBackend, I: SoftIsp<Error = io::Error> + Send + 'static> Runn
                 demosaic: Demosaic::Bilinear,
                 meter: started.aim.1,
             };
-            isp.submit(frame.sequence, frame.index, output, &params)?;
-            self.free.pop_front();
+            if !started.direct {
+                isp.submit(frame.sequence, frame.index, output, &params)?;
+                self.free.pop_front();
+            }
             self.processing.push_back(Submitted { frame, output, zoom, since: Instant::now(), used });
             last = Some(frame);
         }
@@ -1481,10 +1507,14 @@ impl<C: HardwareIspBackend, I: SoftIsp<Error = io::Error> + Send + 'static> Runn
 
     fn collect(&mut self, finished: &mut Vec<Finished>) -> io::Result<()> {
         let Some(Parts { isp, capture, started, .. }) = &mut self.parts else { return Ok(()) };
-        while let Some(stats) = isp.finish()? {
+        while let Some(stats) =
+            if started.direct { (!self.processing.is_empty()).then_some(None) } else { isp.finish()?.map(Some) }
+        {
             let Submitted { frame, output: buffer, zoom, used, .. } =
                 self.processing.pop_front().ok_or_else(|| io::Error::other("the ISP finished an unknown frame"))?;
-            started.control.measured(&stats, &used);
+            if let Some(stats) = stats {
+                started.control.measured(&stats, &used);
+            }
             self.used = Some(used);
             let exposure_us = f64::from(used.exposure.lines) * started.line_ns / 1000.0;
             self.pictures.push_back((frame.timestamp_ns, exposure_us.round() as u32, zoom.max(1.0)));
@@ -1499,7 +1529,10 @@ impl<C: HardwareIspBackend, I: SoftIsp<Error = io::Error> + Send + 'static> Runn
                 light.try_into().unwrap()
             });
             finished.push(Finished { buffer, sequence, timestamp_ns: frame.timestamp_ns, light });
-            requeue(capture, &frame)?;
+            self.lent.insert(buffer);
+            if !started.direct {
+                requeue(capture, &frame)?;
+            }
             self.restarts = 0;
         }
         Ok(())
@@ -1524,6 +1557,8 @@ impl<C: HardwareIspBackend, I: SoftIsp<Error = io::Error> + Send + 'static> Runn
                 thread::sleep(Duration::from_millis(1));
             }
         }
+        // The next start hands out those that the image processor had.
+        self.free = (0..self.outputs.len() as u32).filter(|buffer| !self.lent.contains(buffer)).collect();
         Ok(())
     }
 
@@ -1555,12 +1590,12 @@ impl CameraStream for SoftIspCamera {
         let mut isp = VulkanIsp::new()?;
         // From the heap and not from the GPU, whose memory has no CPU cache: recorders copy every picture.
         let output = |_| DmaBuf::allocate(mode.format.size as usize).map_err(io::Error::other);
-        let outputs: Vec<_> = (0..pool(mode)).map(output).collect::<io::Result<_>>()?;
+        let outputs: Arc<[DmaBuf]> = (0..pool(mode)).map(output).collect::<io::Result<_>>()?;
         isp.import_output(&outputs, mode.format)?;
         let cancelled = Arc::<AtomicBool>::default();
         let device = self.device.get()?;
         let backend = if self.generic { CaptureBackend::generic(device) } else { CaptureBackend::new(device) };
-        let job = self.job(mode, cancelled.clone());
+        let job = self.job(mode, cancelled.clone(), outputs.clone());
         let (raws, hdr) = (job.raws, job.plain.is_some());
         let leaving = self.leaving.take();
         let worker = thread::Builder::new().name("parfocal-start".into()).spawn(move || {
@@ -1575,6 +1610,7 @@ impl CameraStream for SoftIspCamera {
             worker: Some(worker),
             cancelled,
             free: (0..outputs.len() as u32).collect(),
+            lent: HashSet::new(),
             outputs,
             waiting: VecDeque::new(),
             processing: VecDeque::new(),
@@ -1604,6 +1640,7 @@ impl CameraStream for SoftIspCamera {
         if !known || r.free.contains(&buffer) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "a client returned a buffer it does not have"));
         }
+        r.lent.remove(&buffer);
         r.free.push_back(buffer);
         Ok(())
     }
@@ -2098,6 +2135,7 @@ mod tests {
                     control: ControlLoop::new(range, None, frame_ns, None).unwrap(),
                     line_ns: range.line_ns,
                     processed: false,
+                    direct: false,
                     raw: (1920, 1080),
                     aim: (Rect { left: 0, top: 0, width: 1920, height: 1080 }, None),
                     size: 100,
@@ -2105,8 +2143,9 @@ mod tests {
             }),
             worker: None,
             cancelled: Arc::default(),
-            outputs: vec![],
+            outputs: [].into(),
             free: (0..OUTPUT_BUFFERS).collect(),
+            lent: HashSet::new(),
             waiting: VecDeque::new(),
             processing: VecDeque::new(),
             photos: Photos::default(),
@@ -2322,6 +2361,29 @@ mod tests {
         let large = [(3840, 2176, 30), (4032, 2272, 30), (1920, 1088, 60), (1280, 736, 240)];
         assert!(large.iter().all(|&(w, h, fps)| count(w, h, fps) == MORE_BUFFERS));
         assert!([(4032, 3024, 15), (2016, 1136, 30)].iter().all(|&(w, h, fps)| count(w, h, fps) == OUTPUT_BUFFERS));
+    }
+
+    #[test]
+    fn the_image_processor_writes_for_the_recorder() {
+        let mut r = running();
+        let p = parts(&mut r);
+        (p.started.processed, p.started.direct, p.isp.fail_submit) = (true, true, true);
+        let mut finished = vec![];
+        r.advance(None, &mut finished).unwrap();
+        assert_eq!(parts(&mut r).capture.queued, (0..OUTPUT_BUFFERS).collect::<Vec<_>>());
+        parts(&mut r).capture.ready.extend(0..3);
+        r.advance(None, &mut finished).unwrap();
+        assert_eq!(finished.iter().map(|f| (f.buffer, f.sequence)).collect::<Vec<_>>(), [(0, 0), (1, 1), (2, 2)]);
+        assert_eq!(parts(&mut r).capture.queued.len(), OUTPUT_BUFFERS as usize, "the clients have them");
+        r.lent.remove(&1);
+        r.free.push_back(1);
+        r.advance(None, &mut finished).unwrap();
+        assert_eq!(parts(&mut r).capture.queued.last(), Some(&1));
+        r.outputs = (0..OUTPUT_BUFFERS)
+            .map(|_| DmaBuf::from_fd(fs::File::open("/proc/self/exe").unwrap().into()).unwrap())
+            .collect();
+        r.drain().unwrap();
+        assert_eq!(r.free, [1, 3, 4, 5, 6, 7], "for the next start");
     }
 
     #[test]

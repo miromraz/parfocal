@@ -659,8 +659,9 @@ impl PipelineBackend for CaptureBackend {
             return Ok(photo.outputs());
         }
         let Some(ipe) = &mut active.ipe else { return Ok(active.pool.insert(node.into_pool(count)?).buffers()) };
+        let outputs = (0..count).map(|_| DmaBuf::allocate(ipe.size())).collect::<parfocal_v4l2::Result<_>>()?;
         let pool = active.pool.insert(node.into_pool(INPUTS)?);
-        ipe.allocate(pool.buffers(), count).inspect_err(|_| self.ipe_failed = true)?;
+        ipe.allocate(pool.buffers(), outputs).inspect_err(|_| self.ipe_failed = true)?;
         Ok(ipe.outputs())
     }
 
@@ -850,6 +851,17 @@ impl HardwareIspBackend for CaptureBackend {
 
     fn record(&mut self, recording: bool) {
         self.recording = recording;
+    }
+
+    fn write_into(&mut self, buffers: &[DmaBuf]) -> Result<bool> {
+        let active = self.active.as_mut().ok_or_else(not_ready)?;
+        let Some(ipe) = active.ipe.as_mut().filter(|ipe| buffers.iter().all(|b| b.size() >= ipe.size())) else {
+            return Ok(false);
+        };
+        let outputs = buffers.iter().map(DmaBuf::try_clone).collect::<parfocal_v4l2::Result<_>>()?;
+        let pool = active.pool.insert(active.node.take().ok_or_else(not_ready)?.into_pool(INPUTS)?);
+        ipe.allocate(pool.buffers(), outputs).inspect_err(|_| self.ipe_failed = true)?;
+        Ok(true)
     }
 
     fn raw_frames(&self) -> Option<(PixelFormat, BayerOrder, &[DmaBuf])> {

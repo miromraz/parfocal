@@ -211,7 +211,11 @@ impl Ipe {
         Ok((ipe, format))
     }
 
-    pub fn allocate(&mut self, inputs: &[DmaBuf], outputs: u32) -> Result<()> {
+    pub fn size(&self) -> usize {
+        self.size as usize
+    }
+
+    pub fn allocate(&mut self, inputs: &[DmaBuf], outputs: Vec<DmaBuf>) -> Result<()> {
         if inputs.iter().any(|b| b.size() < self.program.room() as usize) {
             return Err(Error::Unsupported("no room for the smaller copies of the picture".into()));
         }
@@ -220,10 +224,8 @@ impl Ipe {
         for input in inputs {
             self.inputs.push((input.try_clone()?, [memory(quarter)?, memory(sixteenth)?]));
         }
-        for _ in 0..outputs {
-            self.outputs.push(memory(self.size)?);
-        }
-        self.processor.start(inputs.len() as u32, outputs)?;
+        self.processor.start(inputs.len() as u32, outputs.len() as u32)?;
+        self.outputs = outputs;
         if let Some(estimator) = &mut self.estimator {
             estimator.converter.start(inputs.len() as u32, 1)?;
         }
@@ -321,7 +323,8 @@ impl Ipe {
             return Ok(());
         }
         let Some(Job { frame, shot, motion: Motion::Known(motion), .. }) = self.jobs.front_mut() else { return Ok(()) };
-        let Some(&target) = self.free.front() else { return Ok(()) };
+        // The last one that came back, to go round with few.
+        let Some(&target) = self.free.back() else { return Ok(()) };
         // The vectors only help if the processor remembers the frame that they start from.
         let vectors = motion.take().filter(|(since, _)| Some(*since) == self.remembered).map(|(_, vectors)| vectors);
         let mut controls = self.settings.controls(frame.sequence.wrapping_add(1), shot, vectors.as_deref())?;
@@ -345,7 +348,7 @@ impl Ipe {
         let input = if self.packed { &packed[..] } else { &planes[..if self.program.simple() { 1 } else { 3 }] };
         let output = [(&self.outputs[target as usize], self.size)];
         self.processor.run((frame.index, input), (target, &output), frame.timestamp_ns)?;
-        self.free.pop_front();
+        self.free.pop_back();
         self.target = target;
         Ok(())
     }
