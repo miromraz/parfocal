@@ -2,6 +2,7 @@
 
 use super::tuning::*;
 use super::{field, pack, On, Registers};
+use std::sync::LazyLock;
 
 pub fn filter(c: &Words, next: On, w: &mut Registers) {
     let on = On::of(c);
@@ -63,12 +64,13 @@ const CHROMA_SHARES: [u32; 4] = [0, 5, 14, 24];
 
 /// A code of 6 bits for each kernel size. The other registers have 3/4 and 1/2 of the gains.
 fn flatness_gains(scale: u32, shares: &[u32]) -> [u32; 3] {
+    static CODES: LazyLock<[u32; 81]> = LazyLock::new(|| std::array::from_fn(|gain| gain_code(gain as u32)));
     let more = scale.clamp(16, 80) - 16;
     let mut words = [0; 3];
     for (i, share) in shares.iter().enumerate() {
         let gain = 16 + more * share / 24;
         for (word, gain) in words.iter_mut().zip([gain, ((gain * 3) >> 2).max(16), (gain >> 1).max(16)]) {
-            *word |= gain_code(gain) << (6 * i);
+            *word |= CODES[gain as usize] << (6 * i);
         }
     }
     words
@@ -88,6 +90,9 @@ fn gain_code(gain: u32) -> u32 {
 
 /// From the tuning, unless the weights add up to more than 256, or ready ones.
 fn luma_kernels(c: &Words, w: &mut Registers) {
+    static KERNELS: LazyLock<[[u32; 4]; 4]> = LazyLock::new(|| {
+        std::array::from_fn(|grain| std::array::from_fn(|radius| gaussian(grain as u32, radius as u32 + 1)))
+    });
     const READY_MODE: u32 = 2;
     let size = c[EDGE_KERNEL_SIZE];
     let flat_size = if c[MANUAL_KERNEL] != 0 { c[FLAT_KERNEL_SIZE] } else { 0 };
@@ -103,7 +108,7 @@ fn luma_kernels(c: &Words, w: &mut Registers) {
         }
         _ => {
             if size != 0 {
-                w[192] = gaussian(c[KERNEL_GRAIN], if size <= 3 { size } else { 4 });
+                w[192] = KERNELS[c[KERNEL_GRAIN].min(3) as usize][size.min(4) as usize - 1];
             }
             [READY_MODE; 2]
         }
@@ -130,7 +135,7 @@ fn gaussian(grain: u32, radius: u32) -> u32 {
         (4, &[32]),
         (4, &[17, 20, 25]),
     ];
-    let sigma = f64::from(radius) * [0.75, 0.75, 0.7, 0.55][grain.min(3) as usize];
+    let sigma = f64::from(radius) * [0.75, 0.75, 0.7, 0.55][grain as usize];
     let wanted = PLACES.map(|(reach, squares)| {
         let sum: f64 = squares.iter().map(|square| (f64::from(*square) / (-2.0 * sigma * sigma)).exp()).sum();
         if reach <= radius {
