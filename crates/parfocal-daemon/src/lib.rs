@@ -13,6 +13,7 @@ mod session;
 mod shading_service;
 mod stream;
 mod worker;
+mod zoom;
 pub use worker::{wait, Worker};
 
 pub use daemon::{CameraStream, Daemon};

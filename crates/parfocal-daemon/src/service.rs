@@ -1,7 +1,9 @@
 //! A client for services that decide exposure, white balance and focus instead of our own control.
 //! The messages are described in `docs/control-service.md`.
 
+use crate::zoom::Window;
 use parfocal_3a::{Decision, Light, Metering, Touch};
+use parfocal_v4l2::Rect;
 use std::{
     collections::VecDeque,
     io::{self, ErrorKind, Read, Write},
@@ -196,6 +198,8 @@ pub struct ExposureService {
     merges: bool,
     pub(crate) lamp: Option<Lamp>,
     wishes: Wishes,
+    window: Option<Window>,
+    moved: bool,
 }
 
 impl ExposureService {
@@ -225,7 +229,17 @@ impl ExposureService {
             merges,
             lamp: None,
             wishes: Wishes::default(),
+            window: None,
+            moved: false,
         })
+    }
+
+    /// The part of the readout to show. A service that takes the statistics as the driver wrote them has
+    /// a driver that measures only this part.
+    pub(crate) fn look(&mut self, shown: Rect, readout: (u32, u32)) {
+        let window = Window::around(shown, readout).filter(|_| !self.look);
+        self.moved |= window != self.window;
+        self.window = window;
     }
 
     pub fn submit(&mut self, sequence: u32, lines: u32, gain_code: u32, statistics: &[u8]) -> io::Result<()> {
@@ -248,6 +262,9 @@ impl ExposureService {
             request.extend(statistics);
         } else {
             add_known_blocks(statistics, &mut request).ok_or_else(|| unknown("statistics"))?;
+            if let Some(window) = &self.window {
+                window.statistics(&mut request[28..]).ok_or_else(|| unknown("statistics"))?;
+            }
         }
         let more = if self.asked { LAMP } else { 0 } + if self.merges { MERGE } else { 0 };
         self.sequences.push_back(sequence);
@@ -290,7 +307,8 @@ impl ExposureService {
     pub fn wish(&mut self, mut wishes: Wishes) {
         // Older A52 services treat any nonzero A3C1 flags as an exposure lock.
         wishes.flat &= self.look;
-        if self.wishes == wishes {
+        let moved = std::mem::take(&mut self.moved) && wishes.touch.is_some();
+        if self.wishes == wishes && !moved {
             return;
         }
         if self.halves && self.wishes.held != wishes.held {
@@ -304,7 +322,8 @@ impl ExposureService {
             self.wire.send(message.concat(), 0);
         }
         self.wishes = wishes;
-        let [left, top, width, height] = wishes.touch.unwrap_or_default();
+        let [left, top, width, height] =
+            wishes.touch.map(|t| self.window.map_or(t, |w| w.region(t))).unwrap_or_default();
         let mut request = b"A3C1".to_vec();
         request.extend(wishes.compensation.clamp(-2.0, 2.0).to_le_bytes());
         let tell = self.touches && wishes.touch.is_some();
@@ -320,7 +339,11 @@ impl ExposureService {
     }
 
     pub fn faces(&mut self, message: &[u8]) {
-        self.wire.send(message.to_vec(), 0);
+        let mut message = message.to_vec();
+        if let Some(window) = &self.window {
+            window.faces(&mut message);
+        }
+        self.wire.send(message, 0);
     }
 
     pub fn receive(&mut self) -> io::Result<Option<Decision>> {
@@ -644,6 +667,33 @@ pub(crate) mod tests {
             for lock in [false, true] {
                 service.wish(Wishes { compensation: -1.0, lock, flat: true, touch: Some(part), ..Default::default() });
             }
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_touch_counts_from_the_corner_of_the_zoom() {
+        let (whole, half) = ([0.5, 0.5, 0.25, 0.25], [0.5, 0.5, 0.5, 0.5]);
+        for (knows, second) in [(17, Some(half)), (21, None)] {
+            let (path, server) = serve(&format!("zoom{knows}"), move |mut client| {
+                let mut greeting = greeting();
+                greeting[20] = knows;
+                client.write_all(&greeting).unwrap();
+                let mut got = vec![];
+                client.read_to_end(&mut got).unwrap();
+                let parts: Vec<_> = got.chunks(28).map(|m| [12, 16, 20, 24].map(|i| Fields(m).float(i))).collect();
+                assert_eq!(parts, [Some(whole), second].into_iter().flatten().collect::<Vec<_>>());
+            });
+            let mut service = ExposureService::connect(&path, false).unwrap();
+            let all = Rect { left: 0, top: 0, width: 4624, height: 3468 };
+            for shown in [all, Rect { left: 1156, top: 867, width: 2312, height: 1734 }] {
+                service.look(shown, (4624, 3468));
+                service.wish(Wishes { touch: Some(whole), ..Default::default() });
+                service.wish(Wishes { touch: Some(whole), ..Default::default() });
+            }
+            assert_eq!(service.touched(), Some(whole));
+            thread::sleep(Duration::from_millis(50));
+            drop(service);
             server.join().unwrap();
         }
     }
