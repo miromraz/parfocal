@@ -46,8 +46,8 @@ impl ExposureLimits {
     }
 }
 
-/// Each step starts from the exposure that produced the measured frame, so a late sensor
-/// gets the same answer several times and does not oscillate.
+/// Each answer counts from the exposure that produced the measured frame, so a late sensor
+/// gets the same one several times and does not oscillate.
 #[derive(Debug, Clone)]
 pub struct MeanLumaExposure {
     limits: ExposureLimits,
@@ -62,7 +62,11 @@ pub struct MeanLumaExposure {
 impl MeanLumaExposure {
     /// Clipped and black frames say which way to go but not how far.
     const MAX_STEP: f32 = 8.0;
-    const TOLERANCE: f32 = 0.05;
+    const TOLERANCE: f64 = 0.05;
+    /// Below this error in stops only a part of it is corrected at once, down to this share.
+    /// Otherwise a wobble of the light shows as jumps of the picture.
+    const NEAR: f64 = 0.5;
+    const GENTLY: f64 = 0.2;
     /// Cells count by exp(-(distance / RADIUS)^2) and a little everywhere, in parts of the picture.
     /// These and BRIGHTEST fitted to what stock Android on the Galaxy A52 answers to random scenes, see docs/own-control.md.
     const RADIUS: f32 = 0.24;
@@ -182,7 +186,8 @@ impl MeanLumaExposure {
         held
     }
 
-    pub(crate) fn next(&self, stats: &FrameStats, used: Exposure) -> Option<Exposure> {
+    /// From `stats` captured with `used` follows the right exposure. `last` was asked for and moves towards it.
+    pub(crate) fn next(&self, stats: &FrameStats, used: Exposure, last: Exposure) -> Option<Exposure> {
         let (mean, contrast) = self.meter(stats)?;
         let mut ratio = 1.0;
         // The target changes with the exposure. It does so slowly, hence a few rounds are enough.
@@ -191,16 +196,18 @@ impl MeanLumaExposure {
             ratio = (self.target(used.total() * f64::from(ratio), contrast) / mean)
                 .clamp(1.0 / Self::MAX_STEP, Self::MAX_STEP);
         }
-        if (ratio - 1.0).abs() <= Self::TOLERANCE {
-            return Some(if self.limits.nearest(used) == used { used } else { self.split(used.total()) });
+        let left = used.total() * f64::from(ratio) / last.total();
+        if (left - 1.0).abs() <= Self::TOLERANCE {
+            return Some(if self.limits.nearest(last) == last { last } else { self.split(last.total()) });
         }
-        Some(self.split(used.total() * f64::from(ratio)))
+        let share = (left.log2().abs() / Self::NEAR).clamp(Self::GENTLY, 1.0);
+        Some(self.split(last.total() * left.powf(share)))
     }
 }
 
 impl AutoExposure for MeanLumaExposure {
     fn update(&mut self, stats: &FrameStats, used: Exposure) -> Exposure {
-        self.next(stats, used).unwrap_or(used)
+        self.next(stats, used, used).unwrap_or(used)
     }
 }
 
@@ -252,6 +259,19 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_wobble_of_the_light_makes_no_jumps() {
+        let ae = MeanLumaExposure::new(LIMITS, TARGET).unwrap();
+        let mut asked = vec![Exposure { lines: 1800, gain: 1.0 }; 4];
+        for frame in 0..200 {
+            let used = asked[asked.len() - 4];
+            let light = 1e-4 * [1.0, 1.06, 0.92, 1.09, 0.95, 0.9, 1.03][frame % 7];
+            asked.push(ae.next(&measure(light, used), used, asked[asked.len() - 1]).unwrap());
+        }
+        let jump = asked.windows(2).map(|w| (w[1].total() / w[0].total()).log2().abs()).fold(0.0, f64::max);
+        assert!(jump < 0.1, "{jump}");
     }
 
     #[test]
@@ -318,7 +338,7 @@ mod tests {
             let rgb = (0..48 * 64).map(|i| [if lit(i % 64, i / 64) { bright } else { 0.1 }; 3]).collect();
             FrameStats { cells: Cells { columns: 64, rgb }, ..measure(0.0001, used) }
         };
-        let next = |ae: &MeanLumaExposure, stats: &FrameStats| ae.next(stats, used).unwrap().total();
+        let next = |ae: &MeanLumaExposure, stats: &FrameStats| ae.next(stats, used, used).unwrap().total();
         ae.follow(plan(vec![(0.0, 1.0), (1.0, 1.0)]), 10_000.0);
         let even = next(&ae, &picture(|_, _| false, 0.1));
         assert!((even - 2000.0).abs() < 2.0, "{even}");

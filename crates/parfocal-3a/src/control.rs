@@ -816,11 +816,11 @@ impl ControlLoop {
         } else {
             let control =
                 self.exposure.holding(hold_time.then_some(self.want.lines), hold_gain.then_some(self.want.gain));
-            let Some(new) = control.next(stats, used.exposure) else { return };
+            let Some(new) = control.next(stats, used.exposure, self.want) else { return };
             let change = (new.total() / self.want.total() - 1.0).abs();
             self.steady = if change < 0.1 { self.steady.saturating_add(1) } else { 0 };
             // `used` can mix settings of two writes while their delays differ.
-            if change > 0.05 {
+            if change > 0.01 {
                 self.want = new;
             }
         }
@@ -1160,8 +1160,8 @@ mod tests {
             control.frame_done(sequence, 0.0);
         }
         control.set_manual(Manual::default());
-        control.measured(&stats(0, 16), &used);
-        assert_eq!(control.want, used.exposure);
+        (0..10).for_each(|_| control.measured(&stats(0, 16), &used));
+        assert!((control.want.total() / used.exposure.total() - 1.0).abs() < 0.06, "{:?}", control.want);
     }
 
     #[test]
