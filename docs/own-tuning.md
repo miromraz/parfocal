@@ -212,7 +212,7 @@ that is not listed here leaves the picture as it is.
 * The sharpening adds `sharpness` times the difference from a Gaussian mean of one pixel. 2 is the most.
 
 The noise of the main camera comes from raw frames of a Galaxy A52. The strengths were chosen on 1 January 2027 by
-comparing pictures with the Android pictures of the same raw frames, in three lights. Nothing was read
+comparing pictures with the Android pictures of the same raw frames, in three lights. No value was taken
 from the manufacturer's tuning. All numbers below are for brightness from 0 to 255.
 
 |Main camera|Gain|Noise, darker / brighter flat parts|Colour noise U, V|Flicker|Detail, coarse to fine|Overshoot|
