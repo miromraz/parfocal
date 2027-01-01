@@ -7,9 +7,9 @@ use std::{
     net::Shutdown,
     os::unix::net::UnixStream,
     path::Path,
-    sync::mpsc::{self, Receiver, Sender, TryRecvError},
+    sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// The first answer can take a third of a second.
@@ -96,9 +96,19 @@ impl Wire {
     }
 
     pub fn ask(&mut self, request: Vec<u8>, answer: usize) -> io::Result<Vec<u8>> {
+        let deadline = Instant::now() + TIMEOUT;
         self.send(request, answer);
         loop {
-            let answer = self.answers.recv().map_err(|_| ErrorKind::BrokenPipe)??;
+            let answer = match self.answers.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(answer) => answer?,
+                Err(RecvTimeoutError::Disconnected) => return Err(ErrorKind::BrokenPipe.into()),
+                Err(RecvTimeoutError::Timeout) => {
+                    // A late photo reply cannot be read as a frame decision.
+                    let _ = self.socket.shutdown(Shutdown::Both);
+                    self.answers = mpsc::channel().1;
+                    return Err(ErrorKind::TimedOut.into());
+                }
+            };
             self.waiting -= 1;
             if self.waiting == 0 {
                 return Ok(answer);
@@ -791,6 +801,24 @@ pub(crate) mod tests {
         assert_eq!((got.exposure_lines, got.bright, got.merge), (2000, Some((70, 180)), Some(numbers(200))));
         assert_eq!(service.lamp.map(|l| (l.state, l.ma)), Some((LENS, 120)));
         server.join().unwrap();
+    }
+
+    #[test]
+    fn a_slow_photo_reply_has_one_deadline() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let mut wire = Wire::new(client).unwrap();
+        let worker = thread::spawn(move || {
+            server.read_exact(&mut [0]).unwrap();
+            for byte in 0..3 {
+                thread::sleep(TIMEOUT / 2);
+                if server.write_all(&[byte]).is_err() {
+                    break;
+                }
+            }
+        });
+        assert_eq!(wire.ask(vec![1], 3).unwrap_err().kind(), ErrorKind::TimedOut);
+        worker.join().unwrap();
+        assert!(wire.receive().is_err());
     }
 
     #[test]
