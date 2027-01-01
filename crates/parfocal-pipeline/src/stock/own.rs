@@ -19,12 +19,15 @@ pub struct Own<'a> {
     black: f64,
     shading: Option<&'a LensShading>,
     tones: Option<Tones>,
+    /// How much the colour matrix strengthens the noise of brightness and of colours.
+    matrix: [f64; 2],
 }
 
 impl<'a> Own<'a> {
     pub fn of(tuning: &'a Tuning) -> Option<Self> {
         let black = tuning.black_level?[0].into();
-        Some(Self { processor: tuning.processor?, black, shading: tuning.shading(), tones: tuning.tones })
+        let matrix = tuning.matrix().map_or([1.0; 2], |rows| stronger(rows.map(|row| row.map(f64::from))));
+        Some(Self { processor: tuning.processor?, black, shading: tuning.shading(), tones: tuning.tones, matrix })
     }
 
     /// From light to the finished picture, both from 0 to 1.
@@ -56,6 +59,20 @@ impl<'a> Own<'a> {
     }
 }
 
+/// For equal noise in all three colours of the sensor.
+fn stronger(matrix: [[f64; 3]; 3]) -> [f64; 2] {
+    // BT.601.
+    const Y: [f64; 3] = [0.299, 0.587, 0.114];
+    const U: [f64; 3] = [-0.169, -0.331, 0.5];
+    const V: [f64; 3] = [0.5, -0.419, -0.081];
+    let square = |row: [f64; 3]| row.iter().map(|v| v * v).sum::<f64>();
+    let through = |row: [f64; 3]| std::array::from_fn(|i| (0..3).map(|j| row[j] * matrix[j][i]).sum());
+    [
+        (square(through(Y)) / square(Y)).sqrt(),
+        ((square(through(U)) + square(through(V))) / (square(U) + square(V))).sqrt(),
+    ]
+}
+
 pub fn srgb(light: f64) -> f64 {
     if light <= 0.003_130_8 {
         12.92 * light
@@ -74,9 +91,16 @@ struct Shares {
     smaller_chroma: f64,
 }
 
-/// Measured on recorded frames of the Galaxy A52's main camera, 4624 pixels made 1440.
-const LIVE: Shares = Shares { luma: 0.26, chroma: 0.55, smaller: 0.3, smaller_chroma: 0.0 };
-/// Measured behind BPS on a computed grey picture with the noise of that camera.
+/// For IFE's pictures of 1440 columns from a sensor with so many. White noise through a bilinear demosaic and a
+/// mean over the area, within 2 % for 1.1 to 3.2 times smaller pictures. Binning in the sensor leaves as much.
+/// Recordings of 1920 columns have up to a fifth more.
+fn live_shares(columns: u32) -> Shares {
+    let times = f64::from(columns) / 1440.0;
+    let luma = 1.048 / (1.17 * times * times + 5.0).sqrt();
+    Shares { luma, chroma: 0.75 * luma, smaller: 0.3, smaller_chroma: 0.0 }
+}
+
+/// Measured behind BPS on a computed grey picture with the noise of the Galaxy A52's main camera.
 const PHOTO: Shares = Shares { luma: 0.67, chroma: 0.53, smaller: 0.25, smaller_chroma: 112.0 };
 
 /// The noise of this gain and its doubles is calculated, the rest lies between.
@@ -103,13 +127,14 @@ fn unchanged(ltm_gamma: Tree, photo: bool) -> [(&'static str, Tree); 9] {
     ]
 }
 
-/// For the viewfinder and videos. IFE has already applied the colours and the tones.
-pub fn live(own: &Own) -> Tree {
+/// For the viewfinder and videos of a sensor with so many columns. IFE has already applied the colours and the tones.
+pub fn live(own: &Own, columns: u32) -> Tree {
+    let shares = live_shares(columns);
     let mut all = unchanged(ramp(65, 1024.0), false).map(|(name, node)| (name.into(), node)).to_vec();
     all.extend([
-        ("anr10".into(), noise_filter(own, &LIVE, own.processor.live)),
-        ("tf10".into(), over_time(own, &LIVE, false)),
-        ("asf30".into(), sharpening(own.processor.live.sharpness)),
+        ("anr10".into(), noise_filter(own, &shares, own.processor.live)),
+        ("tf10".into(), over_time(own, &shares, false)),
+        ("asf30".into(), sharpening(own, &shares, own.processor.live.sharpness)),
     ]);
     Members(all)
 }
@@ -122,7 +147,7 @@ pub fn photo(own: &Own, size: (u32, u32)) -> Tree {
     still.extend([
         ("anr10".into(), noise_filter(own, &PHOTO, own.processor.photo)),
         ("tf10".into(), over_time(own, &PHOTO, true)),
-        ("asf30".into(), sharpening(own.processor.photo.sharpness)),
+        ("asf30".into(), sharpening(own, &PHOTO, own.processor.photo.sharpness)),
         (
             "gra".into(),
             members([
@@ -181,7 +206,6 @@ fn developer(own: &Own, (width, height): (u32, u32)) -> Tree {
         ("bls", by_gain(by_cct(list([16.0 * own.black, 0.0, 0.0, 0.0, 0.0])))),
         ("abf", by_contrast(list(raw_noise))),
         ("abf_anchors", list((1..=5).map(f64::from))),
-        ("gic_noise", by_gain(fill(0.0, 1))),
         ("pdpc", by_contrast(list(dots))),
         ("demosaic", bytes(&[128, 128, 0, 0, 0x101, 0x101])),
         ("cst", bytes(&brightness)),
@@ -375,10 +399,11 @@ fn noise_words(own: &Own, shares: &Shares, strength: Strength, gain: f64, pass: 
         put(at + LEVELS + 8, &[most, 0.0]);
         put(at + LEVELS + 10, &[16.0, 0.0].repeat(pairs));
     };
-    let luma = noise.map(|n| n * shares.luma * LUMA_STEPS * strength.luma);
-    let chroma = noise.map(|n| n * shares.chroma * strength.chroma);
+    let [luma_noise, chroma_noise] = [shares.luma * own.matrix[0], shares.chroma * own.matrix[1]];
+    let luma = noise.map(|n| n * luma_noise * LUMA_STEPS * strength.luma);
+    let chroma = noise.map(|n| n * chroma_noise * strength.chroma);
     // How much brightness may differ where colours are smoothed.
-    let near = noise.map(|n| n * shares.luma * LUMA_STEPS * 3.0);
+    let near = noise.map(|n| n * luma_noise * LUMA_STEPS * 3.0);
     let [by_luma, others @ ..] = anr::LUMA_THRESHOLDS;
     table(by_luma, luma, 1023.0, 5);
     others.map(|at| table(at, [255.0; LEVELS], 255.0, 2));
@@ -455,11 +480,16 @@ fn over_time(own: &Own, shares: &Shares, photo: bool) -> Tree {
 }
 
 /// How many levels of brightness a place in the next smaller size may differ from the past, and still count
-/// as the same. Half of the picture is farther from the centre than `HALF`.
+/// as the same.
 fn allowed_difference(own: &Own, shares: &Shares, gain: f64) -> f64 {
+    1.5 + 2.0 * picture_noise(own, shares, gain) * shares.smaller
+}
+
+/// Of brightness, in a dark grey before the filters. Half of the picture is farther from the centre than `HALF`.
+fn picture_noise(own: &Own, shares: &Shares, gain: f64) -> f64 {
     const DARK_GREY: f64 = 48.0;
     const HALF: f32 = 0.5;
-    1.5 + 2.0 * own.noise(own.gain_at(gain, HALF), DARK_GREY) * shares.luma * shares.smaller
+    own.noise(own.gain_at(gain, HALF), DARK_GREY) * shares.luma * own.matrix[0]
 }
 
 /// The values of one size in the order of `tf::Settings`.
@@ -497,8 +527,17 @@ fn past_values(differs: f64, largest: bool) -> Vec<f64> {
     v
 }
 
-/// `sharpness` times the difference between a pixel and the Gaussian mean around it is added.
-fn sharpening(sharpness: f64) -> Tree {
+/// So much is taken off what the sharpening adds, in 1/4 of a brightness level.
+fn least_sharpened(own: &Own, shares: &Shares, sharpness: f64, gain: f64) -> f64 {
+    /// Of the noise before the filters, as a share in the difference from the Gaussian mean. In recorded pictures more
+    /// costs detail and hardly removes noise. Without any, twice the noise is left.
+    const LEFT: f64 = 0.087;
+    (4.0 * sharpness * LEFT * picture_noise(own, shares, gain)).min(255.0)
+}
+
+/// `sharpness` times the difference between a pixel and the Gaussian mean around it is added, as far as it is
+/// larger than noise makes it.
+fn sharpening(own: &Own, shares: &Shares, sharpness: f64) -> Tree {
     /// Of the Gaussian, in pixels.
     const WIDTH: f64 = 1.0;
     /// For 7 x 7 pixels by their distances in both directions. Each stands for 1, 4 or 8 of them.
@@ -528,27 +567,32 @@ fn sharpening(sharpness: f64) -> Tree {
     (0..8).for_each(|i| set(3308 + 4 * i, 1.0));
 
     let two = |value: f64, count: usize| List(vec![fill(value, count); 2]);
-    let region = members([
-        ("curves", List(vec![fill(1.0, 64); 4])),
-        ("activity", two(1.0, 64)),
-        ("soft_threshold", two(0.0, 64)),
-        ("gain_weight", two(1.0, 64)),
-        ("weight_modulation", two(0.0, 64)),
-        ("tail", members([("contrast", two(1.0, 32)), ("chroma", two(1.0, 32)), ("skin", two(1.0, 17))])),
-        ("scalars", Members(scalars.into_iter().map(|(at, v)| (at.to_string(), Number(v))).collect())),
-    ]);
-    let any = || list([1.0, 1000.0]);
-    let leaf = members([("intervals", List(vec![list(ANY_LUX), any()])), ("leaf", Number(0.0))]);
-    let node = |name: &str, interval: Tree, child: Tree| members([(name, interval), ("children", List(vec![child]))]);
-    let zoom = node("intervals", List(vec![list([1.0, 1.0]); 3]), leaf);
+    let scalars = Members(scalars.into_iter().map(|(at, v)| (at.to_string(), Number(v))).collect());
+    let regions = GAINS.map(|gain| {
+        members([
+            ("curves", List(vec![fill(1.0, 64); 4])),
+            ("activity", two(1.0, 64)),
+            ("soft_threshold", two(least_sharpened(own, shares, sharpness, gain), 64)),
+            ("gain_weight", two(1.0, 64)),
+            ("weight_modulation", two(0.0, 64)),
+            ("tail", members([("contrast", two(1.0, 32)), ("chroma", two(1.0, 32)), ("skin", two(1.0, 17))])),
+            ("scalars", scalars.clone()),
+        ])
+    });
+    let leaves = GAINS.iter().enumerate().map(|(i, gain)| {
+        members([("intervals", List(vec![list(ANY_LUX), list([*gain; 2])])), ("leaf", Number(i as f64))])
+    });
+    let node = |name: &str, interval: Tree, children| members([(name, interval), ("children", List(children))]);
+    let any = list([1.0, 1000.0]);
+    let zoom = node("intervals", List(vec![list([1.0, 1.0]); 3]), leaves.collect());
     // The layout of the tiles counts on both layers, contrast and aligned edges.
     let on = ["4060", "4092", "4096", "4100", "4108"].map(|name| (name, 1.0));
     let off = ["4064", "4068", "4088", "4104"].map(|name| (name, 0.0));
     members([
         ("aec_exp_control", text("real_gain")),
         ("hdr_control_raw", Number(0.0)),
-        ("regions", List(vec![region])),
-        ("tree", List(vec![node("interval", list([1.0, 1.0]), node("interval", any(), zoom))])),
+        ("regions", List(regions.into())),
+        ("tree", List(vec![node("interval", list([1.0, 1.0]), vec![node("interval", any, vec![zoom])])])),
         ("radial_anchors", list([0.0, 0.25, 0.5, 1.0])),
         ("appended_raw", Members(on.into_iter().chain(off).map(|(name, v)| (name.into(), Number(v))).collect())),
     ])
@@ -556,7 +600,7 @@ fn sharpening(sharpness: f64) -> Tree {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{bps::bps, still::still, video::Video, Picture, Shot};
+    use super::super::{asf::asf30, bps::bps, still::still, video::Video, Picture, Shot};
     use super::*;
 
     const TUNING: &str = "bit_depth = 10\nblack_level = [64, 64, 64, 64]\ngain = { m0 = 1, c0 = 0, m1 = 0, c1 = 32 }\n\
@@ -582,7 +626,7 @@ mod tests {
         let even = TUNING.replace("lens_falloff = [3.0, 0.5]\ntones = { contrast = 1.4, knee = 0.2 }", "");
         for tuning in [TUNING, &even].map(|text| Tuning::parse(text).unwrap()) {
             let own = Own::of(&tuning).unwrap();
-            let (live, photo) = (live(&own), photo(&own, (4624, 3468)));
+            let (live, photo) = (live(&own, 4624), photo(&own, (4624, 3468)));
             for (gain, lux) in [(1.0, 1.0), (3.8, 250.0), (200.0, 600.0)] {
                 let shot = shot(gain, lux);
                 Video::new(live.clone(), (1440, 1080), 3, 30).unwrap().controls(1, &shot, None).unwrap();
@@ -596,12 +640,28 @@ mod tests {
     fn more_noise_smooths_larger_differences() {
         let tuning = Tuning::parse(TUNING).unwrap();
         let own = Own::of(&tuning).unwrap();
-        let words = |gain| noise_words(&own, &LIVE, own.processor.live, gain, 0);
+        let words = |gain| noise_words(&own, &live_shares(4624), own.processor.live, gain, 0);
         let threshold = |gain| words(gain)[anr::LUMA_THRESHOLDS[0] + 8];
         assert!(threshold(1.0) < threshold(8.0) && threshold(8.0) < threshold(64.0));
         let corners = &words(8.0)[anr::LENS_THRESHOLDS..][..17];
         assert_eq!(corners[0], 128.0);
         assert!(corners.is_sorted() && corners[16] > 2.0 * corners[0]);
+    }
+
+    #[test]
+    fn noise_is_not_sharpened() {
+        let tuning = Tuning::parse(TUNING).unwrap();
+        let own = Own::of(&tuning).unwrap();
+        let sharpening = live(&own, 4624);
+        let left = |gain, difference: f64| {
+            let picture = Picture { width: 1440, height: 1080, passes: 3 };
+            let asf = asf30(sharpening.get("asf30").unwrap(), gain, 300.0, 1.0, picture).unwrap();
+            let least = f64::from(asf.tables[0][0] & 255) / 4.0;
+            (own.processor.live.sharpness * difference - least).max(0.0)
+        };
+        let noise = 0.08 * picture_noise(&own, &live_shares(4624), 128.0);
+        assert!(noise > 0.5 && left(128.0, noise) == 0.0);
+        assert!(left(1.0, noise) > 0.4 * noise);
     }
 
     #[test]
@@ -611,6 +671,11 @@ mod tests {
         for shown in [0.0, 0.01, 0.3, 0.9, 1.0] {
             assert!((own.shown(own.light(shown)) - shown).abs() < 1e-4, "{shown}");
         }
+        // Three times the colours, the same brightness.
+        let colourful = [[2.4, -1.2, -0.2], [-0.6, 1.8, -0.2], [-0.6, -1.2, 2.8]];
+        assert_eq!(stronger([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]), [1.0, 1.0]);
+        let [luma, chroma] = stronger(colourful);
+        assert!((luma - 1.0).abs() < 0.05 && (chroma - 3.0).abs() < 0.1, "{luma} {chroma}");
         // In the dark only brighter pixels are left of the noise.
         assert!((own.noise(64.0, 0.0) - 127.5 * own.shown((0.3 + 0.07 * 64.0) / 959.0)).abs() < 1e-6);
     }

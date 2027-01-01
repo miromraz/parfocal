@@ -44,7 +44,7 @@ pub fn check_stock_tuning(data: &[u8]) -> Result<()> {
 /// from raw frames of this size. `None` without the numbers for them.
 pub fn own_tuning(tuning: &parfocal_3a::Tuning, size: (u32, u32)) -> Option<[Vec<u8>; 2]> {
     let own = stock::own::Own::of(tuning)?;
-    Some([stock::own::live(&own), stock::own::photo(&own, size)].map(|tree| {
+    Some([stock::own::live(&own, size.0), stock::own::photo(&own, size)].map(|tree| {
         let mut data = vec![];
         tree.encode(&mut data);
         data

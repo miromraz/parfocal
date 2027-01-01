@@ -321,9 +321,11 @@ pub(crate) fn shot(s: &IspSettings) -> Shot {
             led: light.led.into(),
         };
     }
+    // The noise and the light depend on both, and the manufacturer's control also counts both.
+    let gain = f64::from(s.gain * s.digital_gain);
     Shot {
-        gain: f64::from(s.gain).max(1.0),
-        lux: light_index(s.exposure_ns, s.gain.into()),
+        gain: gain.max(1.0),
+        lux: light_index(s.exposure_ns, gain),
         temperature_k: temperature(white_balance),
         contrast: 1.0,
         // Together with the white balance, because the statistics are taken before that.
@@ -647,6 +649,14 @@ mod tests {
 
     fn words(block: &[u8], from: usize, count: usize) -> Vec<u16> {
         (0..count).map(|i| word(block, from + 2 * i).unwrap()).collect()
+    }
+
+    #[test]
+    fn digital_gain_counts_as_light() {
+        let analogue = IspSettings { gain: 8.0, ..settings(rect(0, 0, 4624, 2604)) };
+        let digital = IspSettings { digital_gain: 4.0, ..settings(rect(0, 0, 4624, 2604)) };
+        assert_eq!(shot(&digital).gain, shot(&analogue).gain);
+        assert_eq!(shot(&digital).lux, shot(&analogue).lux);
     }
 
     #[test]
