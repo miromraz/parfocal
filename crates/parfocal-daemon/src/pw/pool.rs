@@ -206,6 +206,12 @@ impl Pool {
         if now.saturating_sub(pts) >= SUSPEND_AFTER.as_nanos() as i64 {
             return Ok(false);
         }
+        if !self.choice.dma {
+            // A client that takes this for ordinary memory does not get the caches ready. It fails for memory
+            // that is ordinary.
+            // SAFETY: the picture is finished, and the client does not have it yet.
+            let _ = unsafe { slot.memory.map() };
+        }
         // SAFETY: exclusive dequeue from this stream. The metadata array is valid
         // until queue_buffer. Check each payload size before writing it.
         unsafe {

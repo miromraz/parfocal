@@ -1553,7 +1553,10 @@ impl CameraStream for SoftIspCamera {
         }
         self.forget();
         let mut isp = VulkanIsp::new()?;
-        let outputs = isp.allocate_output(pool(mode), mode.format)?;
+        // From the heap and not from the GPU, whose memory has no CPU cache: recorders copy every picture.
+        let output = |_| DmaBuf::allocate(mode.format.size as usize).map_err(io::Error::other);
+        let outputs: Vec<_> = (0..pool(mode)).map(output).collect::<io::Result<_>>()?;
+        isp.import_output(&outputs, mode.format)?;
         let cancelled = Arc::<AtomicBool>::default();
         let device = self.device.get()?;
         let backend = if self.generic { CaptureBackend::generic(device) } else { CaptureBackend::new(device) };
