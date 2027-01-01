@@ -110,6 +110,10 @@ async fn exercise(address: &str) -> zbus::Result<()> {
     assert_eq!(bus.preferred, daemon.incarnation(&fake.id));
 
     let camera = Proxy::new(&client, service, path.as_str(), Camera::name()).await?;
+    let photos = Proxy::new(&client, service, path.as_str(), Photos::name()).await?;
+    for gain in [f64::MAX, f64::MIN_POSITIVE] {
+        assert!(photos.call::<_, _, ()>("Expose", &vec![(1000.0, gain)]).await.is_err());
+    }
     assert!(camera.call::<_, _, ()>("TriggerAutofocus", &()).await.is_err());
     assert!(camera.set_property("ManualExposureTime", "wrong type").await.is_err());
     assert!(camera.set_property("ManualWhiteBalance", (1.0, 2.0)).await.is_err());

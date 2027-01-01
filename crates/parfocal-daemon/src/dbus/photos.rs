@@ -59,10 +59,12 @@ impl Photos {
     /// them. A frame can have another exposure than asked for, so compare its facts. The stream shows
     /// none of them. An empty list ends a series, and so do ten seconds without `Borrow`.
     fn expose(&self, frames: Vec<(f64, f64)>) -> fdo::Result<()> {
-        let good = |v: f64| v.is_finite() && v > 0.0;
-        let different = (0..frames.len()).filter(|i| !frames[..*i].contains(&frames[*i])).count();
-        let few = frames.len() <= 512 && different <= u8::MAX.into();
-        if !few || !frames.iter().all(|(us, gain)| good(*us) && good(*gain)) {
+        let good = |&(us, gain): &(f64, f64)| {
+            let gain = gain as f32;
+            us.is_finite() && us > 0.0 && gain.is_finite() && gain > 0.0
+        };
+        let different = (0..frames.len()).filter(|i| !frames[..*i].contains(&frames[*i]));
+        if frames.len() > 512 || !frames.iter().all(good) || different.count() > u8::MAX.into() {
             return Err(fdo::Error::InvalidArgs("no exposures for frames".into()));
         }
         self.requests.send(Command::Expose(self.id.clone(), self.incarnation, frames))
