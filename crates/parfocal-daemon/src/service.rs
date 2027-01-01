@@ -451,7 +451,7 @@ fn decision(data: &[u8]) -> io::Result<Decision> {
         && light.contrast.is_finite()
         // What the image processor can take: 4 bits before the point, factors below 64
         && light.matrix.is_none_or(|m| m.iter().all(|v| v.abs() < 15.9))
-        && light.tones.is_none_or(|t| t[..64].iter().all(|v| *v < 1 << 18) && t[64..].iter().all(|v| (*v as i32).abs() < 1 << 25))
+        && light.tones.is_none_or(|t| t[..64].iter().all(|v| *v < 1 << 18) && t[64..].iter().all(|v| (*v as i32).unsigned_abs() < 1 << 25))
         && decision.exposure_lines > 0;
     valid.then_some(decision).ok_or_else(|| unknown("decision"))
 }
@@ -681,6 +681,17 @@ pub(crate) mod tests {
             drop(service);
             server.join().unwrap();
         }
+    }
+
+    #[test]
+    fn refuses_the_most_negative_tone_slope() {
+        let mut answer = bright(reply(5, 9, 2000), [0; 3]);
+        answer[3] = b'3';
+        answer.extend([0; 36]);
+        answer.extend([4096u32; 64].map(u32::to_le_bytes).concat());
+        answer.extend([i32::MIN; 64].map(i32::to_le_bytes).concat());
+        answer.extend([0; 64]);
+        assert!(decision(&answer).is_err());
     }
 
     #[test]
