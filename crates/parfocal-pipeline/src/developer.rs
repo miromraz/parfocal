@@ -107,6 +107,14 @@ pub fn enough_light(tuning: &[u8], settings: &IspSettings) -> Result<bool> {
     Ok(limit("below_lux")?.is_none_or(|v| shot.lux < v) && limit("below_gain")?.is_none_or(|v| gain < v))
 }
 
+// A stuck helper may still occupy one of the two service slots. Leave the other for the next photo.
+fn fallback<T>(result: Result<T>, other: impl FnOnce(Error) -> Result<T>) -> Result<T> {
+    match result {
+        Err(Error::HelperTimeout(_)) | Ok(_) => result,
+        Err(e) => other(e),
+    }
+}
+
 impl Developer {
     /// `tuning` is `NAME-photo.tree`, and `merged` is `NAME-photo-merged.tree`.
     pub fn open(tuning: &[u8], merged: Option<&[u8]>, raw: PixelFormat) -> Result<(Self, PixelFormat)> {
@@ -146,7 +154,7 @@ impl Developer {
         self.raw.height
     }
 
-    /// If anything fails, the photo is made from fewer frames. Blocks until it is finished.
+    /// Can fall back to fewer frames. Blocks until the photo is finished.
     pub fn make(&mut self, frames: &[(&DmaBuf, IspSettings)], plan: &Plan) -> Result<Made> {
         if self.missing == 0 {
             return self.straight(frames, plan);
@@ -194,17 +202,17 @@ impl Developer {
             Kind::Single => single(),
             Kind::Merged => merged(&raws),
             Kind::Hdr | Kind::LowLightHdr => self.hdr(&raws, plan),
-            Kind::Night => self.night(&raws).or_else(|e| {
+            Kind::Night => fallback(self.night(&raws), |e| {
                 eprintln!("a merged photo instead of a night photo: {e}");
                 merged(&raws[..raws.len().min(5)])
             }),
         };
         // The driver restarts the processors after a failure, which ends the jobs of everybody.
-        let again = photo().or_else(|e| {
+        let again = fallback(photo(), |e| {
             eprintln!("a photo needs another try: {e}");
             photo()
         });
-        again.or_else(|e| {
+        fallback(again, |e| {
             eprintln!("a photo of one frame instead of {}: {e}", raws.len());
             single()
         })
@@ -266,6 +274,7 @@ impl Developer {
         let merged = self.merge(groups[main])?;
         match self.combine(&groups, (main, &merged), plan) {
             Ok(picture) => Ok(Made { picture, kind: plan.kind, frames: raws.len() }),
+            Err(e @ Error::HelperTimeout(_)) => Err(e),
             Err(e) => {
                 eprintln!("a photo without high dynamic range: {e}");
                 Ok(Made { picture: merged, kind: Kind::Merged, frames: groups[main].len() })
@@ -497,6 +506,13 @@ impl Step {
 mod tests {
     use super::*;
     use std::{env, path::Path};
+
+    #[test]
+    fn a_timed_out_merge_is_not_sent_again() {
+        let timeout = Err(Error::HelperTimeout("request R".into()));
+        let result = fallback(timeout, |_| Ok(()));
+        assert!(matches!(result, Err(Error::HelperTimeout(_))));
+    }
 
     #[test]
     fn missing_lines_come_and_go() {

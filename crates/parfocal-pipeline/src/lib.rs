@@ -26,6 +26,7 @@ pub enum Error {
     Kernel(parfocal_v4l2::Error),
     Discovery(parfocal_discovery::Error),
     Busy(String),
+    HelperTimeout(String),
     Unsupported(String),
 }
 
@@ -36,6 +37,7 @@ impl fmt::Display for Error {
         match self {
             Self::Kernel(e) => e.fmt(f),
             Self::Discovery(e) => e.fmt(f),
+            Self::HelperTimeout(what) => write!(f, "photo helper timed out: {what}"),
             Self::Busy(what) => write!(f, "busy: {what}"),
             Self::Unsupported(what) => write!(f, "unsupported: {what}"),
         }

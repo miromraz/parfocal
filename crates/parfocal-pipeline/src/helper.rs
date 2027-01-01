@@ -148,7 +148,10 @@ fn read_photo(result: &File, size: usize) -> io::Result<Vec<u8>> {
 }
 
 fn failed(what: &str, e: io::Error) -> Error {
-    Error::Unsupported(format!("photo helper, {what}: {e}"))
+    match e.kind() {
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => Error::HelperTimeout(what.into()),
+        _ => Error::Unsupported(format!("photo helper, {what}: {e}")),
+    }
 }
 
 fn shared(data: &[u8]) -> io::Result<File> {
@@ -208,6 +211,17 @@ mod tests {
             photo.set_len(size).unwrap();
             assert!(read_photo(&photo, 3).is_err());
         }
+    }
+
+    #[test]
+    fn a_stalled_helper_loses_only_its_photo() {
+        let (first, _silent) = UnixStream::pair().unwrap();
+        let (second, mut answering) = UnixStream::pair().unwrap();
+        let request = [0; WORDS];
+        let patience = Duration::from_millis(30);
+        assert!(matches!(Helper(first).call::<File>(&request, &[], patience), Err(Error::HelperTimeout(_))));
+        answering.write_all(&[0; 4 * WORDS]).unwrap();
+        assert_eq!(Helper(second).call::<File>(&request, &[], patience).unwrap(), [0; WORDS]);
     }
 
     #[test]
