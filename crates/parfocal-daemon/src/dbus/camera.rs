@@ -255,6 +255,27 @@ impl Camera {
         self.apply(Manual { exposure_compensation: stops as f32, ..self.manual })
     }
 
+    /// `ExposureCompensation` still counts if a control service decides.
+    #[zbus(property)]
+    fn exposure_locked(&self) -> bool {
+        self.manual.lock_time
+    }
+
+    #[zbus(property)]
+    fn set_exposure_locked(&mut self, on: bool) -> fdo::Result<()> {
+        self.apply(Manual { lock_time: on, lock_gain: on, ..self.manual })
+    }
+
+    #[zbus(property)]
+    fn white_balance_locked(&self) -> bool {
+        self.manual.lock_white
+    }
+
+    #[zbus(property)]
+    fn set_white_balance_locked(&mut self, on: bool) -> fdo::Result<()> {
+        self.apply(Manual { lock_white: on, ..self.manual })
+    }
+
     /// `auto`, `matrix`, `centre` or `spot`. Needs a control service that knows it.
     #[zbus(property)]
     fn metering(&self) -> &'static str {
@@ -402,6 +423,8 @@ mod tests {
         camera.set_manual_white_balance(&(0.1, 1.0, 8.0).into()).unwrap();
         camera.set_manual_focus_position(0).unwrap();
         camera.set_metering("centre").unwrap();
+        camera.set_exposure_locked(true).unwrap();
+        camera.set_white_balance_locked(true).unwrap();
         assert_eq!(camera.metering(), "centre");
         assert_eq!(
             camera.manual,
@@ -412,6 +435,9 @@ mod tests {
                 white_balance: Some([0.1, 1.0, 8.0]),
                 focus: Some(0),
                 metering: Metering::Centre,
+                lock_time: true,
+                lock_gain: true,
+                lock_white: true,
                 ..Default::default()
             }
         );
@@ -421,6 +447,8 @@ mod tests {
         camera.set_manual_focus_position(-1).unwrap();
         camera.set_exposure_compensation(0.0).unwrap();
         camera.set_metering("auto").unwrap();
+        camera.set_exposure_locked(false).unwrap();
+        camera.set_white_balance_locked(false).unwrap();
         assert_eq!(camera.manual, Manual::default());
     }
 }

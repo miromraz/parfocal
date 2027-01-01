@@ -84,6 +84,7 @@ pub struct Manual {
     pub focus: Option<i32>,
     pub lock_time: bool,
     pub lock_gain: bool,
+    pub lock_white: bool,
     /// The caller has to give the ISP the position of the spot.
     pub spot: bool,
     pub focus_once: bool,
@@ -103,6 +104,8 @@ pub struct ControlLoop {
     /// How long before the next frame the sensor takes new settings.
     early_ns: f64,
     line: Option<LightLine>,
+    /// White balance, temperature and colour matrix while they are locked.
+    white: Option<([f32; 3], f32, Option<[f32; 9]>)>,
     matrix: [[f32; 3]; 3],
     exposure: MeanLumaExposure,
     white_balance: GreyWorld,
@@ -236,6 +239,7 @@ impl ControlLoop {
             } else {
                 0.0
             },
+            white: None,
             line: tuning.and_then(|t| t.calibration.as_ref()).map(LightLine::new),
             matrix,
             exposure,
@@ -329,7 +333,14 @@ impl ControlLoop {
     }
 
     /// Manual values still win. A decision before `initial` is in force from the start.
-    pub fn follow(&mut self, decision: Decision) -> Decision {
+    pub fn follow(&mut self, mut decision: Decision) -> Decision {
+        if self.manual.lock_white {
+            let now = (decision.white_balance, decision.light.temperature_k, decision.light.matrix);
+            (decision.white_balance, decision.light.temperature_k, decision.light.matrix) =
+                *self.white.get_or_insert(now);
+        } else {
+            self.white = None;
+        }
         self.changed = if decision.touch == Touch::Changed { 15 } else { self.changed.saturating_sub(1) };
         self.white_balance.gains = Some(decision.white_balance);
         self.whole = true;
@@ -752,7 +763,9 @@ impl ControlLoop {
             self.expose(mean, used);
         }
         if self.decision.is_none() && (!self.manual.spot || !self.whole) {
-            self.white_balance.update(stats);
+            if !(self.manual.lock_white && self.whole) {
+                self.white_balance.update(stats);
+            }
             if let Some(line) = self.line {
                 self.white_balance.gains = self.white_balance.gains.map(|g| line.balance(g));
             }
@@ -1348,6 +1361,21 @@ mod tests {
             touch: Touch::None,
             merge: None,
         }
+    }
+
+    #[test]
+    fn a_locked_white_balance_ignores_later_decisions() {
+        let mut control = ControlLoop::new(RANGE, Some(&tuning(2, 2)), FRAME_NS, None).unwrap();
+        let first = control.follow(decision(1, 1500));
+        control.set_manual(Manual { lock_white: true, ..Default::default() });
+        control.follow(decision(2, 1500));
+        let mut other = Decision { white_balance: [3.0, 1.0, 1.1], ..decision(3, 1200) };
+        other.light.temperature_k = 2000.0;
+        let held = control.follow(other);
+        assert_eq!((held.white_balance, held.light.temperature_k), (first.white_balance, first.light.temperature_k));
+        assert_eq!(held.exposure_lines, 1200);
+        control.set_manual(Manual::default());
+        assert_eq!(control.follow(other).white_balance, other.white_balance);
     }
 
     #[test]

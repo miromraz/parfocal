@@ -739,7 +739,7 @@ fn merge(user: Manual, app: Controls, halves: bool) -> Manual {
     let by_user = user.exposure_us.is_some() || user.gain.is_some();
     let (exposure_us, gain) = if by_user { (user.exposure_us, user.gain) } else { (app.exposure_us, app.gain) };
     // Over D-Bus, one manual value freezes the other without such a service, also for apps.
-    let locks = if by_user { [!halves; 2] } else { [app.lock_time, app.lock_gain] };
+    let locks = if by_user { [!halves; 2] } else { [user.lock_time || app.lock_time, user.lock_gain || app.lock_gain] };
     let compensation = Some(user.exposure_compensation).filter(|v| *v != 0.0);
     Manual {
         exposure_us,
