@@ -285,7 +285,8 @@ fn track<const N: usize, const REACH: isize>(
     let shift = from_fn(|i| shift[i].clamp(centre[i] - 1.0, centre[i] + 1.0));
     // Noise looks like texture too.
     let quiet = variance * (N * N) as f32 / 4.0;
-    let known = [(texture[0] - quiet).max(0.0), texture[1], (texture[2] - quiet).max(0.0)];
+    let [y, x] = [texture[0], texture[2]].map(|v| (1.0 - quiet / v.max(quiet)).sqrt());
+    let known = [y * y * texture[0], y * x * texture[1], x * x * texture[2]];
     (shift, known.map(|v| v / variance))
 }
 
@@ -871,6 +872,17 @@ mod tests {
                 .collect()
         };
         (plain(raws[0]), plain(&out), used)
+    }
+
+    #[test]
+    fn a_slope_shows_no_shift_along_it() {
+        let slope = |y: usize, x: usize| (y + x) as f32 / 4.0;
+        let data = (0..64 * 64).map(|i| slope(i / 64, i % 64)).collect();
+        let grey = Grey { width: 64, height: 64, data };
+        for noise in [0.01, 0.1, 1.0] {
+            let (shift, [p, q, r]) = track::<16, 2>(&grey, &grey, (20, 20), (noise, 0.0), [0.0; 2]);
+            assert!(p >= 0.0 && p * r >= 0.999 * q * q && shift == [0.0; 2], "{noise}: {p} {q} {r}, {shift:?}");
+        }
     }
 
     #[test]
