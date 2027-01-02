@@ -357,8 +357,23 @@ It needs `read` and `shot` of `[processor]`. Tiles find the motion, a smooth mot
 them, and blocks of 8x8 pixels per colour are averaged by frequency. Where a frame differs by more than noise, it
 counts less. The merged frame is developed like a single one, with the gain divided by the frames that went in.
 
-The photo takes one frame if the noise of middle grey is under 2 %, three under 4 %, otherwise five. HDR and night
-photos are not done this way yet.
+The photo takes one frame if the noise of middle grey is under 2 %, three under 4 %, otherwise five. HDR photos
+are not done this way yet.
+
+In the night mode there are as many frames as bring the noise of middle grey to 2 %, if five are not enough, and at
+most 12. The last ones come after the shutter, and all are fitted to the one in the middle. Their exposure is that
+of the viewfinder. Measured beside a running viewfinder on 2 January 2027, three photos each:
+
+| Camera, gain, exposure | Frames | Until the photo is there | Free memory falls by | Longest gap of the viewfinder |
+|-|-|-|-|-|
+| Main, 21, 20 ms | 11 | 2.5 s | 0.85 GB | 38 ms |
+| Ultra-wide, 6.5, 40 ms | 12 | 2.1 to 2.2 s | 0.68 GB | 40 ms |
+| Macro, 8, 50 ms | 12 | 1.2 to 1.4 s | 0.34 GB | 50 ms |
+| Front, 38, 70 ms | 12 | 1.8 s | 0.46 GB | 70 ms |
+
+Nine raw frames of a nearly dark room at gain 116 leave 31 to 47 % of the noise of one (ideal: 33 %). Of a piece that
+moves by 4 to 134 pixels per frame, up to 2 % of a visible difference stays, like with five frames. A movement that is
+fainter than the noise of one frame gets blurred. This has not been compared with Android's night photos yet.
 
 Measured on 2 January 2027 on the Galaxy A52, three frames against Android's photo of the same burst. Its
 front photo had two more, which were not recorded:

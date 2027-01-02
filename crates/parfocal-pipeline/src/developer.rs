@@ -202,7 +202,9 @@ impl Developer {
             shading: s.shading_gains,
         });
         let mut raws: Vec<_> = raws.collect();
-        if plan.kind == Kind::Single || plan.before {
+        let (base, last) = (plan.base(raws.len()), raws.len().saturating_sub(1));
+        if base > 0 {
+            raws.swap(base, last);
             raws.reverse();
         }
         let first = *raws.first().ok_or_else(|| Error::Unsupported("a photo without a frame".into()))?;
@@ -215,6 +217,7 @@ impl Developer {
             Kind::Single => single(),
             Kind::Merged => merged(&raws),
             Kind::Hdr | Kind::LowLightHdr => self.hdr(&raws, plan),
+            Kind::Night if self.merged.is_none() => Ok(Made { kind: Kind::Night, ..self.average(&raws)? }),
             Kind::Night => fallback(self.night(&raws), |e| {
                 eprintln!("a merged photo instead of a night photo: {e}");
                 merged(&raws[..raws.len().min(5)])

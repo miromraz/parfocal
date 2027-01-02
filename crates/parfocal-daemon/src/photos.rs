@@ -574,7 +574,7 @@ impl Photos {
             let Some(scene) = self.scene.as_ref().filter(|_| !manual) else { return Plan::single() };
             match (&mut self.choice, noise) {
                 (Some(choice), _) => choice.frame(scene, wish),
-                (None, Some(noise)) => Plan::against_noise(noise, scene.gain),
+                (None, Some(noise)) => Plan::against_noise(noise, scene.gain, wish),
                 (None, None) => Plan::single(),
             }
         };
@@ -734,8 +734,7 @@ impl Raw {
                 (buffer, isp_settings(tuning.as_ref(), used, (raw.width, raw.height), line_ns, (whole, None, None)))
             })
             .collect();
-        let last = plan.before || plan.kind == Kind::Single;
-        let (frame, _, used) = if last { frames.last() } else { frames.first() }.ok_or(io::ErrorKind::NotFound)?;
+        let (frame, _, used) = frames.get(plan.base(frames.len())).ok_or(io::ErrorKind::NotFound)?;
         let (mut developer, mut format) = Developer::open(stock, merged, raw).map_err(io::Error::other)?;
         if enlarge {
             format = developer.enlarge().map_err(io::Error::other)?;
