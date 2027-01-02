@@ -11,6 +11,7 @@ use zbus::{
 
 type Gains = (f64, f64, f64);
 type Mode = (String, u32, u32, u32, u32);
+type Face = (f64, f64, f64, f64);
 
 pub(super) struct Camera {
     pub incarnation: u64,
@@ -61,7 +62,8 @@ impl Camera {
             (self.active(), self.exposure_time(), self.gain(), self.white_balance(), self.focus_position());
         let (state, temperature) = (self.focus_state(), self.temperature());
         let touch = self.touch_state();
-        let (index, close, faces) = (self.light_index(), self.too_close(), self.face_count());
+        let (index, close) = (self.light_index(), self.too_close());
+        let (count, faces) = (self.face_count(), self.faces());
         (self.running, self.status) = (running, status);
         let mut changed = HashMap::new();
         if self.active() != active {
@@ -94,8 +96,11 @@ impl Camera {
         if self.too_close() != close {
             changed.insert("TooClose", Value::from(self.too_close()));
         }
-        if self.face_count() != faces {
+        if self.face_count() != count {
             changed.insert("FaceCount", Value::from(self.face_count()));
+        }
+        if self.faces() != faces {
+            changed.insert("Faces", Value::from(self.faces()));
         }
         if !changed.is_empty() {
             fdo::Properties::properties_changed(emitter, Self::name(), changed, Cow::Borrowed(&[])).await?;
@@ -228,6 +233,13 @@ impl Camera {
     #[zbus(property)]
     fn face_count(&self) -> u32 {
         self.status.map_or(0, |s| s.face_count as u32)
+    }
+
+    /// Left, top, width and height of each face as parts of the picture that the stream shows.
+    #[zbus(property)]
+    fn faces(&self) -> Vec<Face> {
+        let faces = self.status.into_iter().flat_map(|s| s.faces).flatten();
+        faces.map(|[left, top, width, height]| (left, top, width, height)).collect()
     }
 
     #[zbus(property)]

@@ -10,7 +10,7 @@ use std::{io, path::Path};
 const LARGEST: (u32, u32) = (320, 240);
 const HEAD: usize = 52;
 const ANSWER: usize = 688;
-const FACES: usize = 10;
+pub(crate) const FACES: usize = 10;
 const RESULT: usize = 496;
 /// 60 pictures a second. Every one of slow motion, read from uncached memory, keeps the processor too busy.
 const APART_NS: i64 = 16_000_000;

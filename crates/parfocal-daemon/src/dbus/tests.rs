@@ -157,6 +157,7 @@ async fn exercise(address: &str) -> zbus::Result<()> {
         touch: Default::default(),
         too_close: false,
         face_count: 0,
+        faces: Default::default(),
         gpu_ms: None,
         processed: false,
     };
@@ -182,6 +183,12 @@ async fn exercise(address: &str) -> zbus::Result<()> {
     let (_, changed, _): Changes = signals.next().await.unwrap().body().deserialize()?;
     assert_eq!(changed.len(), 1);
     assert_eq!(f64::try_from(&changed["Gain"])?, 3.0);
+    let mut faces = status.faces;
+    faces[0] = Some([0.25, 0.5, 0.125, 0.25]);
+    update(Some(Status { gain: 3.0, faces, ..status }));
+    let (_, mut changed, _): Changes = signals.next().await.unwrap().body().deserialize()?;
+    let told: Vec<(f64, f64, f64, f64)> = changed.remove("Faces").unwrap().try_into()?;
+    assert_eq!((told, changed.len()), (vec![(0.25, 0.5, 0.125, 0.25)], 0));
     daemon.simulate_restart(&fake.id);
     (bus.last.cameras[0].running, bus.last.cameras[0].status) = (true, Some(status));
     bus.last.revision = bus.revision;
@@ -249,6 +256,7 @@ fn a_change_is_told_soon() {
         touch: Default::default(),
         too_close: false,
         face_count: 0,
+        faces: Default::default(),
         gpu_ms: None,
         processed: true,
     };

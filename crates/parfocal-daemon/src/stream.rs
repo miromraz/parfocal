@@ -1,6 +1,7 @@
 //! One camera from sensor to finished picture: raw capture, the 3A loop and the GPU.
 
 use crate::{
+    face_service::FACES,
     flash::{Flash, Led, Lighting},
     photos::{self, FrameReply, Order, Photos, Raw, RawReply, Taken, NIGHT_RAWS, RAWS},
     session::{self, Kept, Session},
@@ -258,6 +259,8 @@ pub struct Status {
     pub touch: Touch,
     pub too_close: bool,
     pub face_count: usize,
+    /// Left, top, width and height as shares of the picture that the stream shows.
+    pub faces: [Option<Part>; FACES],
     pub gpu_ms: Option<f64>,
     pub processed: bool,
 }
@@ -498,6 +501,9 @@ impl SoftIspCamera {
             return None;
         }
         let automatic = started.control.manual().focus.is_none();
+        let size = (r.mode.format.width, r.mode.format.height);
+        let shown = |face| moved(face, (started.aim.0, started.raw), (whole(size), size));
+        let mut faces = r.faces().into_iter().filter_map(shown);
         Some(Status {
             exposure_us: f64::from(used.exposure.lines) * started.line_ns / 1000.0,
             gain: used.exposure.gain * used.digital_gain,
@@ -509,6 +515,7 @@ impl SoftIspCamera {
             touch: started.control.touch(),
             too_close: automatic && session.as_ref().is_some_and(Session::too_close),
             face_count: session.as_ref().map_or(0, Session::face_count),
+            faces: std::array::from_fn(|_| faces.next()),
             gpu_ms: isp.last_gpu_ms(),
             processed: started.processed,
         })

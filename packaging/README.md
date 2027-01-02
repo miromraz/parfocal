@@ -120,7 +120,8 @@ changed readings are grouped at about four samples per second.
 `LightIndex` is Android's measure of the light, 23.4 higher for half the light. From 470
 on it counts as night. `TooClose` says that the subject is nearer than the lens can
 focus, by the rule of Samsung's camera, and `FaceCount` how many faces each of the last
-11 pictures had at least. Both need a control service.
+11 pictures had at least. `Faces` is `a(dddd)`: left, top, width and height of each face as
+fractions of the picture that the stream shows. All three need a control service.
 Idle values are zero except focus, which is −1 when idle or fixed.
 
 | Writable camera property | D-Bus type | Request | Reset |
