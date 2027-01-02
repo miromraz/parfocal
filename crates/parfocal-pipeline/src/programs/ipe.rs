@@ -1,9 +1,11 @@
 //! Programs of the processor for noise, sharpness and tones (IPE). It works from the smallest copy up to the full size.
 
 use super::{corner, divided, down, quarter, smaller, up, Block, ONE, REDUCTION};
-use crate::stock::still::input_filter;
+use crate::stock::{still::input_filter, tf::refinement_blocks};
 
 const COLUMN: usize = 628;
+/// On computed moving pictures with three strengths of noise, 10 to 200 do equally well. 0 leaves 2 % more error.
+const SEARCH_THRESHOLD: i64 = 50;
 const PASS: usize = 416;
 /// A header with four passes, in front of the columns.
 const HEAD: usize = 2292;
@@ -96,13 +98,15 @@ fn count(block: &mut Block, at: usize, all: i64, samples: i64, [from, to]: [i64;
     let phase = from * step - range[0] * ONE;
     let (skip, rest) = (phase / ONE, phase % ONE);
     let (low, high) = (|v: i64| v & 0xffff, |v: i64| v >> 16);
-    let [next, within, before] = if range[0] > 0 {
+    let [next, within, before] = if range[0] == 0 {
+        [0; 3]
+    } else if from < size / 2 {
+        [0, from, 0]
+    } else {
         let from = from - size / 2;
         [from / size + 1, from % size, from / size]
-    } else {
-        [0; 3]
     };
-    let last = if to == samples { last } else { (to - size / 2) / size - 1 };
+    let last = if to == samples { last } else { ((to - size / 2) / size - 1).max(0) };
     let left = range[1] - range[0] - 1 - skip;
     let first = (range[0] == 0).into();
     let scaler = [1, 1, 0, 0, skip, 0, low(rest), high(rest), low(step), high(step), 3];
@@ -191,9 +195,12 @@ fn lead(x: i64) -> i64 {
 /// What the filter over time takes from the smaller copy before this picture.
 fn with_before(o: &mut Block, width: i64, [start, end]: [i64; 2], rows: i64) {
     let [left, right] = [start > 0, end < width];
-    let needed = [down((start - 18).div_euclid(4), 2).max(0), up(divided(end + 18, 4), 2).min(quarter(width))];
+    // Too close to the edge of the picture to lose anything there.
+    let at_edge = start < 22;
+    let first = if at_edge { start / 4 - 1 } else { (start - 18) / 4 };
+    let needed = [down(first, 2).max(0), up(divided(end + 18, 4), 2).min(quarter(width))];
     o.range(SMALLER_BEFORE, needed);
-    o.switch(46, !left);
+    o.switch(46, at_edge);
     o.switch(47, !right);
     let over = [left && -start & 7 < 4, right && end & 7 < 4].map(i64::from);
     o.words(424, &[1, 1]);
@@ -514,29 +521,65 @@ fn photo_full(size: [i64; 2], output: [i64; 2], mixes: bool) -> Pass {
     Pass { columns: columns.collect(), lines: v }
 }
 
-/// `lines` are those that the full size needs, in lines of this copy.
-fn video_copy(size: [i64; 2], level: usize, counts: bool, lines: [i64; 2]) -> Pass {
+/// `lines` are those that the full size needs, in lines of this copy. `blocks` is the grid of the second search for what
+/// has moved. A block must not be cut.
+fn video_copy(size: [i64; 2], level: usize, counts: bool, lines: [i64; 2], blocks: Option<[i64; 6]>) -> Pass {
     let [width, height] = size;
     let cut_off = lines != [0, height];
     let n = divided(width, 288);
     let even = |i: i64| down(up(width * i / n, 4), 32);
     // Where a column starts, the one before ends, and where the results of two filters change over.
-    let edge = |i: i64| {
-        if i == 0 || i == n {
-            return [i / n * width; 4];
-        }
-        let cut = even(i);
+    let edge = |cut: i64| {
         if !counts {
             return [cut - 8, cut + 8, cut - 2, down(cut, 10)];
         }
-        let cut = down(width * i / n, 4).min(cut + 4);
         let end = sample_end(width, sample_from(width, cut - 2));
         [cut - 12, up(end - 2, 4) + 12, cut - 6, down(cut - 4, 10)]
     };
-    let columns = (0..n).map(|i| {
-        let (from, to) = (edge(i), edge(i + 1));
+    let margin = -edge(0)[0];
+    let [left, count, block, ..] = blocks.unwrap_or_default();
+    let before = |first: i64| down(left + block * first - 4, 4);
+    // From right to left, each with the cut of the smaller copy and the first block of the search.
+    let mut edges = vec![([width; 4], width, count)];
+    for i in (0..n).rev().chain(std::iter::repeat(0)) {
+        let ([_, end, ..], _, next) = edges[edges.len() - 1];
+        let least = (end + NOISE).min(width) - LINE + NOISE;
+        if i == 0 && least <= 0 {
+            break;
+        }
+        let mut small = even(i);
+        let cut = match i {
+            0 => margin,
+            _ if counts => down(width * i / n, 4).min(small + 4),
+            _ => small,
+        };
+        if blocks.is_none() {
+            edges.push((edge(cut), small, 0));
+            continue;
+        }
+        let wanted = cut - margin;
+        let mut first = (0..count).rev().find(|k| left + block * k < wanted + 6).unwrap_or(0);
+        // The hardware searches in 4 blocks of a column.
+        first = first.max(next - 4);
+        let mut start = wanted.min(before(first));
+        while start < least {
+            first += 1;
+            start = wanted.max(least).min(before(first));
+        }
+        small = small.max(up(start, 32));
+        let mut ends = edge(start + margin);
+        ends[1] = ends[1].max(up(left + block * first + 4, 4)).max(small + 8);
+        edges.push((ends, small, first));
+    }
+    edges.push(([0; 4], 0, 0));
+    edges.reverse();
+    let columns = edges.windows(2).map(|pair| {
+        let [(from, small, first), (to, next_small, next)] = [pair[0], pair[1]];
         let inside = [from[0], to[1]];
         let mut o = column(size, inside);
+        if blocks.is_some() {
+            o.halves(432, &[1, left + block * first - inside[0], next - first, first]);
+        }
         o.range(KEPT, inside);
         o.range(STRENGTH, [from[2], to[2]]);
         o.range(CLEAN, [from[3], to[3]]);
@@ -550,8 +593,8 @@ fn video_copy(size: [i64; 2], level: usize, counts: bool, lines: [i64; 2]) -> Pa
             with_smaller(&mut o, size, inside, [0, height]);
             with_before(&mut o, width, inside, copied(height));
             o.halves(476, &[0, if height % 4 > 0 { 2 } else { height % 8 }]);
-            let next = quarter(width);
-            keep_smaller(&mut o, width, inside, 6, [even(i) / 4, if i < n - 1 { even(i + 1) / 4 } else { next }]);
+            let end = if to[0] < width { next_small / 4 } else { quarter(width) };
+            keep_smaller(&mut o, width, inside, 6, [small / 4, end]);
         }
         if level == 1 && cut_off {
             let rows = (lines[1] - lines[0]) / 4;
@@ -561,7 +604,7 @@ fn video_copy(size: [i64; 2], level: usize, counts: bool, lines: [i64; 2]) -> Pa
         }
         if counts {
             let clean = without(inside, 6, width);
-            let end = if i < n - 1 { sample_from(width, edge(i + 1)[0] + 10) } else { counted(width) };
+            let end = if to[0] < width { sample_from(width, to[0] + 10) } else { counted(width) };
             let inner = without(clean, COLOUR_NOISE, width);
             count_tones(&mut o, size, clean, inner, [sample_from(width, inner[0]), end]);
         }
@@ -827,22 +870,34 @@ pub fn photo(size: [i64; 2], output: [i64; 2], mixes: bool) -> Vec<u8> {
     [head.0, modules(size, false).0, out.0].concat()
 }
 
-/// `room` is the number of columns that the driver expects in each table. A `bright` one is for the same job with
-/// another setting of a search that we do not use.
-pub fn video(size: [i64; 2], output: [i64; 2], room: usize, bright: bool) -> Vec<u8> {
+/// `room` is the number of columns that the driver expects in each table. The first table is for the second search with
+/// up to `steady` columns of blocks, the next for a picture without one before, the last for the search with `finer`.
+pub fn video(size: [i64; 2], output: [i64; 2], room: usize, steady: i32, finer: Option<i32>) -> Vec<u8> {
     let frame = Frame::new(size, output);
     let [half, last] = [smaller(size), smaller(smaller(size))];
-    let table = |before: bool| {
+    let table = |search: Option<i32>| {
         let counts = counting_level(size);
         let rows = if frame.enlarges() { frame.lines.map(|y| y / 4) } else { [0, half[1]] };
+        let blocks = |size: [i64; 2], most: [i32; 2]| {
+            refinement_blocks(size.map(|v| v as i32), most).map(|blocks| blocks.map(i64::from))
+        };
+        let fine = search.and_then(|columns| blocks([half[0], rows[1] - rows[0]], [columns, 8]));
+        let coarse = search.and_then(|_| blocks(size.map(|v| divided(v, 16)), [4; 2]));
         let passes = vec![
-            video_copy(last, 2, counts == 2, [0, last[1]]),
-            video_copy(half, 1, counts == 1, rows),
-            video_full(&frame, before),
+            video_copy(last, 2, counts == 2, [0, last[1]], coarse),
+            video_copy(half, 1, counts == 1, rows, fine),
+            video_full(&frame, search.is_some()),
         ];
         let mut out = layout(&frame, [1, 0, 20, 14, 10, 10, 0, 14], 3, passes);
         out.words(2056, &[1, 1, 2, 2]);
         out.words(2276, &[ONE, ONE, 3, 3]);
+        for (at, blocks) in [(2113, fine), (2149, coarse)] {
+            if let Some(blocks) = blocks {
+                out.word(2076, 1);
+                out.words(at, &[1, SEARCH_THRESHOLD]);
+                out.words(at + 12, &blocks);
+            }
+        }
         if frame.enlarges() {
             out.word(1692, 0x101);
             enlarger_head(&mut out, size, output);
@@ -850,13 +905,12 @@ pub fn video(size: [i64; 2], output: [i64; 2], room: usize, bright: bool) -> Vec
         out.0.resize(HEAD + COLUMN * room, 0);
         out.0
     };
-    let steady = table(true);
     let mut head = Block::new(8);
     head.0[..4].copy_from_slice(b"IPV1");
     head.word(4, 1);
-    let mut file = [head.0, modules(size, true).0, steady.clone(), table(false)].concat();
-    if bright {
-        file.extend(steady);
+    let mut file = [head.0, modules(size, true).0, table(Some(steady)), table(None)].concat();
+    if finer.is_some() {
+        file.extend(table(finer));
     }
     // Room for two more sets of registers, which the driver has from parfocal.
     file.resize(file.len() + 2 * 4 * 832, 0);
