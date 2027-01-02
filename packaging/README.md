@@ -129,6 +129,7 @@ Idle values are zero except focus, which is −1 when idle or fixed.
 | ManualGain | d | 1 to 256 | 0 |
 | ExposureCompensation | d | −3 to +3 stops | 0 |
 | ManualWhiteBalance | (ddd) | 0.1 to 8 per channel | (0, 0, 0) |
+| WhiteBalanceShift | (dd) | factors for red and blue, 0.9 to 1.1, on top of automatic white balance | (1, 1) |
 | ManualFocusPosition | i | 0 to 65535 | −1 |
 | Metering | s | `matrix`, `centre` or `spot`, with a control service that knows them | `auto` |
 | ExposureLocked | b | true | false |

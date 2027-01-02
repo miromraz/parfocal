@@ -326,6 +326,22 @@ impl Camera {
         self.apply(Manual { white_balance, ..self.manual })
     }
 
+    /// Factors for red and blue on top of the automatic white balance, for a scene that an app recognised.
+    #[zbus(property)]
+    fn white_balance_shift(&self) -> (f64, f64) {
+        self.manual.white_shift.map_or((1.0, 1.0), |[red, blue]| (red.into(), blue.into()))
+    }
+
+    #[zbus(property)]
+    fn set_white_balance_shift(&mut self, shift: (f64, f64)) -> fdo::Result<()> {
+        let (red, blue) = shift;
+        if ![red, blue].iter().all(|v| (0.9..=1.1).contains(v)) {
+            return Err(InvalidArgs("expected two factors from 0.9 to 1.1".into()));
+        }
+        let white_shift = ((red, blue) != (1.0, 1.0)).then_some([red as f32, blue as f32]);
+        self.apply(Manual { white_shift, ..self.manual })
+    }
+
     #[zbus(property)]
     fn manual_focus_position(&self) -> i32 {
         self.manual.focus.unwrap_or(-1)
@@ -408,7 +424,7 @@ mod tests {
 
     #[test]
     fn manual_controls_validate_before_queueing() {
-        let (commands, rx) = mpsc::sync_channel(16);
+        let (commands, rx) = mpsc::sync_channel(18);
         let (wake, _reader) = UnixDatagram::pair().unwrap();
         let mut camera = Camera {
             incarnation: 1,
@@ -423,6 +439,7 @@ mod tests {
             assert!(camera.set_manual_gain(bad).is_err());
             assert!(camera.set_exposure_compensation(bad).is_err());
             assert!(camera.set_manual_white_balance(&(1.0, bad, 1.0).into()).is_err());
+            assert!(camera.set_white_balance_shift((1.0, bad)).is_err());
         }
         for bad in [[f64::NAN; 4], [0.5, 0.0, 0.6, 1.0], [-0.1, 0.0, 0.5, 0.5], [0.5, 0.5, 0.0, 0.5]] {
             assert!(part(bad).is_err(), "{bad:?}");
@@ -444,6 +461,7 @@ mod tests {
         camera.set_manual_gain(256.0).unwrap();
         camera.set_exposure_compensation(-3.0).unwrap();
         camera.set_manual_white_balance(&(0.1, 1.0, 8.0).into()).unwrap();
+        camera.set_white_balance_shift((1.1, 0.9)).unwrap();
         camera.set_manual_focus_position(0).unwrap();
         camera.set_metering("centre").unwrap();
         camera.set_exposure_locked(true).unwrap();
@@ -456,6 +474,7 @@ mod tests {
                 gain: Some(256.0),
                 exposure_compensation: -3.0,
                 white_balance: Some([0.1, 1.0, 8.0]),
+                white_shift: Some([1.1, 0.9]),
                 focus: Some(0),
                 metering: Metering::Centre,
                 lock_time: true,
@@ -467,6 +486,7 @@ mod tests {
         camera.set_manual_exposure_time(0).unwrap();
         camera.set_manual_gain(0.0).unwrap();
         camera.set_manual_white_balance(&(0.0, 0.0, 0.0).into()).unwrap();
+        camera.set_white_balance_shift((1.0, 1.0)).unwrap();
         camera.set_manual_focus_position(-1).unwrap();
         camera.set_exposure_compensation(0.0).unwrap();
         camera.set_metering("auto").unwrap();

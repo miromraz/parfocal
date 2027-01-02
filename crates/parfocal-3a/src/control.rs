@@ -81,6 +81,8 @@ pub struct Manual {
     /// In stops.
     pub exposure_compensation: f32,
     pub white_balance: Option<[f32; 3]>,
+    /// Factors for red and blue on top of the automatic white balance.
+    pub white_shift: Option<[f32; 2]>,
     pub focus: Option<i32>,
     pub lock_time: bool,
     pub lock_gain: bool,
@@ -755,9 +757,13 @@ impl ControlLoop {
         let focus = self.lens_in(sequence);
         let exposure = self.used(sequence);
         let Written { decision, series, .. } = self.visible(sequence, self.delays.0);
-        let white_balance = decision
+        let mut white_balance = decision
             .map_or_else(|| self.gains(), |d| self.manual_gains().unwrap_or(d.white_balance).map(|g| g * d.predictive));
         let shading_mix = self.line.map_or(0., |l| l.position(white_balance));
+        if let (Some([red, blue]), None) = (self.manual.white_shift, self.manual.white_balance) {
+            white_balance[0] *= red;
+            white_balance[2] *= blue;
+        }
         let colour_matrix = self.line.map_or(self.matrix, |l| l.matrix(shading_mix));
         if let Some(d) = decision {
             return Processing {
@@ -1081,6 +1087,25 @@ mod tests {
         let mut control = started(&warm, lamp);
         control.follow(Decision { white_balance: lamp, predictive: 1.0, ..decision(0, 1000) });
         assert_eq!(control.processing(0).white_balance, lamp, "the service decides itself");
+    }
+
+    #[test]
+    fn a_shift_changes_only_automatic_white_balance() {
+        let gains = [2.0, 1.0, 1.5];
+        let start = Reached { white_balance: Some(gains), ..Exposure { lines: 1000, gain: 2.0 }.into() };
+        let mut control = ControlLoop::new(RANGE, Some(&tuning(2, 2)), FRAME_NS, Some(start)).unwrap();
+        let shift = Manual { white_shift: Some([1.1, 0.9]), ..Default::default() };
+        let shifted = [gains[0] * 1.1, 1.0, gains[2] * 0.9];
+        control.set_manual(shift);
+        assert_eq!(control.processing(9).white_balance, shifted);
+        assert_eq!(control.reached().white_balance, Some(gains), "the next stream would shift it again");
+        control.set_manual(Manual { white_balance: Some(gains), ..shift });
+        assert_eq!(control.processing(9).white_balance, gains);
+        control.set_manual(shift);
+        control.follow(Decision { white_balance: gains, predictive: 1.0, ..decision(0, 1000) });
+        assert_eq!(control.processing(0).white_balance, shifted);
+        control.set_manual(Manual::default());
+        assert_eq!(control.processing(0).white_balance, gains);
     }
 
     #[test]
