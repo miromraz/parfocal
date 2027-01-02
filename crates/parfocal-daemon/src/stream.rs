@@ -2397,8 +2397,8 @@ pub(crate) mod tests {
         }
     }
 
-    fn running() -> Running<FakeCapture, FakeIsp> {
-        let range = SensorRange {
+    fn range() -> SensorRange {
+        SensorRange {
             height: 1080,
             line_ns: 15_000.0,
             min_exposure_lines: 1,
@@ -2410,8 +2410,13 @@ pub(crate) mod tests {
             gain_step: 1,
             digital_gain: None,
             focus: None,
-        };
+        }
+    }
+
+    fn running() -> Running<FakeCapture, FakeIsp> {
+        let range = range();
         let frame_ns = (1e9 / 30.0, SLOW_FRAME_NS);
+        let exposure = Exposure { lines: 1000, gain: 1.0 };
         Running {
             mode: output_modes(&[(1920, 1080)])[0],
             parts: Some(Parts {
@@ -2419,7 +2424,7 @@ pub(crate) mod tests {
                 capture: FakeCapture::default(),
                 session: None,
                 started: Started {
-                    control: ControlLoop::new(range, None, frame_ns, None).unwrap(),
+                    control: ControlLoop::new(range, None, frame_ns, Some(exposure.into())).unwrap(),
                     line_ns: range.line_ns,
                     processed: false,
                     direct: false,
@@ -2585,7 +2590,16 @@ pub(crate) mod tests {
         let (tx, rx) = mpsc::channel();
         parts(&mut r).capture.raws =
             (0..3).map(|_| DmaBuf::from_fd(fs::File::open("/proc/self/exe").unwrap().into()).unwrap()).collect();
+        let reached = parts(&mut r).started.control.reached();
+        let settled = |r: &mut Running<_, _>, settled| {
+            let start = Some(Reached { settled, ..reached });
+            parts(r).started.control = ControlLoop::new(range(), None, (1e9 / 30.0, SLOW_FRAME_NS), start).unwrap();
+        };
+        settled(&mut r, false);
         r.photos.ask(Box::new(move |photo| tx.send(photo.unwrap_err().kind()).unwrap()), false, vec![]);
+        r.advance(None, &mut vec![]).unwrap();
+        assert!(rx.try_recv().is_err() && r.photos.collecting(), "waits for the first exposure");
+        settled(&mut r, true);
         parts(&mut r).capture.raws_ready.extend(0..3);
         r.advance(None, &mut vec![]).unwrap();
         assert_eq!(rx.try_recv(), Ok(io::ErrorKind::ResourceBusy));

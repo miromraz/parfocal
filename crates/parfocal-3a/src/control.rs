@@ -56,11 +56,12 @@ pub struct Reached {
     pub focus: Option<(i32, bool)>,
     /// See [`ControlLoop::wide`].
     pub wide: bool,
+    pub settled: bool,
 }
 
 impl From<Exposure> for Reached {
     fn from(exposure: Exposure) -> Self {
-        Self { exposure, white_balance: None, focus: None, wide: false }
+        Self { exposure, white_balance: None, focus: None, wide: false, settled: true }
     }
 }
 
@@ -139,6 +140,7 @@ pub struct ControlLoop {
     guided: Option<FocusState>,
     lens: Option<(f64, i32)>,
     wide: bool,
+    settled: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -159,6 +161,8 @@ impl ControlLoop {
     const DIGITAL_GAIN: f32 = 4.0;
     const TARGET: f32 = 0.16;
     const FOCUS_AFTER: u32 = 4;
+    /// The five raw frames that wait for a photo, and the delay of a sensor.
+    const SETTLED_AFTER: u32 = 7;
     /// For a lens move. Measured on a Galaxy A52 at 240 frames a second: nothing after 4 ms, all after 12 ms.
     const LENS_NS: f64 = 12e6;
     /// The same with 240 frames a second.
@@ -285,6 +289,7 @@ impl ControlLoop {
             guided: None,
             lens: None,
             wide: start.is_some_and(|s| s.wide),
+            settled: start.is_some_and(|s| s.settled),
         };
         let settings = new.settings();
         new.written.push_back(Written { after: i64::MIN / 2, at: f64::MIN, settings, decision: None, series: None });
@@ -342,6 +347,7 @@ impl ControlLoop {
             white_balance: self.white_balance.gains.filter(|_| self.whole),
             focus: self.guided.map_or_else(|| self.focus.as_ref().and_then(ContrastFocus::settled), found),
             wide: self.wide,
+            settled: self.settled,
         }
     }
 
@@ -371,6 +377,7 @@ impl ControlLoop {
         self.white_balance.gains = Some(decision.white_balance);
         self.whole = true;
         self.steady = if decision.settled { self.steady.saturating_add(1) } else { 0 };
+        self.settled |= self.steady >= Self::SETTLED_AFTER;
         let held = self.held();
         if held.0.is_some() && held.1.is_some() && decision.merge.is_none() {
             let used = self.processing(decision.sequence);
@@ -638,6 +645,11 @@ impl ControlLoop {
         }
     }
 
+    /// Whether the exposure has once stayed the same since the first start of the camera.
+    pub fn settled(&self) -> bool {
+        self.settled
+    }
+
     /// Whether the scene has more range than one exposure: white parts and dark ones.
     pub fn wide(&self) -> bool {
         self.wide
@@ -902,6 +914,7 @@ impl ControlLoop {
                 self.want = new;
             }
         }
+        self.settled |= self.steady >= Self::SETTLED_AFTER;
     }
 }
 

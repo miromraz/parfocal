@@ -32,6 +32,8 @@ const CAPTURING: usize = 3;
 /// Merged photos want this many frames from before the shutter.
 const HELD: usize = 5;
 const PATIENCE: Duration = Duration::from_secs(10);
+/// So long a photo waits at most for the exposure after the first start of a camera.
+const SETTLING: Duration = Duration::from_millis(1500);
 /// The original takes every third frame for a burst.
 const EVERY: i32 = 3;
 /// Photos of a burst at once. While the hardware finishes one, it develops the next.
@@ -110,6 +112,7 @@ pub enum Order {
 }
 
 struct Wanted {
+    since: Instant,
     reply: Reply,
     enlarge: bool,
     faces: Vec<Part>,
@@ -228,14 +231,14 @@ impl Photos {
     }
 
     pub fn ask(&mut self, reply: Reply, enlarge: bool, faces: Vec<Part>) {
-        self.wanted = Some(Wanted { reply, enlarge, faces });
+        self.wanted = Some(Wanted { since: Instant::now(), reply, enlarge, faces });
     }
 
     /// Take the first raw frame with this exposure that has the light of the flash from its first line
     /// to its last. The caller checks `busy`, and gives the exposure to the next frames as number 0.
     pub fn ask_lit(&mut self, reply: Reply, enlarge: bool, faces: Vec<Part>, exposure: Decision) {
         self.series = Some(Series {
-            wanted: Some(Wanted { reply, enlarge, faces }),
+            wanted: Some(Wanted { since: Instant::now(), reply, enlarge, faces }),
             plan: Plan::single(),
             exposures: vec![exposure],
             missing: [Some(0)].into(),
@@ -394,7 +397,8 @@ impl Photos {
         let buffers = buffers.iter().map(DmaBuf::try_clone).collect::<Result<Vec<_>, _>>().map_err(io::Error::other)?;
         let lent = self.lent.len();
         let room = buffers.len().saturating_sub(CAPTURING + lent + away);
-        if let Some(wanted) = self.wanted.take() {
+        let settling = |w: &Wanted| !control.settled() && w.since.elapsed() < SETTLING;
+        if let Some(wanted) = self.wanted.take_if(|w| !settling(w)) {
             self.begin(wanted, &taken, control, expose);
         }
         let short = |s: &mut Series| s.wanted.is_some() && s.frames.len() + s.missing.len() > room + lent;
@@ -477,7 +481,7 @@ impl Photos {
                 self.burst_frame = newest;
                 let frames = self.held.pop_back().into_iter().collect();
                 return self.develop(
-                    Wanted { reply, enlarge: false, faces: vec![] },
+                    Wanted { since: Instant::now(), reply, enlarge: false, faces: vec![] },
                     Plan::single(),
                     frames,
                     false,
@@ -510,7 +514,7 @@ impl Photos {
     #[allow(clippy::too_many_arguments)]
     fn develop(
         &mut self,
-        Wanted { reply, enlarge, faces }: Wanted,
+        Wanted { reply, enlarge, faces, .. }: Wanted,
         plan: Plan,
         frames: Vec<(Frame, Processing)>,
         flash: bool,
@@ -939,7 +943,7 @@ mod tests {
                 shown: Rect { left: 0, top: 0, width: 0, height: 0 },
                 shading: None,
             };
-            let wanted = Wanted { reply: Box::new(drop), enlarge: false, faces: vec![] };
+            let wanted = Wanted { since: Instant::now(), reply: Box::new(drop), enlarge: false, faces: vec![] };
             photos.begin(wanted, &taken, control, |_| unreachable!());
             let series = photos.series.unwrap();
             (series.plan.kind == Kind::Hdr, series.exposures.len())
