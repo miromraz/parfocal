@@ -334,10 +334,10 @@ structures of about 8 and 5 pixels. The colour error is the difference from Andr
 |-|-|-|-|-|
 |Main, 26, 3|.83 / 1.11 → 1.10 / 1.46|11 → 22 (23) %|1.4 / 1.4 → 1.2 / 1.3 (2.5 / 2.2)|.87 → .69|
 |Main by day, 1|.67 / .69 → .87 / .92|6 → 12 (13) %|1.5 / 1.7 → 1.4 / 1.6 (2.7 / 2.5)|.85 → .73|
-|Ultra-wide, 4, 3|.63 / .64 → .84 / .88|7 → 13 (13) %|2.9 / 2.5 → 2.0 / 1.7 (4.4 / 4.3)|.78 → .57|
+|Ultra-wide, 4, 3|.63 / .64 → .84 / .88|7 → 13 (13) %|2.9 / 2.5 → 2.0 / 1.7 (4.4 / 4.3)|.78 → .50|
 |Ultra-wide by day, 1|.67 / .79 → .82 / 1.00|8 → 12 (13) %|2.5 / 2.2 → 2.2 / 2.1 (3.2 / 2.4)|.85 → .69|
-|Macro, 2, 3|.61 / .59 → .69 / .82|—|1.0 / 1.0 → 1.5 / 1.4 (2.7 / 2.5)|.86 → .66|
-|Front, 12, 3 (Android 5)|.71 / .73 → .83 / .82|10 → 11 (11) %|2.1 / 2.0 → 1.4 / 1.3 (2.8 / 2.3)|.90 → .76|
+|Macro, 2, 3|.61 / .59 → .69 / .82|—|1.0 / 1.0 → 1.5 / 1.4 (2.7 / 2.5)|.86 → .56|
+|Front, 12, 3 (Android 5)|.71 / .73 → .83 / .82|10 → 11 (11) %|2.1 / 2.0 → 1.4 / 1.3 (2.8 / 2.3)|.90 → .74|
 |Front, 39, 1|.81 / 1.22 → .90 / 1.25|19 → 20 (11) %|3.6 / 3.2 → 2.5 / 2.3 (3.4 / 2.9)|.95 → .82|
 
 * Changed one at a time on the same frames, the sharpening was too narrow, and the colours were mixed with the smaller
@@ -350,8 +350,13 @@ structures of about 8 and 5 pixels. The colour error is the difference from Andr
   the other cameras the overshoot then exceeds Android's.
 * `chroma` of photos is 6 instead of 3. With the same mixing that takes away 10 to 30 % of the colour noise, and
   coloured edges get at most 4 % wider.
-* Coloured edges are still 12 to 14 colour pixels wide, Android's 7 to 9. Less mixing in the largest size makes them
-  narrower, but the colour noise grows faster than that helps.
+* Coloured edges were 12 to 14 colour pixels wide, Android's 6 to 9, because the largest size took most of its colours
+  from the smaller ones at any noise. With a calculated noise of less than 4.5 levels in the colours it now takes less in
+  proportion. That makes edges 11 wide with the ultra-wide camera at gain 4, 8 to 9 with the macro and the front camera.
+  The colour noise rises from .27 to .42 levels with the ultra-wide camera (Android .62), from .06 to .31 with the macro
+  camera (.45) and from .07 to .41 with the front camera (.28). Macro and front were measured with a limit of 5.
+* With more noise, as with the main camera at gain 26, edges stay 13 to 14 wide. Android smooths even parts and leaves
+  edges alone. Our noise filter mixes every pixel the same, whatever its thresholds are, and the reason is not known.
 * At high gain a share over 1 is partly noise, and Android smooths more there.
 
 ### HDR photos

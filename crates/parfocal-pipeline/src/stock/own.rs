@@ -88,6 +88,7 @@ struct Shares {
     /// For each step to a quarter of the width.
     smaller: f64,
     /// How much of the next smaller size replaces the colours, in 1/128, for the largest size, the next and the rest.
+    /// With noise of less than `MIXED` levels in the colours it is less in proportion.
     smaller_chroma: [f64; 3],
     /// Of the Gaussian mean that the sharpening compares with, in pixels.
     width: f64,
@@ -366,6 +367,7 @@ fn noise_filter(own: &Own, shares: &Shares, strength: Strength) -> Tree {
 fn noise_words(own: &Own, shares: &Shares, strength: Strength, gain: f64, pass: usize) -> [f64; anr::WORDS] {
     const LUMA_STEPS: f64 = 4.0;
     const GREY: f64 = 64.0;
+    const MIXED: f64 = 4.5;
     let mut w = [0.0; anr::WORDS];
     let mut put = |at: usize, values: &[f64]| w[at..at + values.len()].copy_from_slice(values);
     for at in [anr::LUMA, anr::CHROMA, anr::BLEND_LUMA, anr::BLEND_CHROMA] {
@@ -413,7 +415,8 @@ fn noise_words(own: &Own, shares: &Shares, strength: Strength, gain: f64, pass: 
     }
     put(anr::LUMA_EDGE + 1, &[5.0]);
     put(anr::CHROMA_EDGE + 1, &[6.0]);
-    put(anr::CHROMA_BLEND, &[shares.smaller_chroma[pass.min(2)]; 6]);
+    let mixed = (own.noise(gain, GREY) * shares.chroma * own.matrix[1] / MIXED).min(1.0);
+    put(anr::CHROMA_BLEND, &[(mixed * shares.smaller_chroma[pass.min(2)]).round(); 6]);
     let noise: [f64; LEVELS] = std::array::from_fn(|i| {
         own.noise(gain, (16.0 * i as f64).clamp(4.0, 255.0)) * shares.smaller.powi(pass as i32)
     });
@@ -667,6 +670,8 @@ mod tests {
         let words = |gain| noise_words(&own, &live_shares(4624, 1440), own.processor.live, gain, 0);
         let threshold = |gain| words(gain)[anr::LUMA_THRESHOLDS[0] + 8];
         assert!(threshold(1.0) < threshold(8.0) && threshold(8.0) < threshold(64.0));
+        let mixed = |gain| noise_words(&own, &PHOTO, own.processor.photo, gain, 0)[anr::CHROMA_BLEND];
+        assert!(mixed(1.0) < mixed(4.0) && mixed(4.0) < 112.0 && mixed(64.0) == 112.0);
         let corners = &words(8.0)[anr::LENS_THRESHOLDS..][..17];
         assert_eq!(corners[0], 128.0);
         assert!(corners.is_sorted() && corners[16] > 2.0 * corners[0]);
