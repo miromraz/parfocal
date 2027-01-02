@@ -388,6 +388,9 @@ Measured on 2 January 2027 on raw frames of a dark room with a lamp, against the
 Dark parts do not change. With the darker frame moved by 6 and 12 pixels, contrast and colours stay and fine detail
 fits slightly worse. In a computed picture, the rim that stays white on the bright side of a hard window edge is 12
 pixels wide. It was 45 until hard edges counted more, which takes up to 6 % of the contrast of detail in bright parts.
+Somebody who passes the window only while the darker frame is taken leaves a grey spot with 0.4 to 0.6 of the light
+around it. The narrower rim makes that spot 7 % darker if it is 20 pixels wide and 3 % brighter at 80. Somebody in the
+normal frames stays as bright as before or gets up to 6 % brighter.
 Beside a running viewfinder, in a room without bright parts, three photos each:
 
 | Camera, gain, exposure | Frames | Until the photo is there | Free memory falls by | Longest gap of the viewfinder |
