@@ -234,8 +234,9 @@ at black. With light there is up to 1.45 times as much noise as calculated. The 
 strengths make up for it.
 
 Recordings use the settings of live pictures, at every frame rate. 4K has its own, because IFE shrinks it less and more
-noise is left. That part is calculated and not measured yet. The front camera has no 4K with these settings: its picture
-has too few columns, and the IPE stalls when it enlarges it with our filter over time. The reason is not known.
+noise is left. That part is calculated and not measured yet. The front camera's picture
+has too few columns for 4K, so the IPE enlarges it. For that, the filter over time needs `blending_mode` 1 in the small
+sizes: with 0 the IPE stalls. Why is not known. The pictures of other sizes are the same with both.
 
 Three more settings stand at the top of the file and also work without `[processor]`:
 

@@ -1430,9 +1430,7 @@ impl StockTuning {
         let mut modes: Vec<Mode> = vec![];
         let named = services.iter().any(|s| !s.sizes.is_empty());
         let usual = if named { vec![UHD] } else { [&[UHD, HD, SQUARE, FULL, FULL_VIEW][..], &WHOLE_WIDTH].concat() };
-        // With our settings the processor stalls when it enlarges.
-        let enlarged = |size: &_| [UHD, FULL, FULL_VIEW].contains(size) && !raw.iter().any(|r| r.0 >= UHD.0);
-        let usual = usual.into_iter().filter(|size| uhd && !(self.own && enlarged(size))).map(|size| (size, 30));
+        let usual = usual.into_iter().filter(|_| uhd).map(|size| (size, 30));
         for ((width, height), fps) in usual.chain(more) {
             // GPUs want lines in shared memory to be a multiple of 64 pixels long.
             let whole = output_format(width.next_multiple_of(64), height, NV12).ok();
@@ -2088,10 +2086,9 @@ pub(crate) mod tests {
         }
         assert!(own.own && own.video == own.pictures && own.uhd != own.video);
         let sizes = |raw| own.output_modes(&[raw], &[], true).iter().map(|m| m.format.width).collect::<Vec<_>>();
-        assert!(sizes((4000, 3000)).contains(&UHD.0) && sizes((4000, 3000)).contains(&FULL.0));
-        assert!(
-            sizes((3264, 2448)).contains(&HD.0) && sizes((3264, 2448)).iter().all(|w| ![UHD.0, FULL.0].contains(w))
-        );
+        for raw in [(4000, 3000), (3264, 2448)] {
+            assert!([UHD, FULL].iter().all(|size| sizes(raw).contains(&size.0)));
+        }
         let imported = filled(StockTuning { video: Some(Arc::from(&b"video"[..])), ..Default::default() });
         assert!(!imported.own && imported.pictures.is_none());
         assert!(StockTuning::default().or_own(None, (4624, 3468)).pictures.is_none());

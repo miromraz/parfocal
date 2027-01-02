@@ -471,7 +471,6 @@ fn over_time(own: &Own, shares: &Shares, photo: bool) -> Tree {
         let on = ["enable_noise_est_by_luma", "padding_by_reflection", "padding_by_reflection_override"];
         let off = [
             "is_anr_strength_blender_mode",
-            "blending_mode",
             "noise_params_y_uv_limit",
             "noise_params_cb_uv_limit",
             "noise_params_cr_uv_limit",
@@ -485,6 +484,8 @@ fn over_time(own: &Own, shares: &Shares, photo: bool) -> Tree {
             // The largest size relies on the next smaller one. It stalls if both look for what has moved.
             ("disable_luma_ghost_detection", largest.into()),
             ("disable_chroma_ghost_detection", largest.into()),
+            // With 0, the processor stalls when it enlarges the picture.
+            ("blending_mode", (!largest && !photo).into()),
             ("enable_lnr", photo.into()),
             ("indications_premultiply_factor", 16.0),
         ];
@@ -661,6 +662,18 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn small_sizes_of_live_pictures_are_blended() {
+        let tuning = Tuning::parse(TUNING).unwrap();
+        let own = Own::of(&tuning).unwrap();
+        let modes = |tree: Tree| -> Vec<f64> {
+            let passes = tree.get("reserve").unwrap().items();
+            passes.iter().map(|p| p.get("fields").unwrap().get("blending_mode").unwrap().number().unwrap()).collect()
+        };
+        assert_eq!(modes(over_time(&own, &live_shares(3264, 3264), false)), [0.0, 1.0, 1.0, 1.0]);
+        assert_eq!(modes(over_time(&own, &PHOTO, true)), [0.0; 4]);
     }
 
     #[test]
