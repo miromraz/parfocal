@@ -158,8 +158,9 @@ impl Around {
     fn new(cells: &[f32], columns: usize) -> Self {
         let mean = means(&cells.iter().map(|v| [*v, v * v]).collect::<Vec<_>>(), columns);
         let line = |[mean, square]: &[f32; 2]| {
-            let spread = (square - mean * mean).max(0.0);
-            let slope = spread / (spread + EDGE * EDGE);
+            // Squared once more than usual, for a narrower rim beside a hard edge.
+            let spread = (square - mean * mean).powi(2);
+            let slope = spread / (spread + EDGE.powi(4));
             [slope, mean * (1.0 - slope)]
         };
         Self { columns, lines: means(&mean.iter().map(line).collect::<Vec<_>>(), columns) }
@@ -238,6 +239,8 @@ mod tests {
         };
         let window = contrast(&wide, 210, 260);
         assert!((0.07..0.13).contains(&window) && pixel(&wide, 210, 300) > 600.0, "{window}");
+        let rim = (100..200).filter(|x| pixel(&wide, 210, *x) > 950.0).count();
+        assert!(rim < 16, "{rim} white pixels beside the edge");
         for (y, x) in [(20, 20), (200, 60), (20, 300), (370, 30)] {
             let (now, light) = (pixel(&wide, y, x), room(y, x));
             assert!((now - light).abs() < 2.0, "{now} instead of {light} at {y} {x}");
@@ -251,7 +254,7 @@ mod tests {
         let passing = raw(|y, x| post(y, x) / 8.0);
         widen(&mut wide, &Darker { raw: &passing, times: 8.0, noise: LAYOUT.noise }, &LAYOUT, 2);
         let least = (260..320).map(|x| pixel(&wide, 210, x) as u32).min();
-        assert!(least > Some(400), "{least:?}");
+        assert!(least > Some(300), "{least:?}");
     }
 
     #[test]

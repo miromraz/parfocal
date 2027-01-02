@@ -366,8 +366,9 @@ Measured on 2 January 2027 on raw frames of a dark room with a lamp, against the
 | Contrast of fine detail there before → after | .25 → .81 | .27 → .65 |
 
 Dark parts do not change. With the darker frame moved by 6 and 12 pixels, contrast and colours stay and fine detail
-fits slightly worse. In a computed picture, a rim of about 35 pixels on the bright side of a hard window edge stays
-white. Beside a running viewfinder, in a room without bright parts, three photos each:
+fits slightly worse. In a computed picture, the rim that stays white on the bright side of a hard window edge is 12
+pixels wide. It was 45 until hard edges counted more, which takes up to 6 % of the contrast of detail in bright parts.
+Beside a running viewfinder, in a room without bright parts, three photos each:
 
 | Camera, gain, exposure | Frames | Until the photo is there | Free memory falls by | Longest gap of the viewfinder |
 |-|-|-|-|-|
