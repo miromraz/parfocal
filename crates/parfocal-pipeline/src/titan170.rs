@@ -28,6 +28,8 @@ const FOCUS_GRID: u32 = 5;
 /// Pixels and lines at each edge that the SM7125 does not measure for the focus. Measured: a window there, or two that
 /// overlap, stop the capture with a bus fault.
 const FOCUS_MARGINS: (u32, u32) = (128, 32);
+/// Readouts of the Galaxy A52 that are too fast for one half of the hardware, so each half gets a part.
+const HALVED: [(u32, u32); 3] = [(3328, 1872), (2000, 1128), (3264, 1836)];
 /// Nodes of the lens shading mesh.
 const MESH: (u32, u32) = (17, 13);
 
@@ -348,16 +350,35 @@ fn common(windows: &Windows, focus: Option<&FocusWindows>, readout: (u32, u32)) 
         });
         (cells, focus_filter())
     };
-    let (cells, filter) = match focus {
+    let (mut cells, filter) = match focus {
         Some(FocusWindows::Cells { cells, filter }) => {
             placed(cells, readout).map_or_else(own, |cells| (cells, *filter))
         }
         _ => own(),
     };
+    if HALVED.contains(&readout) {
+        in_both_halves(&mut cells, readout.0 as u16 / 2);
+    }
     vec![
         Block::new(Kind::Crop).words(rect(windows.crop)).finish(16),
         Block::new(Kind::FocusCells).words(cells.into_iter().flatten()).longs(filter).finish(256),
     ]
+}
+
+/// A half without a window never finishes its frame, and the capture stops with a bus fault.
+/// ponytail: the one that moves there counts 4 % for the focus. Goes when the driver does this itself.
+fn in_both_halves(cells: &mut [[u16; 4]; 25], middle: u16) {
+    const SIDE: u16 = 64;
+    const AWAY: u16 = 256;
+    let all = || (0..cells.len()).zip(cells.iter());
+    let (far, left) = match all().filter(|(_, c)| c[0] + c[2] / 2 > middle).count() {
+        0 => (all().min_by_key(|(_, c)| c[0]), middle + AWAY),
+        25 => (all().max_by_key(|(_, c)| c[0]), middle - AWAY - SIDE),
+        _ => return,
+    };
+    if let Some((i, &[_, top, _, height])) = far {
+        cells[i] = [left, top, SIDE, height.min(SIDE)];
+    }
 }
 
 /// Moves all windows of a service together into the part that the SM7125 measures. `None` if they do not fit or overlap.
@@ -818,6 +839,24 @@ mod tests {
         overlapping[3][0] -= 2;
         assert_eq!(placed(&overlapping, WIDE), None);
         assert_eq!(placed(&grid(0, 0).map(|[x, y, w, h]| [x * 7, y, w, h]), WIDE), None);
+    }
+
+    #[test]
+    fn no_half_of_the_hardware_is_without_a_focus_window() {
+        for (width, height) in HALVED {
+            let middle = width as u16 / 2;
+            let right = |c: &[u16; 4]| c[0] + c[2] / 2 > middle;
+            for (start, moved) in [(128, 1), (middle - 678, 1), (middle - 200, 0), (middle + 2, 1)] {
+                let grid: [[u16; 4]; 25] =
+                    std::array::from_fn(|i| [start + 82 * (i as u16 % 5), 400 + 82 * (i as u16 / 5), 82, 82]);
+                let mut cells = grid;
+                in_both_halves(&mut cells, middle);
+                let count = cells.iter().filter(|c| right(c)).count();
+                assert!((1..25).contains(&count), "{width}x{height} {start}");
+                assert_eq!(cells.iter().zip(&grid).filter(|(a, b)| a != b).count(), moved);
+                assert!(placed(&cells, (width, height)).is_some_and(|again| again == cells), "{cells:?}");
+            }
+        }
     }
 
     #[test]
