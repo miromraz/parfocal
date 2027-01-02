@@ -504,6 +504,42 @@ impl ControlLoop {
         d
     }
 
+    /// The exposure of now with so many stops more light, for a frame of a series. The gain changes first.
+    pub fn stops(&self, stops: f32) -> Decision {
+        let now = self.settings();
+        let sensor = self.model.gain(now.gain_code);
+        let base = self.outside().unwrap_or(Decision {
+            sequence: 0,
+            frame: 0,
+            frame_lines: 0,
+            exposure_lines: now.exposure_lines as u32,
+            gain_code: now.gain_code as u32,
+            digital_gain_code: 0,
+            exposure_ns: 0,
+            gain: sensor,
+            isp_gain: 1.0,
+            predictive: 1.0,
+            white_balance: self.gains(),
+            light: Light {
+                gain: sensor,
+                lux: 0.0,
+                temperature_k: 4000.0,
+                contrast: 1.0,
+                matrix: None,
+                tones: None,
+                notes: None,
+                led: 0.0,
+            },
+            settled: true,
+            bright: None,
+            touch: Touch::None,
+            merge: None,
+        });
+        let light = self.time(&base) * f64::from(base.gain) * f64::from(stops).exp2();
+        let gain = (base.gain * stops.exp2()).max(self.exposure.limits().min_gain);
+        self.exposed(base, light / f64::from(gain), gain)
+    }
+
     /// One frame each. If the caller is slow, some can be missing and others there twice.
     pub fn series(&mut self, exposures: impl IntoIterator<Item = (u8, Decision)>) {
         self.series = exposures.into_iter().collect();
@@ -1645,6 +1681,20 @@ mod tests {
         control.set_manual(Manual { exposure_us: time, gain, ..Default::default() });
         control.follow(decision(0, 1000));
         control
+    }
+
+    #[test]
+    fn a_darker_frame_has_less_gain_and_then_less_time() {
+        let mut control = by_hand(false, Some(30_000), Some(4.0));
+        for follows in [true, false] {
+            if !follows {
+                control.unfollow();
+            }
+            let taken = |stops| (control.stops(stops).exposure_ns as f64 / 1e6, control.stops(stops).gain);
+            let [(one, less), (half, least)] = [-1.0, -3.0].map(taken);
+            assert!((one - 30.0).abs() < 0.1 && less == 2.0, "{one} {less}");
+            assert!((half - 15.0).abs() < 0.1 && least == 1.0, "{half} {least}");
+        }
     }
 
     fn shown(control: &ControlLoop) -> (f64, f32, f32) {

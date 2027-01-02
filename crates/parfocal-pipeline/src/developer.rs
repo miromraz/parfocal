@@ -2,6 +2,7 @@
 
 use crate::{
     choice::Plan,
+    hdr::{widen, Darker},
     helper::{Helper, Light},
     ipe::{existing, unpadded},
     merge::{merge, Layout},
@@ -216,6 +217,7 @@ impl Developer {
         let photo = || match plan.kind {
             Kind::Single => single(),
             Kind::Merged => merged(&raws),
+            Kind::Hdr | Kind::LowLightHdr if self.merged.is_none() => self.widened(&raws),
             Kind::Hdr | Kind::LowLightHdr => self.hdr(&raws, plan),
             Kind::Night if self.merged.is_none() => Ok(Made { kind: Kind::Night, ..self.average(&raws)? }),
             Kind::Night => fallback(self.night(&raws), |e| {
@@ -251,6 +253,47 @@ impl Developer {
 
     /// Merge the frames with the exposure of the first one into one raw frame, and develop that.
     fn average(&self, raws: &[Raw]) -> Result<Made> {
+        let (merged, _, count, used) = self.averaged(raws)?;
+        Ok(Made { picture: self.develop_own(&raws[0], &merged, used)?, kind: Kind::Merged, frames: count })
+    }
+
+    /// The same, with the light of the next frame, which is darker, where the others are white.
+    fn widened(&self, raws: &[Raw]) -> Result<Made> {
+        let (mut merged, layout, count, used) = self.averaged(raws)?;
+        let Some(dark) = raws.get(count) else {
+            return Err(Error::Unsupported("no darker frame".into()));
+        };
+        let light = |raw: &Raw| raw.exposure_ns * f64::from(raw.gain);
+        let darker = Darker {
+            // SAFETY: the caller has finished frames.
+            raw: &unsafe { dark.buffer.map()? },
+            times: (light(&raws[0]) / light(dark)) as f32,
+            noise: self.raw_noise(dark.gain)?,
+        };
+        widen(&mut merged, &darker, &layout, threads());
+        Ok(Made { picture: self.develop_own(&raws[0], &merged, used)?, kind: Kind::Hdr, frames: count + 1 })
+    }
+
+    /// A merged raw frame, which has so much less noise as with a lower gain.
+    fn develop_own(&self, first: &Raw, merged: &[u8], used: f32) -> Result<DmaBuf> {
+        let buffer = DmaBuf::allocate(merged.len())?;
+        // SAFETY: nobody else knows the new memory.
+        unsafe { buffer.write(merged)? };
+        let shot = Shot { gain: (first.shot.gain / f64::from(used)).max(1.0), ..first.shot };
+        self.single(&Raw { buffer: &buffer, shot, ..*first })
+    }
+
+    /// For `Layout`.
+    fn raw_noise(&self, gain: f32) -> Result<(f32, f32)> {
+        let unknown = || Error::Unsupported("frames do not merge: the noise is unknown".into());
+        let Processor { read, shot, .. } = self.noise.ok_or_else(unknown)?;
+        let gain = f64::from(gain);
+        // Whole codes add a twelfth.
+        Ok((((read[0] + read[1] * gain).powi(2) + 1.0 / 12.0) as f32, (shot * gain) as f32))
+    }
+
+    /// The merged raw frame, how many frames there were and how many went into a pixel on average.
+    fn averaged(&self, raws: &[Raw]) -> Result<(Vec<u8>, Layout, usize, f32)> {
         let unfit = |why: &str| Error::Unsupported(format!("frames do not merge: {why}"));
         let first = &raws[0];
         let equal = |raw: &&Raw| (raw.exposure_ns, raw.gain) == (first.exposure_ns, first.gain);
@@ -258,7 +301,6 @@ impl Developer {
         if count < 2 {
             return Err(unfit("only one has this exposure"));
         }
-        let Processor { read, shot, .. } = self.noise.ok_or_else(|| unfit("the noise is unknown"))?;
         if self.raw.width % 4 != 0 || BayerOrder::ALL.iter().all(|order| order.packed() != self.raw.fourcc) {
             return Err(unfit("their format"));
         }
@@ -266,30 +308,21 @@ impl Developer {
             return Err(unfit("too little free memory"));
         }
         const WHITE: f32 = 1023.0;
-        let gain = f64::from(first.gain);
         let layout = Layout {
             width: self.raw.width as usize,
             height: self.raw.height as usize,
             stride: self.raw.stride as usize,
             black: first.black * WHITE,
-            // Whole codes add a twelfth.
-            noise: (((read[0] + read[1] * gain).powi(2) + 1.0 / 12.0) as f32, (shot * gain) as f32),
+            noise: self.raw_noise(first.gain)?,
         };
         let mut merged = vec![0; layout.stride * layout.height];
-        let threads = thread::available_parallelism().map_or(1, usize::from);
-        // SAFETY: the caller has finished frames, and nobody else knows the new memory.
-        let (buffer, used) = unsafe {
+        // SAFETY: the caller has finished frames.
+        let used = unsafe {
             let frames = raws[..count].iter().map(|raw| Ok(raw.buffer.map()?)).collect::<Result<Vec<_>>>()?;
             let frames: Vec<&[u8]> = frames.iter().map(|frame| &frame[..]).collect();
-            let used = merge(&frames, &layout, threads, &mut merged);
-            let buffer = DmaBuf::allocate(merged.len())?;
-            buffer.write(&merged)?;
-            (buffer, used)
+            merge(&frames, &layout, threads(), &mut merged)
         };
-        // So much less noise is there as with a lower gain.
-        let shot = Shot { gain: (first.shot.gain / f64::from(used)).max(1.0), ..first.shot };
-        let picture = self.single(&Raw { buffer: &buffer, shot, ..*first })?;
-        Ok(Made { picture, kind: Kind::Merged, frames: count })
+        Ok((merged, layout, count, used))
     }
 
     fn tuning(&self) -> Result<&Tree> {
@@ -467,6 +500,10 @@ enum Job {
     Mix(usize, [f32; 9]),
     Clean,
     Finish,
+}
+
+fn threads() -> usize {
+    thread::available_parallelism().map_or(1, usize::from)
 }
 
 fn change(from: &DmaBuf, work: impl FnOnce(&[u8]) -> Vec<u8>) -> Result<DmaBuf> {

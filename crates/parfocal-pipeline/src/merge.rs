@@ -22,11 +22,12 @@ pub struct Layout {
 /// `frames` show the scene like the first of them. Returns how many frames went into a pixel on average.
 pub fn merge(frames: &[&[u8]], layout: &Layout, threads: usize, merged: &mut [u8]) -> f32 {
     let Some((first, others)) = frames.split_first() else { return 0.0 };
-    let base = pyramid(first, layout, threads);
+    let light = |v: u16| f32::from(v) - layout.black;
+    let base = pyramid(first, layout, threads, light);
     let mut flows: Vec<_> = others.iter().map(|_| None).collect();
     // Two at a time, because parts of it are for one thread.
     share(2.min(threads), others.iter().zip(&mut flows), |(frame, flow)| {
-        *flow = Some(align(&base, &pyramid(frame, layout, threads), layout.noise, threads));
+        *flow = Some(align(&base, &pyramid(frame, layout, threads, light), layout.noise, threads));
     });
     let flows: Vec<_> = flows.into_iter().flatten().collect();
     drop(base);
@@ -41,7 +42,7 @@ pub fn merge(frames: &[&[u8]], layout: &Layout, threads: usize, merged: &mut [u8
     sum / tiles as f32
 }
 
-fn share<T: Send>(threads: usize, work: impl Iterator<Item = T> + Send, run: impl Fn(T) + Sync) {
+pub(crate) fn share<T: Send>(threads: usize, work: impl Iterator<Item = T> + Send, run: impl Fn(T) + Sync) {
     let work = Mutex::new(work);
     thread::scope(|scope| {
         for _ in 0..threads {
@@ -54,11 +55,21 @@ fn share<T: Send>(threads: usize, work: impl Iterator<Item = T> + Send, run: imp
 }
 
 /// Four pixels from five bytes, the last of which has the two lowest bits of each.
-fn unpack(line: &[u8]) -> impl Iterator<Item = [u16; 4]> + '_ {
+pub(crate) fn unpack(line: &[u8]) -> impl Iterator<Item = [u16; 4]> + '_ {
     line.chunks_exact(5).map(|b| from_fn(|i| (u16::from(b[i]) << 2) | (u16::from(b[4] >> (2 * i)) & 3)))
 }
 
-struct Grey {
+/// The opposite of `unpack`.
+pub(crate) fn pack(pixels: [f32; 4], out: &mut [u8]) {
+    out[4] = 0;
+    for (i, v) in pixels.into_iter().enumerate() {
+        let v = (v + 0.5).clamp(0.0, 1023.0) as u16;
+        out[i] = (v >> 2) as u8;
+        out[4] |= ((v & 3) as u8) << (2 * i);
+    }
+}
+
+pub(crate) struct Grey {
     width: usize,
     height: usize,
     data: Vec<f32>,
@@ -67,14 +78,15 @@ struct Grey {
 /// How much smaller each level is than the one before. The first has one pixel for the four colours.
 const FACTORS: [usize; 4] = [1, 2, 4, 4];
 
-fn pyramid(raw: &[u8], layout: &Layout, threads: usize) -> Vec<Grey> {
+/// `light`: of a pixel, without black.
+pub(crate) fn pyramid(raw: &[u8], layout: &Layout, threads: usize, light: impl Fn(u16) -> f32 + Sync) -> Vec<Grey> {
     let (width, height) = (layout.width / 2, layout.height / 2);
     let mut data = vec![0.0; width * height];
     share(threads, data.chunks_mut(width).enumerate(), |(y, out)| {
         let line = |y: usize| unpack(&raw[y * layout.stride..][..layout.width / 4 * 5]);
         for ((out, a), b) in out.chunks_exact_mut(2).zip(line(2 * y)).zip(line(2 * y + 1)) {
-            out[0] = f32::from(a[0] + a[1] + b[0] + b[1]) / 4.0 - layout.black;
-            out[1] = f32::from(a[2] + a[3] + b[2] + b[3]) / 4.0 - layout.black;
+            out[0] = [a[0], a[1], b[0], b[1]].map(&light).iter().sum::<f32>() / 4.0;
+            out[1] = [a[2], a[3], b[2], b[3]].map(&light).iter().sum::<f32>() / 4.0;
         }
     });
     let mut levels = vec![Grey { width, height, data }];
@@ -97,7 +109,7 @@ fn pyramid(raw: &[u8], layout: &Layout, threads: usize) -> Vec<Grey> {
 type Shift = [f32; 2];
 
 /// Where the tiles of the first frame are in another one, down and right.
-struct Flow {
+pub(crate) struct Flow {
     columns: usize,
     step: usize,
     tile: usize,
@@ -106,7 +118,7 @@ struct Flow {
 
 impl Flow {
     /// Between the centres of the tiles.
-    fn at(&self, y: f32, x: f32) -> Shift {
+    pub(crate) fn at(&self, y: f32, x: f32) -> Shift {
         let place = |v: f32, count: usize| {
             let v = ((v - self.tile as f32 / 2.0) / self.step as f32).clamp(0.0, (count - 1) as f32);
             let low = (v as usize).min(count.saturating_sub(2));
@@ -141,7 +153,7 @@ fn patch<const M: usize>(grey: &Grey, y: isize, x: isize) -> [[f32; M]; M] {
 
 /// Shifts of the tiles of `first` in `other`. A tile only leaves the shift of its surroundings for one that fits
 /// better by more than noise.
-fn align(first: &[Grey], other: &[Grey], noise: (f32, f32), threads: usize) -> Flow {
+pub(crate) fn align(first: &[Grey], other: &[Grey], noise: (f32, f32), threads: usize) -> Flow {
     let mut pixels = 4.0 * 32.0 * 32.0;
     let start = whole_shift(&first[3], &other[3]);
     let mut flow = Flow { columns: 1, step: 1, tile: 0, shifts: vec![start] };
@@ -530,12 +542,7 @@ fn mix(frames: &[&[u8]], flows: &[Flow], layout: &Layout, top: usize, lines: &mu
         let colour = |c: usize| &sums[(((y / 2) + STEP) * 4 + 2 * (y % 2) + c) * stride + STEP..][..width];
         let pixels = colour(0).chunks_exact(2).zip(colour(1).chunks_exact(2));
         for (out, (a, b)) in line.chunks_exact_mut(5).zip(pixels) {
-            let pixels = [a[0], b[0], a[1], b[1]].map(|v| (v + 0.5).clamp(0.0, 1023.0) as u16);
-            out[4] = 0;
-            for (i, v) in pixels.into_iter().enumerate() {
-                out[i] = (v >> 2) as u8;
-                out[4] |= ((v & 3) as u8) << (2 * i);
-            }
+            pack([a[0], b[0], a[1], b[1]], out);
         }
     }
     (used, rows * columns)

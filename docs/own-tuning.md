@@ -348,6 +348,36 @@ structures of about 8 and 5 pixels. The colour error is the difference from Andr
   narrower, but the colour noise grows faster than that helps.
 * At high gain a share over 1 is partly noise, and Android smooths more there.
 
+### HDR photos
+
+Without the unpublished helper, an HDR photo takes the frames of a merged one, at least three, and one that is three
+stops darker. `parfocal-pipeline/src/hdr.rs` takes the light from the darker frame where the merged one is white. Less
+light there than can fill a pixel means that something moved, and then the merged frame stays. The larger range is
+pressed into a raw frame again by the brightness of the surroundings, after
+[He and others, 2010](https://doi.org/10.1007/978-3-642-15549-9_1). Brightness up to a quarter of white stays as it is.
+The rest of the way is that of every photo.
+
+Measured on 2 January 2027 on raw frames of a dark room with a lamp, against the mean of three darker frames:
+
+| | Main | Ultra-wide |
+|-|-|-|
+| White pixels before → after (in the darker frame) | 11.1 → 0.7 (0.7) % | 4.9 → 0.6 (0.6) % |
+| Colour error there before → after | 25 → 0.3 % | 33 → 0.5 % |
+| Contrast of fine detail there before → after | .25 → .81 | .27 → .65 |
+
+Dark parts do not change. With the darker frame moved by 6 and 12 pixels, contrast and colours stay and fine detail
+fits slightly worse. In a computed picture, a rim of about 35 pixels on the bright side of a hard window edge stays
+white. Beside a running viewfinder, in a room without bright parts, three photos each:
+
+| Camera, gain, exposure | Frames | Until the photo is there | Free memory falls by | Longest gap of the viewfinder |
+|-|-|-|-|-|
+| Main, 17, 30 ms | 6 | 1.8 to 1.9 s | 0.58 GB | 67 ms |
+| Ultra-wide, 7, 40 ms | 6 | 1.5 s | 0.46 GB | 112 ms |
+| Front, 41, 70 ms | 6 | 1.4 to 1.5 s | 0.33 GB | 141 ms |
+| Macro, 10, 50 ms | 6 | 1.0 s | 0.24 GB | 100 ms |
+
+Not tried yet: daylight, a hand-held phone and people in the picture. There is no comparison with Android's HDR photos.
+
 ### Colours
 
 Only the main and the ultra-wide camera have a matrix. The one of the ultra-wide camera was fitted like the one below and goes 0.78 of
@@ -384,8 +414,7 @@ It needs `read` and `shot` of `[processor]`. Tiles find the motion, a smooth mot
 them, and blocks of 8x8 pixels per colour are averaged by frequency. Where a frame differs by more than noise, it
 counts less. The merged frame is developed like a single one, with the gain divided by the frames that went in.
 
-The photo takes one frame if the noise of middle grey is under 2 %, three under 4 %, otherwise five. HDR photos
-are not done this way yet.
+The photo takes one frame if the noise of middle grey is under 2 %, three under 4 %, otherwise five.
 
 In the night mode there are as many frames as bring the noise of middle grey to 2 %, if five are not enough, and at
 most 12. The last ones come after the shutter, and all are fitted to the one in the middle. Their exposure is that
