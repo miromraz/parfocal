@@ -87,8 +87,13 @@ struct Shares {
     chroma: f64,
     /// For each step to a quarter of the width.
     smaller: f64,
-    /// How much of the next smaller size replaces the colours of flat parts, in 1/128.
-    smaller_chroma: f64,
+    /// How much of the next smaller size replaces the colours, in 1/128, for the largest size, the next and the rest.
+    smaller_chroma: [f64; 3],
+    /// Of the Gaussian mean that the sharpening compares with, in pixels.
+    width: f64,
+    /// Of the noise before the filters, as a share in the difference from that mean. So much is not sharpened. In
+    /// recorded pictures more costs detail and hardly removes noise. Without any, twice the noise is left.
+    left: f64,
 }
 
 /// For IFE's pictures of this width from a sensor with so many columns. White noise through a bilinear demosaic and a
@@ -97,11 +102,12 @@ struct Shares {
 fn live_shares(columns: u32, width: u32) -> Shares {
     let times = f64::from(columns) / f64::from(width);
     let luma = 1.048 / (1.17 * times * times + 5.0).sqrt();
-    Shares { luma, chroma: 0.75 * luma, smaller: 0.3, smaller_chroma: 0.0 }
+    Shares { luma, chroma: 0.75 * luma, smaller: 0.3, smaller_chroma: [0.0; 3], width: 1.0, left: 0.087 }
 }
 
 /// Measured behind BPS on a computed grey picture with the noise of the Galaxy A52's main camera.
-const PHOTO: Shares = Shares { luma: 0.67, chroma: 0.53, smaller: 0.25, smaller_chroma: 112.0 };
+const PHOTO: Shares =
+    Shares { luma: 0.67, chroma: 0.53, smaller: 0.25, smaller_chroma: [112.0, 64.0, 0.0], width: 2.0, left: 0.15 };
 
 /// The noise of this gain and its doubles is calculated, the rest lies between.
 const GAINS: [f64; 8] = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0];
@@ -389,7 +395,7 @@ fn noise_words(own: &Own, shares: &Shares, strength: Strength, gain: f64, pass: 
     }
     put(anr::LUMA_EDGE + 1, &[5.0]);
     put(anr::CHROMA_EDGE + 1, &[6.0]);
-    put(anr::CHROMA_BLEND, &[shares.smaller_chroma; 6]);
+    put(anr::CHROMA_BLEND, &[shares.smaller_chroma[pass.min(2)]; 6]);
     let noise: [f64; LEVELS] = std::array::from_fn(|i| {
         own.noise(gain, (16.0 * i as f64).clamp(4.0, 255.0)) * shares.smaller.powi(pass as i32)
     });
@@ -529,17 +535,12 @@ fn past_values(differs: f64, largest: bool) -> Vec<f64> {
 
 /// So much is taken off what the sharpening adds, in 1/4 of a brightness level.
 fn least_sharpened(own: &Own, shares: &Shares, sharpness: f64, gain: f64) -> f64 {
-    /// Of the noise before the filters, as a share in the difference from the Gaussian mean. In recorded pictures more
-    /// costs detail and hardly removes noise. Without any, twice the noise is left.
-    const LEFT: f64 = 0.087;
-    (4.0 * sharpness * LEFT * picture_noise(own, shares, gain)).min(255.0)
+    (4.0 * sharpness * shares.left * picture_noise(own, shares, gain)).min(255.0)
 }
 
 /// `sharpness` times the difference between a pixel and the Gaussian mean around it is added, as far as it is
 /// larger than noise makes it.
 fn sharpening(own: &Own, shares: &Shares, sharpness: f64) -> Tree {
-    /// Of the Gaussian, in pixels.
-    const WIDTH: f64 = 1.0;
     /// For 7 x 7 pixels by their distances in both directions. Each stands for 1, 4 or 8 of them.
     const PLACES: [(i32, i32); 10] = [(3, 3), (3, 2), (3, 1), (3, 0), (2, 2), (2, 1), (2, 0), (1, 1), (1, 0), (0, 0)];
     const ONE: f64 = 1024.0;
@@ -548,7 +549,7 @@ fn sharpening(own: &Own, shares: &Shares, sharpness: f64) -> Tree {
         _ if y == 0 || x == y => 4.0,
         _ => 8.0,
     };
-    let near = |(x, y): (i32, i32)| (-f64::from(x * x + y * y) / (2.0 * WIDTH * WIDTH)).exp();
+    let near = |(x, y): (i32, i32)| (-f64::from(x * x + y * y) / (2.0 * shares.width * shares.width)).exp();
     let all: f64 = PLACES.iter().map(|at| count(*at) * near(*at)).sum();
     let around = PLACES[..9].iter().map(|at| (*at, -(ONE * sharpness * near(*at) / all).round()));
     let centre = -around.clone().map(|(at, v)| count(at) * v).sum::<f64>();
