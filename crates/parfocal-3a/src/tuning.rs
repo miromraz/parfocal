@@ -159,6 +159,17 @@ pub struct Processor {
     pub shot: f64,
     pub live: Strength,
     pub photo: Strength,
+    pub all_pixels: Option<AllPixels>,
+}
+
+/// The same for the readout that does not join pixels of one colour. From  on, a normal photo gets enlarged.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AllPixels {
+    pub read: [f64; 2],
+    pub shot: f64,
+    pub photo: Strength,
+    pub below_gain: f64,
 }
 
 /// `luma` and `chroma`: differences up to this many standard deviations of the noise are smoothed.
@@ -339,13 +350,15 @@ impl Tuning {
             }
         }
         if let Some(p) = &t.processor {
-            let strengths = [p.live, p.photo].map(|s| [s.luma, s.chroma, s.sharpness]);
-            let mut all = p.read.iter().chain([&p.shot]).chain(strengths.as_flattened());
-            if !all.all(|v| (0.0..=100.0).contains(v)) {
+            let strengths: Vec<Strength> = [p.live, p.photo].into_iter().chain(p.all_pixels.map(|a| a.photo)).collect();
+            let whole = p.all_pixels.map(|a| [a.read[0], a.read[1], a.shot, a.below_gain]);
+            let numbers = strengths.iter().flat_map(|s| [s.luma, s.chroma, s.sharpness]);
+            let mut all = p.read.into_iter().chain([p.shot]).chain(numbers).chain(whole.into_iter().flatten());
+            if !all.all(|v| (0.0..=100.0).contains(&v)) {
                 return fail("processor has a value outside 0 to 100");
             }
             // More does not fit into the processor's fields.
-            if [p.live, p.photo].iter().any(|s| s.sharpness > 2.0) {
+            if strengths.iter().any(|s| s.sharpness > 2.0) {
                 return fail("processor has a sharpness above 2");
             }
         }

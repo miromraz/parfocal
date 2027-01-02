@@ -378,6 +378,48 @@ white. Beside a running viewfinder, in a room without bright parts, three photos
 
 Not tried yet: daylight, a hand-held phone and people in the picture. There is no comparison with Android's HDR photos.
 
+### Photos with 64 and 32 megapixels
+
+The sensor can also read every pixel instead of joining four of one colour, and then makes a normal mosaic itself.
+`[processor.all_pixels]` has the noise of that readout, its strengths and `below_gain`: from that gain on, a photo
+with all pixels is a normal one that the processor enlarges. Without the section, a camera has no such photos.
+
+Measured on a Galaxy A52 on 2 January 2027, on pairs of raw frames of still scenes at night with a lamp:
+
+|Camera|Readout|Variance for each code of signal and step of gain|Standard deviation in the dark at gain 1, 16|
+|---|---|---:|---:|
+|Main|4624x3468|0.034|0.4, 1.1|
+|Main|9248x6936|0.18 to 0.20|0.4, 1.8|
+|Front|3264x2448|0.045 to 0.06|0.5, 1.9|
+|Front|6528x4896|0.05 to 0.08|0.4, 2.6|
+
+The numbers are means over the four places of the mosaic. In the full readout, red and blue of the main camera have up
+to 2.9 times the variance of green. The noise is also coarser: on the front camera, a mean over 4x4 pixels behind BPS
+leaves 0.53 to 0.70 of it, and 0.41 to 0.45 in a normal photo.
+
+What one photo has in common with the mean of six others with all pixels, no filters and the lowest gain, as the
+correlation of the differences at 1, 2, 4 and 8 pixels of the large photo. Both readouts had the same exposure:
+
+|Camera, gain|All pixels, ours|Normal and enlarged, ours|All pixels, Android's settings|
+|---|---|---|---|
+|Main, 1|.58 .83 .94 .97|.50 .72 .88 .94|.44 .69 .86 .95|
+|Main, 4|.51 .75 .86 .91|.46 .67 .81 .87|.38 .63 .77 .87|
+|Main, 16|.47 .69 .79 .85|.37 .55 .73 .81|.45 .62 .76 .84|
+|Main, 32|.38 .60 .71 .79|.28 .46 .67 .79|.38 .57 .71 .80|
+|Front, 2|.45 .73 .89 .96|.31 .53 .79 .94|.23 .50 .81 .94|
+|Front, 8|.34 .66 .83 .92|.26 .44 .71 .90|.43 .69 .85 .93|
+|Front, 16|.26 .55 .74 .86|.20 .35 .62 .85|.42 .65 .82 .92|
+
+* The rows of the front camera are for `sharpness = 1`. On the main camera 2 costs up to 0.04 of this number.
+* `luma = 3` is where it stops rising: 1, 1.5 and 2 leave more noise, 4 gains little. `sharpness` is 2 because fine
+  detail is still up to 40 % weaker than in an enlarged photo. The noise is about half as strong.
+* All pixels were better up to the highest gain tried on both cameras, which is why `below_gain` is 16. Android changes
+  over in more light.
+* On the front camera, Android's settings keep more from gain 8 on. On the main camera they give fine detail twice the
+  contrast, with two to three times the noise. There was no photo by Android itself with that many pixels to compare
+  with, only its settings on our raw frames.
+* Only a lamp at night was tried. Daylight, movement and a hand that shakes are open.
+
 ### Colours
 
 Only the main and the ultra-wide camera have a matrix. The one of the ultra-wide camera was fitted like the one below and goes 0.78 of

@@ -6,7 +6,7 @@ use super::{
     bps::{COLUMNS, MESH, ROWS},
     Tree::{self, List, Members, Number, Text},
 };
-use parfocal_3a::{LensShading, Processor, Strength, Tones, Tuning};
+use parfocal_3a::{AllPixels, LensShading, Processor, Strength, Tones, Tuning};
 
 const PASSES: usize = 4;
 /// Colours, noise, tones, sharpness: the stages that the processor insists on.
@@ -109,6 +109,9 @@ fn live_shares(columns: u32, width: u32) -> Shares {
 const PHOTO: Shares =
     Shares { luma: 0.67, chroma: 0.53, smaller: 0.25, smaller_chroma: [112.0, 64.0, 0.0], width: 2.0, left: 0.15 };
 
+/// The same without joining pixels of one colour. What the sensor does to get a normal mosaic makes the noise coarser.
+const ALL_PIXELS: Shares = Shares { luma: 0.6, smaller: 0.35, ..PHOTO };
+
 /// The noise of this gain and its doubles is calculated, the rest lies between.
 const GAINS: [f64; 8] = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0];
 const ANY_CONTRAST: [f64; 2] = [1.0, 1000.0];
@@ -147,13 +150,17 @@ pub fn live(own: &Own, columns: u32, width: u32) -> Tree {
 
 /// For a photo from a raw frame of this size: BPS applies the colours and the tones, IPE filters and sharpens.
 pub fn photo(own: &Own, size: (u32, u32)) -> Tree {
+    photo_with(own, &PHOTO, size)
+}
+
+fn photo_with(own: &Own, shares: &Shares, size: (u32, u32)) -> Tree {
     let rows = |name: &str, values: Tree| List(vec![members([(name, list([0.0, 999.0])), ("v", values)])]);
     let mut still = unchanged(rows("lux", ramp(65, 1024.0)), true).map(|(name, node)| (name.into(), node)).to_vec();
     still.retain(|(name, _): &(String, Tree)| name != "gra");
     still.extend([
-        ("anr10".into(), noise_filter(own, &PHOTO, own.processor.photo)),
-        ("tf10".into(), over_time(own, &PHOTO, true)),
-        ("asf30".into(), sharpening(own, &PHOTO, own.processor.photo.sharpness)),
+        ("anr10".into(), noise_filter(own, shares, own.processor.photo)),
+        ("tf10".into(), over_time(own, shares, true)),
+        ("asf30".into(), sharpening(own, shares, own.processor.photo.sharpness)),
         (
             "gra".into(),
             members([
@@ -164,6 +171,15 @@ pub fn photo(own: &Own, size: (u32, u32)) -> Tree {
         ),
     ]);
     members([("still", Members(still)), ("bps", developer(own, size))])
+}
+
+/// `below_gain` is for `developer::enough_light`.
+pub fn all_pixels(own: Own, size: (u32, u32)) -> Option<Tree> {
+    let AllPixels { read, shot, photo, below_gain } = own.processor.all_pixels?;
+    let own = Own { processor: Processor { read, shot, photo, ..own.processor }, ..own };
+    let Members(mut all) = photo_with(&own, &ALL_PIXELS, size) else { unreachable!() };
+    all.push(("below_gain".into(), Number(below_gain)));
+    Some(Members(all))
 }
 
 /// The raw processor: black level, lens shading, colours and tones, everything else unchanged.
@@ -606,7 +622,8 @@ mod tests {
 
     const TUNING: &str = "bit_depth = 10\nblack_level = [64, 64, 64, 64]\ngain = { m0 = 1, c0 = 0, m1 = 0, c1 = 32 }\n\
         lens_falloff = [3.0, 0.5]\ntones = { contrast = 1.4, knee = 0.2 }\n[processor]\nread = [0.3, 0.07]\nshot = 0.035\n\
-        live = { luma = 1.0, chroma = 2.0, sharpness = 0.5 }\nphoto = { luma = 1.0, chroma = 2.0, sharpness = 0.5 }";
+        live = { luma = 1.0, chroma = 2.0, sharpness = 0.5 }\nphoto = { luma = 1.0, chroma = 2.0, sharpness = 0.5 }\n\
+        all_pixels = { read = [0.3, 0.1], shot = 0.2, photo = { luma = 2.0, chroma = 3.0, sharpness = 1.0 }, below_gain = 8.0 }";
 
     fn shot(gain: f64, lux: f64) -> Shot {
         Shot {
@@ -628,11 +645,15 @@ mod tests {
         for tuning in [TUNING, &even].map(|text| Tuning::parse(text).unwrap()) {
             let own = Own::of(&tuning).unwrap();
             let (live, photo) = (live(&own, 4624, 1440), photo(&own, (4624, 3468)));
+            let whole = all_pixels(Own::of(&tuning).unwrap(), (9248, 6936)).unwrap();
+            assert_eq!(whole.get("below_gain").unwrap().number().unwrap(), 8.0);
             for (gain, lux) in [(1.0, 1.0), (3.8, 250.0), (200.0, 600.0)] {
                 let shot = shot(gain, lux);
                 Video::new(live.clone(), (1440, 1080), 3, 30).unwrap().controls(1, &shot, None).unwrap();
-                still(&photo, &shot, Picture { width: 4624, height: 3468, passes: 4 }).unwrap();
-                bps(&photo, &shot).unwrap();
+                for (photo, width, height) in [(&photo, 4624, 3468), (&whole, 9248, 6936)] {
+                    still(photo, &shot, Picture { width, height, passes: 4 }).unwrap();
+                    bps(photo, &shot).unwrap();
+                }
             }
         }
     }

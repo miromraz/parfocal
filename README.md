@@ -182,8 +182,8 @@ each sensor and use, such as `samsung,s5kgw1p.tree` for the viewfinder and `sams
 photos. parfocal looks for them next to the sensor's tuning file, which is in `/etc/parfocal/tuning` if
 parfocal came as a Debian package. Without the file, parfocal sets up the first processor (IFE) itself. For the
 five cameras of the Galaxy A52 it also has [settings of its own](docs/own-tuning.md#own-settings-for-bps-and-ipe)
-for the other two (BPS and IPE). Their colours are still weaker than Android's in some light, and photos with 64 or
-32 megapixels and 4K on the front camera still need the `.tree` files. On other phones the two stay off.
+for the other two (BPS and IPE). Their colours are still weaker than Android's in some light, and 4K on the
+front camera still needs the `.tree` files. On other phones the two stay off.
 
 A tuning file can also have an `[exposure]` plan: how time and gain take turns, and how bright
 the picture should be in which light. Android trades noise for sharper motion there, so parfocal

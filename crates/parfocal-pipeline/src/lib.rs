@@ -49,11 +49,18 @@ pub fn check_stock_tuning(data: &[u8]) -> Result<()> {
 pub fn own_tuning(tuning: &parfocal_3a::Tuning, size: (u32, u32)) -> Option<[Vec<u8>; 3]> {
     let own = stock::own::Own::of(tuning)?;
     let uhd = stock::own::live(&own, size.0, size.0.min(3840));
-    Some([stock::own::live(&own, size.0, 1440), stock::own::photo(&own, size), uhd].map(|tree| {
-        let mut data = vec![];
-        tree.encode(&mut data);
-        data
-    }))
+    Some([stock::own::live(&own, size.0, 1440), stock::own::photo(&own, size), uhd].map(encoded))
+}
+
+/// The same for photos with all pixels, of which a raw frame of this size joins four each.
+pub fn own_all_pixels(tuning: &parfocal_3a::Tuning, size: (u32, u32)) -> Option<Vec<u8>> {
+    stock::own::all_pixels(stock::own::Own::of(tuning)?, (2 * size.0, 2 * size.1)).map(encoded)
+}
+
+fn encoded(tree: Tree) -> Vec<u8> {
+    let mut data = vec![];
+    tree.encode(&mut data);
+    data
 }
 
 impl fmt::Display for Error {

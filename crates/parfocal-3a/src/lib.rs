@@ -12,8 +12,8 @@ pub use decision::{Decision, Light, Touch};
 pub use exposure::{Exposure, ExposureLimits, MeanLumaExposure};
 pub use focus::{ContrastFocus, FocusState};
 pub use tuning::{
-    light_index, Calibration, ColourMatrix, ExposurePlan, GainModel, LensRange, LensShading, Noise, NoiseModel,
-    Processor, Strength, Tones, Tuning, TuningError,
+    light_index, AllPixels, Calibration, ColourMatrix, ExposurePlan, GainModel, LensRange, LensShading, Noise,
+    NoiseModel, Processor, Strength, Tones, Tuning, TuningError,
 };
 pub use white_balance::GreyWorld;
 

@@ -51,3 +51,10 @@ read = [0.37, 0.082]
 shot = 0.055
 live = { luma = 0.85, chroma = 2.0, sharpness = 2.0 }
 photo = { luma = 1.0, chroma = 6.0, sharpness = 1.4 }
+
+# For photos with 32 megapixels.
+[processor.all_pixels]
+read = [0.25, 0.15]
+shot = 0.07
+photo = { luma = 3.0, chroma = 3.0, sharpness = 2.0 }
+below_gain = 16.0
