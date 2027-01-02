@@ -59,6 +59,8 @@ const HD: (u32, u32) = (1280, 736);
 const SQUARE: (u32, u32) = (1536, 1440);
 /// 2400x1080, the shape of a phone's screen.
 const FULL: (u32, u32) = (2432, 1088);
+/// The same for a viewfinder with photos beside it.
+const FULL_VIEW: (u32, u32) = (2400, 1080);
 /// The one of `WHOLE_WIDTH` with the most around the clip, for steady video while running.
 pub(crate) const STEADIEST: (u32, u32) = (3264, 1840);
 const PICTURES: usize = 16;
@@ -212,8 +214,8 @@ impl StockTuning {
 
     fn plan(&self, mode: Mode) -> (Option<StreamUse>, Option<Arc<[u8]>>) {
         let size = (mode.format.width, mode.format.height);
-        // The image processor has the same program for all these. The GPU makes FULL of its picture.
-        let large = size == FULL || size.0 >= UHD.0 && records(mode);
+        // The image processor has the same program for all these. The GPU makes both FULL sizes of its picture.
+        let large = [FULL, FULL_VIEW].contains(&size) || size.0 >= UHD.0 && records(mode);
         if let Some(video) = self.video.as_ref().filter(|_| large) {
             return (Some(StreamUse::Processed { size }), Some(self.uhd.as_ref().unwrap_or(video).clone()));
         }
@@ -1092,7 +1094,7 @@ fn records(mode: Mode) -> bool {
     fast(mode)
         || [VIDEO, HD, SQUARE].contains(&size)
         || WHOLE_WIDTH.contains(&size)
-        || width > VIDEO.0 && width * 10 > height * 16
+        || width > VIDEO.0 && width * 10 > height * 16 && size != FULL_VIEW
 }
 
 fn fast(mode: Mode) -> bool {
@@ -1375,9 +1377,9 @@ impl StockTuning {
         });
         let mut modes: Vec<Mode> = vec![];
         let named = services.iter().any(|s| !s.sizes.is_empty());
-        let usual = if named { vec![UHD] } else { [&[UHD, HD, SQUARE, FULL][..], &WHOLE_WIDTH].concat() };
+        let usual = if named { vec![UHD] } else { [&[UHD, HD, SQUARE, FULL, FULL_VIEW][..], &WHOLE_WIDTH].concat() };
         // With our settings the processor stalls when it enlarges.
-        let enlarged = |size: &_| [UHD, FULL].contains(size) && !raw.iter().any(|r| r.0 >= UHD.0);
+        let enlarged = |size: &_| [UHD, FULL, FULL_VIEW].contains(size) && !raw.iter().any(|r| r.0 >= UHD.0);
         let usual = usual.into_iter().filter(|size| uhd && !(self.own && enlarged(size))).map(|size| (size, 30));
         for ((width, height), fps) in usual.chain(more) {
             // GPUs want lines in shared memory to be a multiple of 64 pixels long.
@@ -1991,13 +1993,17 @@ pub(crate) mod tests {
         assert_eq!(all.plan(slow), (Some(StreamUse::Processed { size: HD }), all.slow.clone()));
         assert_eq!(plan(&all, HD.0, HD.1), (Some(StreamUse::Processed { size: VIDEO }), all.video.clone()));
         assert_eq!(plan(&all, SQUARE.0, SQUARE.1), (Some(StreamUse::Processed { size: SQUARE }), all.video.clone()));
-        assert_eq!(plan(&all, FULL.0, FULL.1), (Some(StreamUse::Processed { size: FULL }), all.uhd.clone()));
+        for (size, recording) in [(FULL, true), (FULL_VIEW, false)] {
+            assert_eq!(plan(&all, size.0, size.1), (Some(StreamUse::Processed { size }), all.uhd.clone()));
+            let mode = Mode { format: output_format(size.0, size.1, NV12).unwrap(), fps: (30, 1) };
+            assert_eq!(records(mode), recording);
+        }
         for size in WHOLE_WIDTH {
             let tree = if size == STEADIEST { &all.steady } else { &all.video };
             assert_eq!(plan(&all, size.0, size.1), (Some(StreamUse::Processed { size }), tree.clone()));
         }
         let modes = all.output_modes(&[(4624, 2604)], &[], true);
-        let unsteady = modes.iter().find(|m| m.format.width == 2400).unwrap().format;
+        let unsteady = modes.iter().find(|m| (m.format.width, m.format.height) == WHOLE_WIDTH[0]).unwrap().format;
         assert_eq!((unsteady.stride, unsteady.size), (2432, 2432 * 2028));
         let size = (4608, 3456);
         assert_eq!(plan(&all, 4608, 3456), (Some(StreamUse::Photo { size }), all.photos.clone()));
