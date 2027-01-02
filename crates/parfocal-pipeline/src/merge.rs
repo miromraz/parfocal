@@ -374,6 +374,9 @@ fn solve<const N: usize, const M: usize>(mut lines: [[f64; M]; N]) -> [f64; N] {
 const SIDE: usize = 8;
 /// Lines of a colour in the work for one thread.
 const CHUNK: usize = 32;
+/// How many lines a tile can be from the others of its chunk, because each line between them costs time. Beyond that,
+/// its weight leaves it out.
+const FURTHER: f32 = 32.0;
 /// Differences up to this many variances of noise count as noise, and with the second more, the other frame has half
 /// its weight.
 const NOISE: f32 = 1.5;
@@ -454,11 +457,11 @@ fn mix(frames: &[&[u8]], flows: &[Flow], layout: &Layout, top: usize, lines: &mu
         .map(|flow| {
             let centre = |i: usize| (i * STEP) as f32;
             let tiles = (0..rows).flat_map(|row| (0..columns).map(move |column| (row, column)));
-            let limit = (layout.height / 2) as f32;
-            tiles
-                .map(|(row, column)| flow.at(top as f32 + centre(row), centre(column)))
-                .map(|[y, x]| [y.clamp(-limit, limit), x])
-                .collect()
+            let shifts: Vec<_> = tiles.map(|(row, column)| flow.at(top as f32 + centre(row), centre(column))).collect();
+            let mut down: Vec<f32> = shifts.iter().map(|shift| shift[0]).collect();
+            let middle = down.len() / 2;
+            let middle = *down.select_nth_unstable_by(middle, f32::total_cmp).1;
+            shifts.into_iter().map(|[y, x]| [y.clamp(middle - FURTHER, middle + FURTHER), x]).collect()
         })
         .collect();
     let first = top as isize;
