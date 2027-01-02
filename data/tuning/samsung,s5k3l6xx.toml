@@ -48,7 +48,7 @@ even = true
 
 # Noise measured on dark and lit raw frames of a Galaxy A52, see docs/own-tuning.md.
 [processor]
-read = [0.35, 0.27]
-shot = 0.145
+read = [0.22, 0.276]
+shot = 0.165
 live = { luma = 0.7, chroma = 2.0, sharpness = 2.0 }
-photo = { luma = 1.0, chroma = 3.0, sharpness = 2.0 }
+photo = { luma = 1.0, chroma = 6.0, sharpness = 2.0 }

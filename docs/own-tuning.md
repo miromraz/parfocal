@@ -211,9 +211,11 @@ that is not listed here leaves the picture as it is.
   follows from the gain, the brightness, the curves and the correction of the lens shading, so it grows towards the corners.
 * The filter over time keeps up to 3/4 of the earlier picture where a place in the quarter-size picture
   has changed by less than 1.5 levels plus two standard deviations of its noise.
-* The sharpening adds `sharpness` times the difference from a Gaussian mean of one pixel. 2 is the most. Before that,
-  9 % of the standard deviation of the noise is taken off each difference, so what is left of the noise stays as it is.
-  Edges lose next to nothing. More than that cost detail and hardly removed noise.
+* The sharpening adds `sharpness` times the difference from a Gaussian mean of one pixel, for photos of two. 2 is the
+  most. Before that, 9 % (photos: 15 %) of the standard deviation of the noise is taken off each difference, so what is
+  left of the noise stays as it is. Edges lose next to nothing. More than that cost detail and hardly removed noise.
+* In photos, colours are mixed with those of the next smaller size, 7/8 in the largest size, half in the next and nothing
+  below. This takes the coarse colour noise away that the filter cannot see.
 
 The noise of live pictures also depends on how much IFE shrinks them. Parfocal calculates this for white noise, a
 bilinear demosaic and the mean over the area. A new sensor therefore needs its measured noise and a
@@ -321,6 +323,31 @@ Live pictures of 1440x1080, recorded from our own IFE, as "before → after the 
   the detail of IFE's picture, and sharpening makes it more.
 * The depth camera is nearly grey and has no Android picture. Its frames are our own.
 
+These rows are older than the next table, which has the present sharpening and colours.
+
+### Detail against Android
+
+Photos from recorded raw frames, as "before → now (Android)", 2 January 2027. Texture is a share of Android's, for
+structures of about 8 and 5 pixels. The colour error is the difference from Android's colours over their own spread.
+
+|Camera, gain, frames|Texture, 8 / 5 pixels|Overshoot|Noise, darker / brighter flat parts|Colour error|
+|-|-|-|-|-|
+|Main, 26, 3|.83 / 1.11 → 1.10 / 1.46|11 → 22 (23) %|1.4 / 1.4 → 1.2 / 1.3 (2.5 / 2.2)|.87 → .69|
+|Main by day, 1|.67 / .69 → .87 / .92|6 → 12 (13) %|1.5 / 1.7 → 1.4 / 1.6 (2.7 / 2.5)|.85 → .73|
+|Ultra-wide, 4, 3|.63 / .64 → .84 / .88|7 → 13 (13) %|2.9 / 2.5 → 2.0 / 1.7 (4.4 / 4.3)|.78 → .57|
+|Ultra-wide by day, 1|.67 / .79 → .82 / 1.00|8 → 12 (13) %|2.5 / 2.2 → 2.2 / 2.1 (3.2 / 2.4)|.85 → .69|
+|Macro, 2, 3|.61 / .59 → .72 / .78|—|1.0 / 1.0 → 0.9 / 0.8 (2.7 / 2.5)|.86 → .66|
+|Front, 12, 3 (Android 5)|.71 / .73 → .83 / .82|10 → 11 (11) %|2.1 / 2.0 → 1.4 / 1.3 (2.8 / 2.3)|.90 → .76|
+|Front, 39, 1|.81 / 1.22 → .90 / 1.25|19 → 20 (11) %|3.6 / 3.2 → 2.5 / 2.3 (3.4 / 2.9)|.95 → .82|
+
+* Changed one at a time on the same frames, the sharpening was too narrow, and the colours were mixed with the smaller
+  sizes too often. The tones and the noise filter were not the cause.
+* `chroma` of photos is 6 instead of 3. With the same mixing that takes away 10 to 30 % of the colour noise, and
+  coloured edges get at most 4 % wider.
+* Coloured edges are still 12 to 14 colour pixels wide, Android's 7 to 9. Less mixing in the largest size makes them
+  narrower, but the colour noise grows faster than that helps.
+* At high gain a share over 1 is partly noise, and Android smooths more there.
+
 ### Colours
 
 Only the main and the ultra-wide camera have a matrix. The one of the ultra-wide camera was fitted like the one below and goes 0.78 of
@@ -386,7 +413,8 @@ front photo had two more, which were not recorded:
 | Front, 12 | 1.7 to 3.4 | 1.0 to 2.1 | 1.4 to 2.8 |
 
 Noise is the standard deviation of brightness in flat parts of the finished photo, in steps of 255, from dark to
-bright. Android keeps more coarse detail, by 7 to 58 %, and less colour noise on the main and front cameras. In the raw
+bright, with the sharpening before [the last change](#detail-against-android). Android has less colour noise on the
+main and front cameras. In the raw
 frames, five at gain 116 leave 40 to 49 % of the noise (ideal: 45 %). A piece moved by 4 to 134 pixels per frame
 leaves up to 4 % of a difference that is itself hidden in noise, and up to 2 % of a visible one.
 
