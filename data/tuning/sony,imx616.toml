@@ -57,4 +57,4 @@ photo = { luma = 1.0, chroma = 6.0, sharpness = 1.4 }
 read = [0.25, 0.15]
 shot = 0.07
 photo = { luma = 3.0, chroma = 3.0, sharpness = 2.0 }
-below_gain = 16.0
+below_gain = 8.0

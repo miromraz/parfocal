@@ -398,24 +398,28 @@ to 2.9 times the variance of green. The noise is also coarser: on the front came
 leaves 0.53 to 0.70 of it, and 0.41 to 0.45 in a normal photo.
 
 What one photo has in common with the mean of six others with all pixels, no filters and the lowest gain, as the
-correlation of the differences at 1, 2, 4 and 8 pixels of the large photo. Both readouts had the same exposure:
+correlation of the differences at 1, 2, 4 and 8 pixels of the large photo. Every frame of a row had the same exposure.
+The normal photo is merged from as many frames as parfocal takes at that gain:
 
-|Camera, gain|All pixels, ours|Normal and enlarged, ours|All pixels, Android's settings|
-|---|---|---|---|
-|Main, 1|.58 .83 .94 .97|.50 .72 .88 .94|.44 .69 .86 .95|
-|Main, 4|.51 .75 .86 .91|.46 .67 .81 .87|.38 .63 .77 .87|
-|Main, 16|.47 .69 .79 .85|.37 .55 .73 .81|.45 .62 .76 .84|
-|Main, 32|.38 .60 .71 .79|.28 .46 .67 .79|.38 .57 .71 .80|
-|Front, 2|.45 .73 .89 .96|.31 .53 .79 .94|.23 .50 .81 .94|
-|Front, 8|.34 .66 .83 .92|.26 .44 .71 .90|.43 .69 .85 .93|
-|Front, 16|.26 .55 .74 .86|.20 .35 .62 .85|.42 .65 .82 .92|
+|Camera, gain|All pixels, ours|Normal and enlarged, ours|Frames|All pixels, Android's settings|
+|---|---|---|---:|---|
+|Main, 1|.56 .79 .90 .94|.49 .67 .79 .86|1|.41 .67 .83 .92|
+|Main, 2|.49 .70 .80 .85|.51 .69 .79 .85|3|.30 .53 .71 .82|
+|Main, 4|.45 .65 .75 .81|.41 .60 .73 .81|3|.33 .54 .66 .77|
+|Main, 8|.44 .65 .76 .83|.45 .62 .73 .81|5|.31 .54 .68 .80|
+|Main, 16|.29 .44 .51 .56|.32 .47 .53 .56|5|.28 .46 .52 .56|
+|Front, 2|.36 .69 .87 .96|.37 .62 .85 .96|3|.20 .47 .79 .94|
+|Front, 4|.35 .68 .87 .95|.35 .57 .82 .95|3|.39 .69 .87 .96|
+|Front, 8|.30 .63 .82 .91|.32 .53 .79 .93|5|.41 .67 .84 .93|
+|Front, 16|.21 .51 .72 .85|.28 .47 .75 .91|5|.39 .64 .81 .92|
 
-* The rows of the front camera are for `sharpness = 1`. On the main camera 2 costs up to 0.04 of this number.
-* `luma = 3` is where it stops rising: 1, 1.5 and 2 leave more noise, 4 gains little. `sharpness` is 2 because fine
-  detail is still up to 40 % weaker than in an enlarged photo. The noise is about half as strong.
-* All pixels were better up to the highest gain tried on both cameras, which is why `below_gain` is 16. Android changes
-  over in more light.
-* On the front camera, Android's settings keep more from gain 8 on. On the main camera they give fine detail twice the
+* Up to gain 8 all pixels are ahead or equal in most of these sizes, at 16 the merged frames are. That is why
+  `below_gain` is 8. Against a single normal frame, all pixels were ahead at every gain. In the row "Main, 16" the
+  scene moved a little between the frames, so only its columns compare with each other.
+* `luma = 3` is where the number stops rising: 1, 1.5 and 2 leave more noise, 4 gains little. `sharpness = 1` would
+  bring up to 0.04 more, but 2 is there because fine detail is still up to 40 % weaker than in an enlarged photo of one
+  frame. The noise is about half as strong as in that one.
+* On the front camera, Android's settings keep more from gain 4 on. On the main camera they give fine detail twice the
   contrast, with two to three times the noise. There was no photo by Android itself with that many pixels to compare
   with, only its settings on our raw frames.
 * Only a lamp at night was tried. Daylight, movement and a hand that shakes are open.

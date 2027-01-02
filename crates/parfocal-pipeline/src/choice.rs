@@ -280,7 +280,8 @@ mod tests {
     #[test]
     fn noise_asks_for_frames() {
         let strength = parfocal_3a::Strength { luma: 1.0, chroma: 3.0, sharpness: 2.0 };
-        let processor = Processor { read: [0.3, 0.067], shot: 0.0345, live: strength, photo: strength };
+        let processor =
+            Processor { read: [0.3, 0.067], shot: 0.0345, live: strength, photo: strength, all_pixels: None };
         let plan = |gain, wish| {
             let plan = Plan::against_noise(&processor, gain, wish);
             (plan.kind, plan.exposures().len())

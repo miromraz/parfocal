@@ -162,7 +162,7 @@ pub struct Processor {
     pub all_pixels: Option<AllPixels>,
 }
 
-/// The same for the readout that does not join pixels of one colour. From  on, a normal photo gets enlarged.
+/// The same for the readout that does not join pixels of one colour. From `below_gain` on, a normal photo gets enlarged.
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AllPixels {
