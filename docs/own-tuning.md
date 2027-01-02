@@ -234,9 +234,19 @@ at black. With light there is up to 1.45 times as much noise as calculated. The 
 strengths make up for it.
 
 Recordings use the settings of live pictures, at every frame rate. 4K has its own, because IFE shrinks it less and more
-noise is left. That part is calculated and not measured yet. The front camera's picture
-has too few columns for 4K, so the IPE enlarges it. For that, the filter over time needs `blending_mode` 1 in the small
+noise is left. It smooths luma four times and chroma twice as strongly as `live` says. The front camera's picture has
+too few columns for 4K, so the IPE enlarges it. For that, the filter over time needs `blending_mode` 1 in the small
 sizes: with 0 the IPE stalls. Why is not known. The pictures of other sizes are the same with both.
+
+Measured in 4K in a dim room on 2 January 2027, one scene each. Noise is the standard deviation in flat places between
+two pictures in a row, detail the difference of pixels 1, 2, 4 and 8 apart that two pictures have in common:
+
+|Camera, gain|Noise before|ours|Android|Detail, ours|Android|
+|---|---:|---:|---:|---|---|
+|Front, 49|—|0.91|0.90|1.8, 3.5, 6.6, 11.6|1.9, 3.8, 7.1, 12.2|
+|Front, 16, two stops too dark|5.38|0.95|1.67|2.1, 3.5, 5.5, 8.8|1.7, 3.3, 6.1, 10.3|
+|Main, 3|2.40|0.58|0.71|5.4, 10.5, 18.8, 30.0|4.3, 8.2, 15.9, 27.7|
+
 
 Three more settings stand at the top of the file and also work without `[processor]`:
 

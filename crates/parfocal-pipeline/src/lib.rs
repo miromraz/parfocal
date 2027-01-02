@@ -48,7 +48,7 @@ pub fn check_stock_tuning(data: &[u8]) -> Result<()> {
 /// from raw frames of this size, and for 4K. `None` without the numbers for them.
 pub fn own_tuning(tuning: &parfocal_3a::Tuning, size: (u32, u32)) -> Option<[Vec<u8>; 3]> {
     let own = stock::own::Own::of(tuning)?;
-    let uhd = stock::own::live(&own, size.0, size.0.min(3840));
+    let uhd = stock::own::uhd(&own, size.0);
     Some([stock::own::live(&own, size.0, 1440), stock::own::photo(&own, size), uhd].map(encoded))
 }
 

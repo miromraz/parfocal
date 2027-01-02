@@ -141,12 +141,24 @@ fn unchanged(ltm_gamma: Tree, photo: bool) -> [(&'static str, Tree); 9] {
 
 /// For the viewfinder and videos of a sensor with so many columns. IFE has already applied the colours and the tones.
 pub fn live(own: &Own, columns: u32, width: u32) -> Tree {
-    let shares = live_shares(columns, width);
+    live_with(own, &live_shares(columns, width), own.processor.live)
+}
+
+/// For 4K, which the image processor enlarges if the sensor has fewer columns.
+pub fn uhd(own: &Own, columns: u32) -> Tree {
+    /// For luma and chroma. With these, as much noise is left as in Android's pictures of the Galaxy A52.
+    const STRONGER: [f64; 2] = [4.0, 2.0];
+    let Strength { luma, chroma, sharpness } = own.processor.live;
+    let strength = Strength { luma: STRONGER[0] * luma, chroma: STRONGER[1] * chroma, sharpness };
+    live_with(own, &live_shares(columns, columns.min(3840)), strength)
+}
+
+fn live_with(own: &Own, shares: &Shares, strength: Strength) -> Tree {
     let mut all = unchanged(ramp(65, 1024.0), false).map(|(name, node)| (name.into(), node)).to_vec();
     all.extend([
-        ("anr10".into(), noise_filter(own, &shares, own.processor.live)),
-        ("tf10".into(), over_time(own, &shares, false)),
-        ("asf30".into(), sharpening(own, &shares, own.processor.live.sharpness)),
+        ("anr10".into(), noise_filter(own, shares, strength)),
+        ("tf10".into(), over_time(own, shares, false)),
+        ("asf30".into(), sharpening(own, shares, strength.sharpness)),
     ]);
     Members(all)
 }
@@ -656,6 +668,10 @@ mod tests {
             for (gain, lux) in [(1.0, 1.0), (3.8, 250.0), (200.0, 600.0)] {
                 let shot = shot(gain, lux);
                 Video::new(live.clone(), (1440, 1080), 3, 30).unwrap().controls(1, &shot, None).unwrap();
+                for columns in [3264, 4624] {
+                    let size = (columns.min(3840), columns.min(3840) * 9 / 16);
+                    Video::new(uhd(&own, columns), size, 4, 30).unwrap().controls(1, &shot, None).unwrap();
+                }
                 for (photo, width, height) in [(&photo, 4624, 3468), (&whole, 9248, 6936)] {
                     still(photo, &shot, Picture { width, height, passes: 4 }).unwrap();
                     bps(photo, &shot).unwrap();
