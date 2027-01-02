@@ -92,18 +92,45 @@ const FLAT: [u32; 128] = {
 };
 /// A camera that was just closed can need this long to let go of shared hardware.
 const CLOSING: Duration = Duration::from_millis(2500);
+/// And this long to leave the control services to the next one.
+const LEAVING: Duration = Duration::from_secs(1);
 
+#[derive(Default)]
 pub struct SharedDevice {
     path: PathBuf,
     open: Mutex<Weak<CaptureDevice>>,
     owners: Mutex<HashMap<u32, Weak<AtomicBool>>>,
     /// The last viewfinder's session, for a photo that follows. Services take one client at a time.
     kept: Mutex<Kept>,
+    serving: Arc<Serving>,
+}
+
+/// The camera that the control services work for.
+#[derive(Default)]
+struct Serving(Mutex<Weak<AtomicBool>>);
+
+impl Serving {
+    /// `false` if another camera goes on using them.
+    fn claim(&self, camera: &Arc<AtomicBool>, patience: Duration) -> bool {
+        let deadline = Instant::now() + patience;
+        loop {
+            let mut owner = self.0.lock().unwrap();
+            if owner.upgrade().is_none_or(|o| Arc::ptr_eq(&o, camera) || o.load(Ordering::Relaxed)) {
+                *owner = Arc::downgrade(camera);
+                return true;
+            }
+            drop(owner);
+            if Instant::now() >= deadline || camera.load(Ordering::Relaxed) {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
 }
 
 impl SharedDevice {
     pub fn new(path: PathBuf) -> Arc<Self> {
-        Arc::new(Self { path, open: Mutex::default(), owners: Mutex::default(), kept: Mutex::default() })
+        Arc::new(Self { path, ..Self::default() })
     }
 
     fn reserve(&self, sensor: u32, owner: &Arc<AtomicBool>) -> bool {
@@ -873,6 +900,7 @@ impl SoftIspCamera {
             plain,
             mains_hz: self.mains_hz,
             kept: self.device.kept.lock().unwrap().clone(),
+            serving: self.device.serving.clone(),
             cancelled,
             outputs,
         }
@@ -946,6 +974,7 @@ struct Job {
     plain: Option<Guides>,
     mains_hz: Option<u32>,
     kept: Kept,
+    serving: Arc<Serving>,
     cancelled: Arc<AtomicBool>,
     outputs: Arc<[DmaBuf]>,
 }
@@ -964,6 +993,11 @@ impl Job {
     }
 
     fn run(mut self, mut isp: VulkanIsp, mut backend: CaptureBackend) -> io::Result<Parts<CaptureBackend, VulkanIsp>> {
+        let served = self.services.iter().any(|s| !s.exposure.as_os_str().is_empty());
+        if served && !self.serving.claim(&self.cancelled, LEAVING) {
+            eprintln!("{}: the control services work for another camera, using our own control", self.camera.id);
+            self.go_without_services();
+        }
         self.prepare(&mut backend);
         let deadline = Instant::now() + CLOSING;
         let mut retried = false;
@@ -1001,6 +1035,16 @@ impl Job {
             }
             // Some power supplies need a moment after the previous stream.
             thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// Keeps the readouts, which the frame rate can need.
+    fn go_without_services(&mut self) {
+        if let Some((stock, services)) = self.plain.take() {
+            (self.stock, self.services) = (stock, services);
+        }
+        for service in &mut self.services {
+            (service.exposure, service.focus) = (PathBuf::new(), None);
         }
     }
 
@@ -1931,6 +1975,22 @@ pub(crate) mod tests {
             assert!(begin.elapsed() < Duration::from_secs(1));
             thread::yield_now();
         }
+    }
+
+    #[test]
+    fn the_control_services_work_for_one_camera() {
+        let (serving, first, second) = (Serving::default(), Arc::default(), Arc::default());
+        assert!(serving.claim(&first, Duration::ZERO) && serving.claim(&first, Duration::ZERO));
+        assert!(!serving.claim(&second, Duration::ZERO));
+        thread::scope(|s| {
+            s.spawn(|| {
+                thread::sleep(Duration::from_millis(50));
+                first.store(true, Ordering::Relaxed);
+            });
+            assert!(serving.claim(&second, Duration::from_secs(5)));
+        });
+        drop(second);
+        assert!(serving.claim(&Arc::default(), Duration::ZERO));
     }
 
     #[test]
