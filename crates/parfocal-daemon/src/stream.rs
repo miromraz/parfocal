@@ -588,7 +588,7 @@ impl SoftIspCamera {
         match self.photo_mode {
             _ if !self.photos_wanted || fast(mode) => 0,
             _ if self.stock.photos.is_none() => lending,
-            Wish::Night if self.stock.merged.is_some() => NIGHT_RAWS.max(lending),
+            Wish::Night => NIGHT_RAWS.max(lending),
             _ => RAWS.max(lending),
         }
     }

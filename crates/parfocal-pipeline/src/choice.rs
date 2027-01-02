@@ -50,11 +50,17 @@ impl Plan {
         Self { kind, before: false, wide: false, correction: 0.0, pictures: vec![(None, count)] }
     }
 
-    /// Our own choice: more frames the more noise the middle grey of this gain has.
-    pub fn against_noise(processor: &Processor, gain: f32) -> Self {
+    /// Our own choice: more frames the more noise the middle grey of this gain has. At night as many as
+    /// bring it to 2 %, half of them from after the shutter.
+    pub fn against_noise(processor: &Processor, gain: f32, wish: Wish) -> Self {
         const GREY: f64 = 0.18 * 959.0;
+        const MOST: usize = 12;
         let (gain, [fixed, rising]) = (f64::from(gain), processor.read);
         let noise = ((fixed + rising * gain).powi(2) + processor.shot * gain * GREY).sqrt() / GREY;
+        let enough = (noise / 0.02).powi(2).ceil() as usize;
+        if wish == Wish::Night && enough > 5 {
+            return Self { before: true, ..Self::equal(Kind::Night, enough.min(MOST)) };
+        }
         match noise {
             ..0.02 => Self::single(),
             0.02..0.04 => Self { before: true, ..Self::equal(Kind::Merged, 3) },
@@ -67,6 +73,16 @@ impl Plan {
     pub fn exposures(&self) -> Vec<Option<f32>> {
         let frames = |i: usize| std::iter::repeat_n(self.stops(i), self.pictures[i].1);
         self.order().into_iter().flat_map(frames).collect()
+    }
+
+    /// Which of so many frames the photo shows. The others are fitted to it.
+    pub fn base(&self, count: usize) -> usize {
+        match (self.kind, self.before) {
+            // The hand is never far from where it is in the middle.
+            (Kind::Night, true) => count / 2,
+            (Kind::Single, _) | (_, true) => count.saturating_sub(1),
+            _ => 0,
+        }
     }
 
     pub(crate) fn stops(&self, picture: usize) -> Option<f32> {
@@ -250,6 +266,19 @@ mod tests {
             assert!(plan(&[count, 3.]).is_err());
         }
         assert!(plan(&[3., 1., 1., 1., 1.]).is_err());
+    }
+
+    #[test]
+    fn noise_asks_for_frames() {
+        let strength = parfocal_3a::Strength { luma: 1.0, chroma: 3.0, sharpness: 2.0 };
+        let processor = Processor { read: [0.3, 0.067], shot: 0.0345, live: strength, photo: strength };
+        let plan = |gain, wish| {
+            let plan = Plan::against_noise(&processor, gain, wish);
+            (plan.kind, plan.exposures().len())
+        };
+        assert_eq!([1.0, 4.0, 27.0].map(|gain| plan(gain, Wish::Plain).1), [1, 3, 5]);
+        assert_eq!([1.0, 4.0, 12.0, 27.0].map(|gain| plan(gain, Wish::Night).1), [1, 3, 7, 12]);
+        assert_eq!(plan(12.0, Wish::Night).0, Kind::Night);
     }
 
     fn choice() -> Choice {
