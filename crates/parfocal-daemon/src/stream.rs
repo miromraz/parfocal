@@ -203,9 +203,10 @@ impl StockTuning {
         let none = self.pictures.is_none() && self.video.is_none() && self.photos.is_none();
         let own = tuning.filter(|_| none).and_then(|t| parfocal_pipeline::own_tuning(t, raw));
         let Some(own) = own else { return self };
+        let all_pixels = tuning.and_then(|t| parfocal_pipeline::own_all_pixels(t, raw)).map(Into::into);
         let [live, photos, uhd] = own.map(|tree| Some(tree.into()));
         let [pictures, video, fast, slow] = [(); 4].map(|_| live.clone());
-        Self { pictures, video, uhd, fast, slow, photos, own: true, ..self }
+        Self { pictures, video, uhd, fast, slow, photos, all_pixels, own: true, ..self }
     }
 
     pub fn merges(&self, raw: &[(u32, u32)], services: &[ControlService]) -> bool {
@@ -2015,7 +2016,7 @@ pub(crate) mod tests {
         let tuning = Tuning::parse(include_str!("../../../data/tuning/samsung,s5kgw1p.toml")).unwrap();
         let filled = |stock: StockTuning| stock.or_own(Some(&tuning), (4624, 3468));
         let own = filled(StockTuning::default());
-        for tree in [&own.pictures, &own.photos, &own.uhd] {
+        for tree in [&own.pictures, &own.photos, &own.uhd, &own.all_pixels] {
             parfocal_pipeline::check_stock_tuning(tree.as_ref().unwrap()).unwrap();
         }
         assert!(own.own && own.video == own.pictures && own.uhd != own.video);

@@ -49,7 +49,7 @@ AI assistants wrote most of the code.
 | Video with 60 frames per second and slow motion | On the Galaxy A52, the main and front cameras deliver 1920x1088 at 60 frames per second. For slow motion they deliver 1280x736, the main camera at 240 and the front camera at 120. Slow motion has no noise reduction by the IPE and uses parfocal's own exposure and focus |
 | The two photo processors (BPS and IPE) | Work for full-size photos of a single frame on all five cameras of the Galaxy A52, about 7 per second at 16 megapixels. Same drivers and files needed |
 | Photos beside a running stream | Work on the Galaxy A52 with these processors, over D-Bus. 0.15 to 0.3 seconds from the request to the picture, and the stream goes on |
-| Photos with 64 and 32 megapixels | Work on the main and front cameras of the Galaxy A52, over D-Bus, with 1 to 1.7 seconds from the request to the picture. In little light they are normal photos that the image processor enlarges, as in Android, after 0.3 to 0.45 seconds. Not compared with Android's yet |
+| Photos with 64 and 32 megapixels | Work on the main and front cameras of the Galaxy A52, over D-Bus, with 1 to 1.7 seconds from the request to the picture. In little light they are normal photos that the image processor enlarges, as in Android, after 0.3 to 0.45 seconds, or 1.2 to 2.2 if parfocal merges them itself. [Compared](docs/own-tuning.md#photos-with-64-and-32-megapixels) with Android's settings on raw frames, not with Android's own photos |
 | Photos with flash | Work on the main camera of the Galaxy A52, over D-Bus, with Android's own exposure control. Tested on 1 January 2027, also with exposure time or gain set by hand. 64 MP flash photos are enlarged from normal ones. `auto` does not fire in a lit room. If parfocal is killed while the LED is on, the LED stays on until the service restarts, about 2.5 seconds later. Exposure and colour in a dark room are not compared with Android's yet |
 
 ## Try it
@@ -182,8 +182,8 @@ each sensor and use, such as `samsung,s5kgw1p.tree` for the viewfinder and `sams
 photos. parfocal looks for them next to the sensor's tuning file, which is in `/etc/parfocal/tuning` if
 parfocal came as a Debian package. Without the file, parfocal sets up the first processor (IFE) itself. For the
 five cameras of the Galaxy A52 it also has [settings of its own](docs/own-tuning.md#own-settings-for-bps-and-ipe)
-for the other two (BPS and IPE). Their colours are still weaker than Android's in some light, and photos with 64 or
-32 megapixels and 4K on the front camera still need the `.tree` files. On other phones the two stay off.
+for the other two (BPS and IPE). Their colours are still weaker than Android's in some light, and 4K on the
+front camera still needs the `.tree` files. On other phones the two stay off.
 
 A tuning file can also have an `[exposure]` plan: how time and gain take turns, and how bright
 the picture should be in which light. Android trades noise for sharper motion there, so parfocal
