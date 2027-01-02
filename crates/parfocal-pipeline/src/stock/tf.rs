@@ -704,30 +704,19 @@ impl Pass {
         }
     }
 
-    /// A grid of blocks in the middle of the picture. The largest size has none.
+    /// The largest size has none.
     fn place_refinement_blocks(&mut self, s: &Settings, picture: Picture, level: usize) {
         const MOST_COLUMNS: [i32; 4] = [0, 10, 4, 2];
         const MOST_ROWS: [i32; 4] = [0, 8, 4, 2];
         if self.refinement[0] == 0 {
             return;
         }
-        let (width, height) = (size_at(picture.width, level), size_at(picture.height, level));
-        let columns = MOST_COLUMNS[level].min((width - 2) / 59);
-        let rows = MOST_ROWS[level].min((height - 4) / 32);
-        if columns == 0 || rows == 0 {
-            self.refinement[0] = 0;
-            return;
+        let size = [picture.width, picture.height].map(|side| size_at(side, level));
+        let most = [MOST_COLUMNS[level].min(s.refinement[1]), MOST_ROWS[level].min(s.refinement[2])];
+        match refinement_blocks(size, most) {
+            Some(blocks) => self.refinement[3..].copy_from_slice(&blocks),
+            None => self.refinement[0] = 0,
         }
-        let columns = columns.min(s.refinement[1]);
-        let mut rows = rows.min(s.refinement[2]);
-        if columns == 2 {
-            rows = rows.min(4);
-        }
-        let block_width = divide(width - 2, columns).min(334);
-        let block_height = (divide(height - 4, rows) / 2 * 2).min(510);
-        let left = width.wrapping_sub(block_width.wrapping_mul(columns)) / 2;
-        let top = height.wrapping_sub(block_height.wrapping_mul(rows)) / 4 * 2;
-        self.refinement[3..].copy_from_slice(&[left, columns, block_width, top, rows, block_height]);
     }
 
     /// Lens shading correction amplifies the noise in the corners, so filter more there.
@@ -810,6 +799,21 @@ fn decision_registers(decision: &Decision) -> ([u32; 10], u32) {
 fn size_at(size: u32, level: usize) -> i32 {
     let size = size as f32 / (1u32 << (2 * level)) as f32;
     ((size * 0.5).ceil() * 2.0) as i32
+}
+
+/// A grid of blocks in the middle of a picture: left, columns and their width, top, rows and their height.
+pub(crate) fn refinement_blocks([width, height]: [i32; 2], most: [i32; 2]) -> Option<[i32; 6]> {
+    let fit = [(width - 2) / 59, (height - 4) / 32];
+    if fit.contains(&0) {
+        return None;
+    }
+    let columns = most[0].min(fit[0]);
+    let rows = most[1].min(fit[1]).min(if columns == 2 { 4 } else { i32::MAX });
+    let block_width = divide(width - 2, columns).min(334);
+    let block_height = (divide(height - 4, rows) / 2 * 2).min(510);
+    let left = width.wrapping_sub(block_width.wrapping_mul(columns)) / 2;
+    let top = height.wrapping_sub(block_height.wrapping_mul(rows)) / 4 * 2;
+    Some([left, columns, block_width, top, rows, block_height])
 }
 
 /// As the original's processor divides: by zero gives zero.

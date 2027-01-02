@@ -49,10 +49,10 @@ pub fn programs() -> Vec<(String, Vec<u8>)> {
         let name = format!("ipe-still-{width}x{height}-{}x{}", output[0], output[1]);
         files.push((name, ipe::photo(size, output, true)));
     }
-    files.extend(
-        VIDEOS.map(|(name, size, room, more)| (format!("ipe-video{name}"), ipe::video(size, size, room, more))),
-    );
-    files.push(("ipe-video-uhd-front".into(), ipe::video([3264, 2160], [3840, 2176], 18, false)));
+    files.extend(VIDEOS.map(|(name, size, room, finer)| {
+        (format!("ipe-video{name}"), ipe::video(size, size, room, 8, finer.then_some(10)))
+    }));
+    files.push(("ipe-video-uhd-front".into(), ipe::video([3264, 2160], [3840, 2176], 18, 10, None)));
     files.into_iter().map(|(name, data)| (format!("a52q-{name}.bin"), data)).collect()
 }
 
@@ -164,6 +164,23 @@ mod tests {
         assert_eq!(next, output, "{name}");
     }
 
+    /// The second search in the smaller copy of a video, which is the second pass.
+    fn blocks_are_whole(name: &str, table: &[u8]) {
+        let word = |at: usize| i64::from(i32::from_le_bytes(table[at..at + 4].try_into().unwrap()));
+        let [left, count, size] = [2125, 2129, 2133].map(word);
+        let passes = [24, 24 + 416].map(|at| halves(table, at + 408)[0] as usize);
+        let mut next = 0;
+        for column in table[2292 + 628 * passes[0]..].chunks(628).take(passes[1]).rev() {
+            let ([read, _], [start, end]) = (halves(column, 0), halves(column, 4));
+            let ([on, x], [blocks, first]) = (halves(column, 432), halves(column, 436));
+            assert!(end - read < 336, "{name}");
+            assert_eq!((on, first, start + x), (1, next, left + size * first), "{name}");
+            assert!((1..=4).contains(&blocks) && x > 0 && start + x + size * blocks <= end, "{name}");
+            next += blocks;
+        }
+        assert_eq!(next, count, "{name}");
+    }
+
     #[test]
     fn columns_cover_the_pictures() {
         for (size, red_first) in PHOTOS {
@@ -184,14 +201,15 @@ mod tests {
         for (size, output) in PHOTOS.map(|(size, _)| (size, size)).into_iter().chain(enlarged) {
             check("IPE", &full_size(&ipe::photo(size, output, true)[2596..], 20), size[0], output[0], 336);
         }
-        let front = ("", [3264, 2160], [3840, 2176], 18);
-        for (name, size, output, room) in
-            VIDEOS.map(|(name, size, room, _)| (name, size, size, room)).iter().chain([&front])
+        let front = ("", [3264, 2160], [3840, 2176], 18, 10);
+        for (name, size, output, room, blocks) in
+            VIDEOS.map(|(name, size, room, _)| (name, size, size, room, 8)).iter().chain([&front])
         {
-            let file = ipe::video(*size, *output, *room, false);
+            let file = ipe::video(*size, *output, *room, *blocks, None);
             for table in file[2592..].chunks_exact(2292 + 628 * room).take(2) {
                 check(name, &full_size(table, 16), size[0], output[0], 336);
             }
+            blocks_are_whole(name, &file[2592..][..2292 + 628 * room]);
         }
     }
 }
