@@ -6,6 +6,7 @@ pub mod developer;
 pub mod generic;
 mod helper;
 mod ipe;
+pub mod merge;
 mod phase;
 mod photo;
 mod programs;

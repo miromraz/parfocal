@@ -395,7 +395,7 @@ impl Photos {
         let lent = self.lent.len();
         let room = buffers.len().saturating_sub(CAPTURING + lent + away);
         if let Some(wanted) = self.wanted.take() {
-            self.begin(wanted, taken.recording, control, expose);
+            self.begin(wanted, &taken, control, expose);
         }
         let short = |s: &mut Series| s.wanted.is_some() && s.frames.len() + s.missing.len() > room + lent;
         if let Some(series) = self.series.take_if(short) {
@@ -561,16 +561,22 @@ impl Photos {
     fn begin(
         &mut self,
         wanted: Wanted,
-        recording: bool,
+        taken: &Taken,
         control: &mut ControlLoop,
         expose: impl FnOnce(&[f32]) -> io::Result<Vec<Decision>>,
     ) {
         let manual = control.manual();
+        let recording = taken.recording;
+        let noise = taken.tuning.and_then(|tuning| tuning.processor.as_ref());
         let correction = manual.exposure_compensation.clamp(-2.0, 2.0);
         let manual = manual.exposure_us.is_some() || manual.gain.is_some();
         let mut plan = |wish| {
-            let choice = self.choice.as_mut().zip(self.scene.as_ref()).filter(|_| !manual);
-            choice.map_or_else(Plan::single, |(choice, scene)| choice.frame(scene, wish))
+            let Some(scene) = self.scene.as_ref().filter(|_| !manual) else { return Plan::single() };
+            match (&mut self.choice, noise) {
+                (Some(choice), _) => choice.frame(scene, wish),
+                (None, Some(noise)) => Plan::against_noise(noise, scene.gain),
+                (None, None) => Plan::single(),
+            }
         };
         // The libraries for high dynamic range do not take enlarged pictures.
         let mut chosen = plan(if wanted.enlarge && self.mode != Wish::Night { Wish::Plain } else { self.mode });
@@ -746,6 +752,7 @@ impl Raw {
         });
         raws.iter_mut().for_each(|(_, settings)| settings.shading_gains = gains.as_deref());
         developer.faces.clone_from(&faces);
+        developer.noise = tuning.as_ref().and_then(|tuning| tuning.processor);
         let made = developer.make(&raws, &plan).map_err(io::Error::other)?;
         Ok(Photo {
             picture: copy(&made.picture, format)?,

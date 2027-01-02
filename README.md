@@ -22,7 +22,7 @@ the kernels tested here.
 With the camera drivers alone you get raw capture and pictures made by the GPU, with approximate colours and no
 noise reduction. The hardware noise filter and full-size photos through the image processors also need Qualcomm's
 camera firmware from your own phone and [files that parfocal makes](docs/processor-files.md). Samsung's tuning tables
-are optional on the Galaxy A52. Merged photos, HDR, flash and Android's own exposure control need helper programs that
+are optional on the Galaxy A52. HDR, night photos, flash and Android's own exposure control need helper programs that
 are not published. Nobody has installed all of this on a fresh system yet.
 
 AI assistants wrote most of the code.
@@ -40,7 +40,7 @@ AI assistants wrote most of the code.
 | PipeWire cameras, several apps per camera, power-down when unused | Work on both phones |
 | D-Bus control of manual settings | Works on both phones |
 | Torch over D-Bus | Not tried on a phone |
-| Merged photos, HDR, night photos and bursts | Work on the Galaxy A52, but only with a separate program that runs Samsung's libraries and is not published. Without it you get a photo of one frame. Until the file is saved, merged photos take 1.3 seconds, HDR 2 to 3 and night 3 to 4. Bursts reach 7 to 11 photos per second, Android's 10 |
+| Merged photos, HDR, night photos and bursts | On the Galaxy A52, parfocal [merges](docs/own-tuning.md#merged-photos) 3 or 5 equal frames itself in little light, in 0.4 to 1.4 seconds while the viewfinder goes on. HDR, night photos and Android's choice of frames need a separate program that runs Samsung's libraries and is not published. With it, until the file is saved, merged photos take 1.3 seconds, HDR 2 to 3 and night 3 to 4. Bursts reach 7 to 11 photos per second, Android's 10 |
 | HDR video | The front sensor of the Galaxy A52 merges the exposures itself, in 1080p, 720p and square videos with 30 pictures per second and photos beside them. Tested only in a dark room so far, where the sensor has nothing to merge. |
 | Android's own exposure, white balance, focus, lens shading and face detection | Work on the Galaxy A52 through a service that runs the phone's own libraries. The service is not published, its protocol is in [control services](docs/control-service.md). Without them parfocal uses its own control and does not look for faces |
 | Colour matrices and lens shading | The GPU and Titan IFE can interpolate between two measured lights. The public profiles still need flat fields and chart readings. On the A52, all cameras but the depth camera have a simple lens falloff, and the main and ultra-wide cameras one matrix fitted on photos |

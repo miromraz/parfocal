@@ -200,7 +200,7 @@ what photos are made of, if the tuning is there and the phone can do it:
 
 | Mode | Photos |
 |-|-|
-| `auto` | what Android's camera would take: one frame in good light, 3 or 5 merged ones in little, high dynamic range where the scene needs it |
+| `auto` | what Android's camera would take: one frame in good light, 3 or 5 merged ones in little, high dynamic range where the scene needs it. Without the unpublished helper, the noise of the sensor at this gain chooses between 1, 3 and 5 equal frames |
 | `hdr` | high dynamic range, from frames with several exposures. The viewfinder pauses for it. |
 | `plain` | as `auto`, but without high dynamic range |
 | `night` | up to 12 merged frames in the dark, which take 100 MB more |

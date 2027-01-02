@@ -4,6 +4,7 @@ use crate::{
     choice::Plan,
     helper::{Helper, Light},
     ipe::{existing, unpadded},
+    merge::{merge, Layout},
     photo::{check, processors, raw_shot, rehearse, send, DEVELOPER, FINISHER, NV12, PYRAMID},
     stock::{
         bps::{bps, change_shading, shading_mesh},
@@ -16,10 +17,12 @@ use crate::{
     titan170::shot,
     Error, IspSettings, Result, ShadingMesh,
 };
-use parfocal_v4l2::{Converter, DmaBuf, FourCc, PixelFormat};
+use parfocal_3a::Processor;
+use parfocal_v4l2::{BayerOrder, Converter, DmaBuf, FourCc, PixelFormat};
 use std::{
     fs,
     os::fd::{AsFd, AsRawFd},
+    thread,
     time::Duration,
 };
 
@@ -43,6 +46,8 @@ const MEMORY: u64 = 380_000;
 /// were measured on a PC.
 const HDR_MEMORY: u64 = 580_000;
 const NIGHT_MEMORY: (u64, u64) = (450_000, 34_000);
+/// The same for our own merging.
+const OWN_MEMORY: u64 = 250_000;
 /// The library for the night never ends with fewer than 5 frames.
 const NIGHT_FRAMES: std::ops::RangeInclusive<usize> = 6..=12;
 
@@ -72,6 +77,8 @@ pub struct Developer {
     scale: u32,
     /// Left, top, width and height as fractions of the photo. High dynamic range gets light for them.
     pub faces: Vec<[f64; 4]>,
+    /// What the sensor's noise is, to merge frames without the manufacturer's programs.
+    pub noise: Option<Processor>,
 }
 
 pub struct Made {
@@ -86,6 +93,7 @@ struct Raw<'a> {
     shot: Shot,
     exposure_ns: f64,
     gain: f32,
+    black: f32,
     shading: Option<&'a [f32]>,
 }
 
@@ -128,8 +136,9 @@ impl Developer {
         };
         rehearse(&tree, picture)?;
         let lens = Lens::new(&tree)?;
+        let missing = missing as usize;
         let developer =
-            Self { tree, merged, lens, raw, missing: missing as usize, picture, format, scale: 1, faces: vec![] };
+            Self { tree, merged, lens, raw, missing, picture, format, scale: 1, faces: vec![], noise: None };
         let format = developer.photo();
         Ok((developer, format))
     }
@@ -189,6 +198,7 @@ impl Developer {
             shot: raw_shot(&self.tree, s),
             exposure_ns: s.exposure_ns,
             gain: s.gain,
+            black: s.black_level[1],
             shading: s.shading_gains,
         });
         let mut raws: Vec<_> = raws.collect();
@@ -197,7 +207,10 @@ impl Developer {
         }
         let first = *raws.first().ok_or_else(|| Error::Unsupported("a photo without a frame".into()))?;
         let single = || Ok(Made { picture: self.single(&first)?, kind: Kind::Single, frames: 1 });
-        let merged = |raws: &[Raw]| Ok(Made { picture: self.merge(raws)?, kind: Kind::Merged, frames: raws.len() });
+        let merged = |raws: &[Raw]| match self.merged {
+            Some(_) => Ok(Made { picture: self.merge(raws)?, kind: Kind::Merged, frames: raws.len() }),
+            None => self.average(raws),
+        };
         let photo = || match plan.kind {
             Kind::Single => single(),
             Kind::Merged => merged(&raws),
@@ -212,7 +225,11 @@ impl Developer {
             eprintln!("a photo needs another try: {e}");
             photo()
         });
-        again.or_else(|e| {
+        let own = again.or_else(|e| {
+            eprintln!("a photo without the manufacturer's programs: {e}");
+            self.average(&raws)
+        });
+        own.or_else(|e| {
             eprintln!("a photo of one frame instead of {}: {e}", raws.len());
             single()
         })
@@ -227,6 +244,49 @@ impl Developer {
         let controls = still(&self.tree, &raw.shot, picture)?;
         Step::new(finisher, FINISHER)?.run(&controls, &parts(&developed)[..picture.passes], &parts(&photo))?;
         only(photo)
+    }
+
+    /// Merge the frames with the exposure of the first one into one raw frame, and develop that.
+    fn average(&self, raws: &[Raw]) -> Result<Made> {
+        let unfit = |why: &str| Error::Unsupported(format!("frames do not merge: {why}"));
+        let first = &raws[0];
+        let equal = |raw: &&Raw| (raw.exposure_ns, raw.gain) == (first.exposure_ns, first.gain);
+        let count = raws.iter().take_while(equal).count();
+        if count < 2 {
+            return Err(unfit("only one has this exposure"));
+        }
+        let Processor { read, shot, .. } = self.noise.ok_or_else(|| unfit("the noise is unknown"))?;
+        if self.raw.width % 4 != 0 || BayerOrder::ALL.iter().all(|order| order.packed() != self.raw.fourcc) {
+            return Err(unfit("their format"));
+        }
+        if available() < OWN_MEMORY {
+            return Err(unfit("too little free memory"));
+        }
+        const WHITE: f32 = 1023.0;
+        let gain = f64::from(first.gain);
+        let layout = Layout {
+            width: self.raw.width as usize,
+            height: self.raw.height as usize,
+            stride: self.raw.stride as usize,
+            black: first.black * WHITE,
+            // Whole codes add a twelfth.
+            noise: (((read[0] + read[1] * gain).powi(2) + 1.0 / 12.0) as f32, (shot * gain) as f32),
+        };
+        let mut merged = vec![0; layout.stride * layout.height];
+        let threads = thread::available_parallelism().map_or(1, usize::from);
+        // SAFETY: the caller has finished frames, and nobody else knows the new memory.
+        let (buffer, used) = unsafe {
+            let frames = raws[..count].iter().map(|raw| Ok(raw.buffer.map()?)).collect::<Result<Vec<_>>>()?;
+            let frames: Vec<&[u8]> = frames.iter().map(|frame| &frame[..]).collect();
+            let used = merge(&frames, &layout, threads, &mut merged);
+            let buffer = DmaBuf::allocate(merged.len())?;
+            buffer.write(&merged)?;
+            (buffer, used)
+        };
+        // So much less noise is there as with a lower gain.
+        let shot = Shot { gain: (first.shot.gain / f64::from(used)).max(1.0), ..first.shot };
+        let picture = self.single(&Raw { buffer: &buffer, shot, ..*first })?;
+        Ok(Made { picture, kind: Kind::Merged, frames: count })
     }
 
     fn tuning(&self) -> Result<&Tree> {
