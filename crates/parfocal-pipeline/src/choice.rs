@@ -55,16 +55,25 @@ impl Plan {
     pub fn against_noise(processor: &Processor, gain: f32, wish: Wish) -> Self {
         const GREY: f64 = 0.18 * 959.0;
         const MOST: usize = 12;
+        /// Of the frame for what the others show as white, in stops.
+        const DARKER: f32 = -3.0;
         let (gain, [fixed, rising]) = (f64::from(gain), processor.read);
         let noise = ((fixed + rising * gain).powi(2) + processor.shot * gain * GREY).sqrt() / GREY;
         let enough = (noise / 0.02).powi(2).ceil() as usize;
         if wish == Wish::Night && enough > 5 {
             return Self { before: true, ..Self::equal(Kind::Night, enough.min(MOST)) };
         }
-        match noise {
-            ..0.02 => Self::single(),
-            0.02..0.04 => Self { before: true, ..Self::equal(Kind::Merged, 3) },
-            _ => Self { before: true, ..Self::equal(Kind::Merged, 5) },
+        let count = match noise {
+            ..0.02 => 1,
+            0.02..0.04 => 3,
+            _ => 5,
+        };
+        if wish == Wish::HighDynamicRange {
+            return Self { pictures: vec![(None, count.max(3)), (Some(DARKER), 1)], ..Self::equal(Kind::Hdr, 0) };
+        }
+        match count {
+            1 => Self::single(),
+            _ => Self { before: true, ..Self::equal(Kind::Merged, count) },
         }
     }
 
@@ -279,6 +288,8 @@ mod tests {
         assert_eq!([1.0, 4.0, 27.0].map(|gain| plan(gain, Wish::Plain).1), [1, 3, 5]);
         assert_eq!([1.0, 4.0, 12.0, 27.0].map(|gain| plan(gain, Wish::Night).1), [1, 3, 7, 12]);
         assert_eq!(plan(12.0, Wish::Night).0, Kind::Night);
+        let hdr = Plan::against_noise(&processor, 1.0, Wish::HighDynamicRange);
+        assert_eq!((hdr.kind, hdr.exposures()), (Kind::Hdr, vec![None, None, None, Some(-3.0)]));
     }
 
     fn choice() -> Choice {

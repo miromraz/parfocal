@@ -570,6 +570,7 @@ impl Photos {
         let noise = taken.tuning.and_then(|tuning| tuning.processor.as_ref());
         let correction = manual.exposure_compensation.clamp(-2.0, 2.0);
         let manual = manual.exposure_us.is_some() || manual.gain.is_some();
+        let own = self.choice.is_none();
         let mut plan = |wish| {
             let Some(scene) = self.scene.as_ref().filter(|_| !manual) else { return Plan::single() };
             match (&mut self.choice, noise) {
@@ -593,7 +594,8 @@ impl Photos {
         if recording && !stops.is_empty() {
             chosen = plan(Wish::Plain);
         } else if !stops.is_empty() {
-            match expose(&stops) {
+            let found = if own { Ok(stops.iter().map(|s| control.stops(*s)).collect()) } else { expose(&stops) };
+            match found {
                 Ok(found) => exposures = found,
                 Err(e) => {
                     // Only a control service knows these exposures.

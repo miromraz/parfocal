@@ -4,6 +4,7 @@ pub mod camss;
 pub mod choice;
 pub mod developer;
 pub mod generic;
+mod hdr;
 mod helper;
 mod ipe;
 pub mod merge;
