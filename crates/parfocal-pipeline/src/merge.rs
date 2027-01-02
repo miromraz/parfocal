@@ -19,15 +19,38 @@ pub struct Layout {
     pub noise: (f32, f32),
 }
 
-/// `frames` show the scene like the first of them. Returns how many frames went into a pixel on average.
-pub fn merge(frames: &[&[u8]], layout: &Layout, threads: usize, merged: &mut [u8]) -> f32 {
+pub(crate) const WHITE: f32 = 1023.0;
+
+pub struct Frame<'a> {
+    pub raw: &'a [u8],
+    /// How much less light it has than the first one.
+    pub times: f32,
+    /// Like that of the layout.
+    pub noise: (f32, f32),
+}
+
+impl Frame<'_> {
+    /// Its noise with the light of the first one.
+    fn noise(&self) -> (f32, f32) {
+        (self.noise.0 * self.times * self.times, self.noise.1 * self.times)
+    }
+
+    pub(crate) fn align(&self, first: &[Grey], layout: &Layout, threads: usize) -> Flow {
+        let light = |v: u16| ((f32::from(v) - layout.black) * self.times).min(WHITE - layout.black);
+        let (a, b) = (layout.noise, self.noise());
+        let noise = ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0);
+        align(first, &pyramid(self.raw, layout, threads, light), noise, threads)
+    }
+}
+
+/// `frames` show the scene like the first of them. Returns how many frames like it have as little noise as the result.
+pub fn merge(frames: &[Frame], layout: &Layout, threads: usize, merged: &mut [u8]) -> f32 {
     let Some((first, others)) = frames.split_first() else { return 0.0 };
-    let light = |v: u16| f32::from(v) - layout.black;
-    let base = pyramid(first, layout, threads, light);
+    let base = pyramid(first.raw, layout, threads, |v| f32::from(v) - layout.black);
     let mut flows: Vec<_> = others.iter().map(|_| None).collect();
     // Two at a time, because parts of it are for one thread.
     share(2.min(threads), others.iter().zip(&mut flows), |(frame, flow)| {
-        *flow = Some(align(&base, &pyramid(frame, layout, threads, light), layout.noise, threads));
+        *flow = Some(frame.align(&base, layout, threads));
     });
     let flows: Vec<_> = flows.into_iter().flatten().collect();
     drop(base);
@@ -153,7 +176,7 @@ fn patch<const M: usize>(grey: &Grey, y: isize, x: isize) -> [[f32; M]; M] {
 
 /// Shifts of the tiles of `first` in `other`. A tile only leaves the shift of its surroundings for one that fits
 /// better by more than noise.
-pub(crate) fn align(first: &[Grey], other: &[Grey], noise: (f32, f32), threads: usize) -> Flow {
+fn align(first: &[Grey], other: &[Grey], noise: (f32, f32), threads: usize) -> Flow {
     let mut pixels = 4.0 * 32.0 * 32.0;
     let start = whole_shift(&first[3], &other[3]);
     let mut flow = Flow { columns: 1, step: 1, tile: 0, shifts: vec![start] };
@@ -456,8 +479,8 @@ struct Spectrum {
     im: Square,
 }
 
-/// Returns the sum of the frames used and the number of tiles.
-fn mix(frames: &[&[u8]], flows: &[Flow], layout: &Layout, top: usize, lines: &mut [u8]) -> (f32, usize) {
+/// Returns the sum of what `merge` returns and the number of tiles.
+fn mix(frames: &[Frame], flows: &[Flow], layout: &Layout, top: usize, lines: &mut [u8]) -> (f32, usize) {
     const STEP: usize = SIDE / 2;
     let (width, height) = (layout.width / 2, lines.len() / layout.stride / 2);
     let window: [f32; SIDE] = from_fn(|i| (std::f32::consts::PI * (i as f32 + 0.5) / SIDE as f32).sin());
@@ -478,18 +501,25 @@ fn mix(frames: &[&[u8]], flows: &[Flow], layout: &Layout, top: usize, lines: &mu
         })
         .collect();
     let first = top as isize;
-    let base = Band::new(frames[0], layout, first + place(0), first + place(rows - 1) + SIDE as isize);
+    let base = Band::new(frames[0].raw, layout, first + place(0), first + place(rows - 1) + SIDE as isize);
     let others: Vec<_> = frames[1..]
         .iter()
         .zip(&shifts)
-        .map(|(raw, shifts)| {
+        .map(|(frame, shifts)| {
             let rows = shifts.chunks(columns).enumerate();
             let places = rows.flat_map(|(row, line)| line.iter().map(move |s| place(row) + s[0].round() as isize));
             let (low, high) = places.fold((isize::MAX, isize::MIN), |(a, b), v| (a.min(v), b.max(v)));
-            Band::new(raw, layout, first + low, first + high + SIDE as isize)
+            let mut band = Band::new(frame.raw, layout, first + low, first + high + SIDE as isize);
+            if frame.times > 1.0 {
+                // Not more than the white of the first one, or only these have noise there.
+                let white = (layout.black + (WHITE - layout.black) / frame.times).round() as u16;
+                band.data.iter_mut().for_each(|v| *v = white.min(*v));
+            }
+            band
         })
         .collect();
 
+    let noises: Vec<_> = frames[1..].iter().map(Frame::noise).collect();
     let stride = width + 2 * SIDE;
     let mut sums = vec![0.0f32; 4 * stride * (rows + 1) * STEP];
     let mut used = 0.0;
@@ -498,10 +528,13 @@ fn mix(frames: &[&[u8]], flows: &[Flow], layout: &Layout, top: usize, lines: &mu
             let (y, x) = (first + place(row), place(column));
             let tiles: [_; 4] = from_fn(|c| base.tile(c, y, x));
             let means = tiles.map(|t| t.iter().flatten().sum::<u16>() as f32 / (SIDE * SIDE) as f32);
-            let spread = means.map(|m| (layout.noise.0 + layout.noise.1 * (m - layout.black).max(0.0)).sqrt());
-            let load = |tiles: [[[u16; SIDE]; SIDE]; 4]| -> [Spectrum; 2] {
+            let variance = |noise: (f32, f32)| means.map(|m| noise.0 + noise.1 * (m - layout.black).max(0.0));
+            let variances = variance(layout.noise);
+            let spread = variances.map(f32::sqrt);
+            let load = |tiles: &[[[u16; SIDE]; SIDE]; 4], times: f32| -> [Spectrum; 2] {
                 let part = |c: usize| -> Square {
-                    let (mean, scale) = (Four::all(means[c]), Four::all(1.0 / spread[c]));
+                    let mean = means[c] + (means[c] - layout.black) * (1.0 / times - 1.0);
+                    let (mean, scale) = (Four::all(mean), Four::all(times / spread[c]));
                     from_fn(|i| {
                         let line = Four::pair(&tiles[c][i]);
                         from_fn(|j| (line[j] - mean) * scale * window[i][j])
@@ -509,18 +542,27 @@ fn mix(frames: &[&[u8]], flows: &[Flow], layout: &Layout, top: usize, lines: &mu
                 };
                 from_fn(|k| transform(Spectrum { re: part(2 * k), im: part(2 * k + 1) }))
             };
-            let base = load(tiles);
+            let base = load(&tiles, 1.0);
             let mut sum = base;
-            let mut frames = 1.0;
-            for (other, shifts) in others.iter().zip(&shifts) {
+            let (mut count, mut noise) = (1.0, 1.0);
+            for (((other, shifts), frame), own) in others.iter().zip(&shifts).zip(&frames[1..]).zip(&noises) {
                 let shift = shifts[row * columns + column];
                 let whole = shift.map(f32::round);
                 let (y, x) = (y + whole[0] as isize, x + whole[1] as isize);
-                let mut tile = load(from_fn(|c| other.tile(c, y, x)));
+                let tiles = from_fn(|c| other.tile(c, y, x));
+                // With more light, white is less than the white of the first one.
+                if frame.times < 1.0 && tiles.as_flattened().as_flattened().iter().any(|v| f32::from(*v) >= WHITE) {
+                    add(&mut sum, &base, &base, 1.0);
+                    continue;
+                }
+                let mut tile = load(&tiles, frame.times);
                 moved(&mut tile, [shift[0] - whole[0], shift[1] - whole[1]]);
-                frames += add(&mut sum, &base, &tile);
+                let more = variance(*own).iter().zip(&variances).map(|(own, first)| own / first).sum::<f32>() / 4.0;
+                let share = add(&mut sum, &base, &tile, more);
+                count += share;
+                noise += share * more;
             }
-            used += frames;
+            used += count * (count / noise);
             let scale = 1.0 / ((1 + others.len()) * SIDE * SIDE) as f32;
             for (k, sum) in sum.into_iter().enumerate() {
                 // Exchanged parts turn the direction of the transformation around.
@@ -570,10 +612,10 @@ fn moved(tile: &mut [Spectrum; 2], shift: Shift) {
     }
 }
 
-/// Returns the share of `other` in the sum. What is missing comes from `base`.
-fn add(sum: &mut [Spectrum; 2], base: &[Spectrum; 2], other: &[Spectrum; 2]) -> f32 {
-    // Of the difference of two frames, for the sum over four colours and two directions.
-    const VARIANCE: f32 = 2.0 * 2.0 * 4.0 * (SIDE * SIDE / 4) as f32;
+/// Returns the share of `other` in the sum. What is missing comes from `base`. `more`: times the variance of `base`.
+fn add(sum: &mut [Spectrum; 2], base: &[Spectrum; 2], other: &[Spectrum; 2], more: f32) -> f32 {
+    // Of one frame, for the sum over four colours and two directions.
+    const VARIANCE: f32 = 2.0 * 4.0 * (SIDE * SIDE / 4) as f32;
     let power: Square = from_fn(|i| {
         from_fn(|j| {
             base.iter().zip(other).fold(Four::all(0.0), |sum, (a, b)| {
@@ -582,7 +624,7 @@ fn add(sum: &mut [Spectrum; 2], base: &[Spectrum; 2], other: &[Spectrum; 2]) -> 
             })
         })
     });
-    let (half, scale, noise) = (Four::all(HALF), Four::all(1.0 / VARIANCE), Four::all(NOISE));
+    let (half, scale, noise) = (Four::all(HALF), Four::all(1.0 / (VARIANCE * (1.0 + more))), Four::all(NOISE));
     let mut share = Four::all(0.0);
     for i in 0..SIDE {
         // The same wave in the other direction.
@@ -863,14 +905,21 @@ mod tests {
     }
 
     fn merged(scenes: &[Vec<f32>]) -> (Vec<f32>, Vec<f32>, f32) {
+        merged_with(scenes, &[1.0; 5])
+    }
+
+    /// `times`: how much less light each frame has.
+    fn merged_with(scenes: &[Vec<f32>], times: &[f32]) -> (Vec<f32>, Vec<f32>, f32) {
         let mut random = Random(1);
-        let noisy = |scene: &Vec<f32>| {
-            let noise = |v: &f32| v + random.normal() * (LAYOUT.noise.0 + LAYOUT.noise.1 * (v - 64.0)).sqrt();
-            pack(&scene.iter().map(noise).collect::<Vec<_>>())
+        let noisy = |(scene, times): (&Vec<f32>, &f32)| {
+            let light = |v: &f32| 64.0 + (v - 64.0) / times;
+            let noise = |v: f32| v + random.normal() * (LAYOUT.noise.0 + LAYOUT.noise.1 * (v - 64.0)).sqrt();
+            pack(&scene.iter().map(light).map(noise).collect::<Vec<_>>())
         };
-        let raws: Vec<_> = scenes.iter().map(noisy).collect();
-        let raws: Vec<&[u8]> = raws.iter().map(Vec::as_slice).collect();
-        let mut out = vec![0; raws[0].len()];
+        let raws: Vec<_> = scenes.iter().zip(times).map(noisy).collect();
+        let frames = raws.iter().zip(times).map(|(raw, times)| Frame { raw, times: *times, noise: LAYOUT.noise });
+        let raws: Vec<_> = frames.collect();
+        let mut out = vec![0; raws[0].raw.len()];
         let used = merge(&raws, &LAYOUT, 2, &mut out);
         let plain = |raw: &[u8]| -> Vec<f32> {
             let lines = raw.chunks(LAYOUT.stride);
@@ -878,7 +927,7 @@ mod tests {
                 .flat_map(|l| unpack(&l[..LAYOUT.width / 4 * 5]).flatten().map(f32::from).collect::<Vec<_>>())
                 .collect()
         };
-        (plain(raws[0]), plain(&out), used)
+        (plain(raws[0].raw), plain(&out), used)
     }
 
     #[test]
@@ -903,6 +952,23 @@ mod tests {
     }
 
     #[test]
+    fn frames_with_other_light_merge_and_leave_white_parts() {
+        let window = |y: usize, x: usize| (100..200).contains(&y) && (200..300).contains(&x);
+        // White for the brighter frames only, and for the first one only.
+        for (times, light) in [(0.75, 870.0), (1.4, 1120.0)] {
+            let mut scene = scene(0.0, 0.0);
+            let pixels = scene.iter_mut().enumerate();
+            pixels.filter(|(i, _)| window(i / LAYOUT.width, i % LAYOUT.width)).for_each(|(_, v)| *v = light);
+            let (one, all, used) = merged_with(&[(); 5].map(|_| scene.clone()), &[1.0, times, times, times, times]);
+            let other = |y: usize, x: usize| !window(y, x);
+            let (before, after) = (error(&one, &scene, other), error(&all, &scene, other));
+            assert!(after < 0.65 * before && used > 3.0, "{times}: {before} {after}, {used} frames");
+            let inside = (0..80 * 80).map(|i| all[(110 + i / 80) * LAYOUT.width + 210 + i % 80]).sum::<f32>() / 6400.0;
+            assert!((inside - light.min(WHITE)).abs() < 1.0, "{times}: {inside}");
+        }
+    }
+
+    #[test]
     fn a_moving_block_leaves_no_ghost() {
         let block = |i: usize, y: usize, x: usize| (150..230).contains(&y) && (100 + 45 * i..180 + 45 * i).contains(&x);
         let scenes: [_; 5] = from_fn(|i| {
@@ -923,7 +989,7 @@ mod tests {
     fn one_frame_stays_as_it_is() {
         let raw = pack(&scene(0.0, 0.0));
         let mut out = vec![0; raw.len()];
-        assert_eq!(merge(&[&raw], &LAYOUT, 1, &mut out), 1.0);
+        assert_eq!(merge(&[Frame { raw: &raw, times: 1.0, noise: LAYOUT.noise }], &LAYOUT, 1, &mut out), 1.0);
         assert!(raw == out);
     }
 }

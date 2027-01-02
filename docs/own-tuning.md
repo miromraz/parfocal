@@ -483,11 +483,26 @@ which come from Android.
 
 ### Merged photos
 
-Without the unpublished helper, `parfocal-pipeline/src/merge.rs` merges equal raw frames into one, after
+Without the unpublished helper, `parfocal-pipeline/src/merge.rs` merges similar raw frames into one, after
 [Hasinoff and others, 2016](https://hdrplusdata.org/hdrplus.pdf) and [Monod and others, 2021](https://doi.org/10.5201/ipol.2021.336).
 It needs `read` and `shot` of `[processor]`. Tiles find the motion, a smooth motion of the whole picture is fitted to
 them, and blocks of 8x8 pixels per colour are averaged by frequency. Where a frame differs by more than noise, it
 counts less. The merged frame is developed like a single one, with the gain divided by the frames that went in.
+
+While the viewfinder's exposure still settles, the frames differ in light. Up to twice or half the light of the first
+one is scaled to it, and its noise too. Where a brighter frame is white, it does not count. Measured on 2 January 2027
+with recorded bursts of three frames from all four cameras, two of them changed on the computer, not yet with a real
+viewfinder. Noise left of one frame, without the coarsest:
+
+| Light of the others | By another exposure time | By another gain |
+|-|-|-|
+| 2 times | 48 to 54 % | like the same |
+| 1.4 times | 52 to 58 % | like the same |
+| the same | 58 to 64 % | |
+| 1 / 1.4 | 65 to 71 % | like the same |
+| half | 73 to 83 % | like the same |
+
+White parts stay within 0.8 % of white of those from equal frames, and a moving block leaves no more than with them.
 
 The photo takes one frame if the noise of middle grey is under 2 %, three under 4 %, otherwise five.
 

@@ -6,9 +6,8 @@
 
 use std::array::from_fn;
 
-use crate::merge::{align, pack, pyramid, share, unpack, Flow, Layout};
+use crate::merge::{pack, pyramid, share, unpack, Flow, Frame, Layout, WHITE};
 
-const WHITE: f32 = 1023.0;
 /// From this part of white on, the darker frame counts, and from the second on nothing else.
 const FULL: [f32; 2] = [0.8, 0.95];
 /// Less light than this part of white cannot have filled a pixel, so something moved. From the second on, it can.
@@ -24,27 +23,11 @@ const EDGE: f32 = 0.4;
 /// So much brighter than its surroundings a detail can be without being cut off.
 const DETAIL: f32 = 1.15;
 
-pub struct Darker<'a> {
-    pub raw: &'a [u8],
-    /// How much less light it has.
-    pub times: f32,
-    /// Like that of the layout.
-    pub noise: (f32, f32),
-}
-
 /// Returns how many times the white of `raw` became its white.
-pub fn widen(raw: &mut [u8], darker: &Darker, layout: &Layout, threads: usize) -> f32 {
+pub fn widen(raw: &mut [u8], darker: &Frame, layout: &Layout, threads: usize) -> f32 {
     let white = WHITE - layout.black;
     let times = darker.times;
-    let flow = {
-        let light = |v: u16| ((f32::from(v) - layout.black) * times).min(white);
-        let first = pyramid(raw, layout, threads, |v| f32::from(v) - layout.black);
-        let other = pyramid(darker.raw, layout, threads, light);
-        let noise = |a: f32, b: f32| (a + b) / 2.0;
-        let noise =
-            (noise(layout.noise.0, darker.noise.0 * times * times), noise(layout.noise.1, darker.noise.1 * times));
-        align(&first, &other, noise, threads)
-    };
+    let flow = darker.align(&pyramid(raw, layout, threads, |v| f32::from(v) - layout.black), layout, threads);
     let source = Source { raw, darker, layout, flow, white };
     let (columns, rows) = (layout.width / 2 / CELL, layout.height / 2 / CELL);
     let mut cells = vec![0.0f32; columns * rows];
@@ -101,7 +84,7 @@ fn pressed(light: f32, range: f32) -> f32 {
 
 struct Source<'a> {
     raw: &'a [u8],
-    darker: &'a Darker<'a>,
+    darker: &'a Frame<'a>,
     layout: &'a Layout,
     flow: Flow,
     white: f32,
@@ -229,7 +212,7 @@ mod tests {
     fn a_window_shows_what_is_behind_it() {
         let moved = raw(|y, x| room(y + 4, x + 6) / 8.0);
         let mut wide = raw(room);
-        let darker = Darker { raw: &moved, times: 8.0, noise: LAYOUT.noise };
+        let darker = Frame { raw: &moved, times: 8.0, noise: LAYOUT.noise };
         let range = widen(&mut wide, &darker, &LAYOUT, 2);
         assert!((3.0..4.2).contains(&range), "{range}");
         let contrast = |raw: &[u8], y: usize, from: usize| {
@@ -252,7 +235,7 @@ mod tests {
         let post = |y: usize, x: usize| if (280..300).contains(&x) { 40.0 } else { room(y, x) };
         let mut wide = raw(room);
         let passing = raw(|y, x| post(y, x) / 8.0);
-        widen(&mut wide, &Darker { raw: &passing, times: 8.0, noise: LAYOUT.noise }, &LAYOUT, 2);
+        widen(&mut wide, &Frame { raw: &passing, times: 8.0, noise: LAYOUT.noise }, &LAYOUT, 2);
         let least = (260..320).map(|x| pixel(&wide, 210, x) as u32).min();
         assert!(least > Some(300), "{least:?}");
     }
@@ -263,7 +246,7 @@ mod tests {
         let mut wide = raw(dim);
         let before = wide.clone();
         let darker = raw(|y, x| dim(y, x) / 4.0);
-        assert_eq!(widen(&mut wide, &Darker { raw: &darker, times: 4.0, noise: LAYOUT.noise }, &LAYOUT, 2), 1.0);
+        assert_eq!(widen(&mut wide, &Frame { raw: &darker, times: 4.0, noise: LAYOUT.noise }, &LAYOUT, 2), 1.0);
         assert!(wide == before);
     }
 }

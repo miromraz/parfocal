@@ -2,10 +2,10 @@
 
 use crate::{
     choice::Plan,
-    hdr::{widen, Darker},
+    hdr::widen,
     helper::{Helper, Light},
     ipe::{existing, unpadded},
-    merge::{merge, Layout},
+    merge::{merge, Frame, Layout, WHITE},
     photo::{check, processors, raw_shot, rehearse, send, DEVELOPER, FINISHER, NV12, PYRAMID},
     stock::{
         bps::{bps, change_shading, shading_mesh},
@@ -49,6 +49,8 @@ const HDR_MEMORY: u64 = 580_000;
 const NIGHT_MEMORY: (u64, u64) = (450_000, 34_000);
 /// The same for our own merging.
 const OWN_MEMORY: u64 = 250_000;
+/// Frames with up to so many times more or less light merge, see docs/own-tuning.md.
+const SIMILAR: f64 = 2.0;
 /// The library for the night never ends with fewer than 5 frames.
 const NIGHT_FRAMES: std::ops::RangeInclusive<usize> = 6..=12;
 
@@ -99,6 +101,10 @@ struct Raw<'a> {
 }
 
 impl Raw<'_> {
+    fn light(&self) -> f64 {
+        self.exposure_ns * f64::from(self.gain)
+    }
+
     fn shaded(&self, mut controls: Controls) -> Controls {
         if let Some(gains) = self.shading {
             change_shading(&mut controls, gains);
@@ -251,7 +257,7 @@ impl Developer {
         only(photo)
     }
 
-    /// Merge the frames with the exposure of the first one into one raw frame, and develop that.
+    /// Merge the frames with about the light of the first one into one raw frame, and develop that.
     fn average(&self, raws: &[Raw]) -> Result<Made> {
         let (merged, _, count, used) = self.averaged(raws)?;
         Ok(Made { picture: self.develop_own(&raws[0], &merged, used)?, kind: Kind::Merged, frames: count })
@@ -260,14 +266,13 @@ impl Developer {
     /// The same, with the light of the next frame, which is darker, where the others are white.
     fn widened(&self, raws: &[Raw]) -> Result<Made> {
         let (mut merged, layout, count, used) = self.averaged(raws)?;
-        let Some(dark) = raws.get(count) else {
+        let Some(dark) = raws.last().filter(|dark| dark.light() * SIMILAR < raws[0].light()) else {
             return Err(Error::Unsupported("no darker frame".into()));
         };
-        let light = |raw: &Raw| raw.exposure_ns * f64::from(raw.gain);
-        let darker = Darker {
+        let darker = Frame {
             // SAFETY: the caller has finished frames.
             raw: &unsafe { dark.buffer.map()? },
-            times: (light(&raws[0]) / light(dark)) as f32,
+            times: (raws[0].light() / dark.light()) as f32,
             noise: self.raw_noise(dark.gain)?,
         };
         widen(&mut merged, &darker, &layout, threads());
@@ -296,10 +301,10 @@ impl Developer {
     fn averaged(&self, raws: &[Raw]) -> Result<(Vec<u8>, Layout, usize, f32)> {
         let unfit = |why: &str| Error::Unsupported(format!("frames do not merge: {why}"));
         let first = &raws[0];
-        let equal = |raw: &&Raw| (raw.exposure_ns, raw.gain) == (first.exposure_ns, first.gain);
-        let count = raws.iter().take_while(equal).count();
+        let times = |raw: &Raw| first.light() / raw.light();
+        let count = raws.iter().take_while(|raw| (1.0 / SIMILAR..=SIMILAR).contains(&times(raw))).count();
         if count < 2 {
-            return Err(unfit("only one has this exposure"));
+            return Err(unfit("only one has about this light"));
         }
         if self.raw.width % 4 != 0 || BayerOrder::ALL.iter().all(|order| order.packed() != self.raw.fourcc) {
             return Err(unfit("their format"));
@@ -307,7 +312,6 @@ impl Developer {
         if available() < OWN_MEMORY {
             return Err(unfit("too little free memory"));
         }
-        const WHITE: f32 = 1023.0;
         let layout = Layout {
             width: self.raw.width as usize,
             height: self.raw.height as usize,
@@ -319,7 +323,10 @@ impl Developer {
         // SAFETY: the caller has finished frames.
         let used = unsafe {
             let frames = raws[..count].iter().map(|raw| Ok(raw.buffer.map()?)).collect::<Result<Vec<_>>>()?;
-            let frames: Vec<&[u8]> = frames.iter().map(|frame| &frame[..]).collect();
+            let frames = frames.iter().zip(raws).map(|(frame, raw)| {
+                Ok(Frame { raw: frame, times: times(raw) as f32, noise: self.raw_noise(raw.gain)? })
+            });
+            let frames = frames.collect::<Result<Vec<_>>>()?;
             merge(&frames, &layout, threads(), &mut merged)
         };
         Ok((merged, layout, count, used))
