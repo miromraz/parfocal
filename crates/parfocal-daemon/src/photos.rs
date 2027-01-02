@@ -570,12 +570,15 @@ impl Photos {
         let noise = taken.tuning.and_then(|tuning| tuning.processor.as_ref());
         let correction = manual.exposure_compensation.clamp(-2.0, 2.0);
         let manual = manual.exposure_us.is_some() || manual.gain.is_some();
-        let own = self.choice.is_none();
+        let (own, wide) = (self.choice.is_none(), control.wide());
         let mut plan = |wish| {
             let Some(scene) = self.scene.as_ref().filter(|_| !manual) else { return Plan::single() };
             match (&mut self.choice, noise) {
                 (Some(choice), _) => choice.frame(scene, wish),
-                (None, Some(noise)) => Plan::against_noise(noise, scene.gain, wish),
+                (None, Some(noise)) => {
+                    let wish = if wish == Wish::Automatic && wide { Wish::HighDynamicRange } else { wish };
+                    Plan::against_noise(noise, scene.gain, wish)
+                }
                 (None, None) => Plan::single(),
             }
         };
@@ -679,7 +682,6 @@ impl Series {
 pub(crate) fn scene(used: &Processing, line_ns: f64, zoom: f32) -> Scene {
     let gain = used.exposure.gain * used.digital_gain;
     let lux = light_index(f64::from(used.exposure.lines) * line_ns, gain.into()) as f32;
-    // Nothing measures the range of the scene here, so only the user chooses more of it.
     Scene { lux, gain, contrast: 1.0, bright: None, zoom }
 }
 
@@ -801,7 +803,7 @@ fn copy(picture: &DmaBuf, format: PixelFormat) -> io::Result<OwnedFd> {
 mod tests {
     use super::*;
     use crate::service::tests::decision_for_tests;
-    use parfocal_3a::SensorRange;
+    use parfocal_3a::{Cells, FrameStats, SensorRange};
 
     #[test]
     fn three_photos_can_develop_but_only_one_can_collect() {
@@ -915,7 +917,46 @@ mod tests {
         }
     }
 
+    #[test]
+    fn only_automatic_photos_choose_more_range_and_a_recording_never_waits_for_one() {
+        let tuning = Tuning::parse(include_str!("../../../data/tuning/samsung,s5kgw1p.toml")).unwrap();
+        let mut control = control();
+        let used = control.processing(0);
+        let cells = [[1.0; 3], [0.0; 3]].repeat(50);
+        let stats = FrameStats {
+            sequence: 0,
+            luma_histogram: vec![1, 1],
+            mean_rgb: [0.5; 3],
+            sharpness: 0.0,
+            cells: Cells { columns: 10, rgb: cells },
+        };
+        let kind = |control: &mut ControlLoop, mode, recording| {
+            let mut photos = Photos { mode, scene: Some(scene(&used, 15_000.0, 1.0)), ..Default::default() };
+            let taken = Taken {
+                recording,
+                tuning: Some(&tuning),
+                line_ns: 15_000.0,
+                shown: Rect { left: 0, top: 0, width: 0, height: 0 },
+                shading: None,
+            };
+            let wanted = Wanted { reply: Box::new(drop), enlarge: false, faces: vec![] };
+            photos.begin(wanted, &taken, control, |_| unreachable!());
+            let series = photos.series.unwrap();
+            (series.plan.kind == Kind::Hdr, series.exposures.len())
+        };
+        assert_eq!(kind(&mut control, Wish::Automatic, false), (false, 0));
+        (0..9).for_each(|_| control.measured(&stats, &used));
+        assert_eq!(kind(&mut control, Wish::Automatic, false), (true, 1));
+        for (mode, recording) in [(Wish::Plain, false), (Wish::Automatic, true), (Wish::HighDynamicRange, true)] {
+            assert_eq!(kind(&mut control, mode, recording), (false, 0));
+        }
+    }
+
     fn used() -> Processing {
+        control().processing(0)
+    }
+
+    fn control() -> ControlLoop {
         let range = SensorRange {
             height: 1080,
             line_ns: 15_000.0,
@@ -929,6 +970,6 @@ mod tests {
             digital_gain: None,
             focus: None,
         };
-        ControlLoop::new(range, None, (33e6, 66e6), None).unwrap().processing(0)
+        ControlLoop::new(range, None, (33e6, 66e6), None).unwrap()
     }
 }

@@ -54,11 +54,13 @@ pub struct Reached {
     pub exposure: Exposure,
     pub white_balance: Option<[f32; 3]>,
     pub focus: Option<(i32, bool)>,
+    /// See [`ControlLoop::wide`].
+    pub wide: bool,
 }
 
 impl From<Exposure> for Reached {
     fn from(exposure: Exposure) -> Self {
-        Self { exposure, white_balance: None, focus: None }
+        Self { exposure, white_balance: None, focus: None, wide: false }
     }
 }
 
@@ -136,6 +138,7 @@ pub struct ControlLoop {
     most_lines: i32,
     guided: Option<FocusState>,
     lens: Option<(f64, i32)>,
+    wide: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -165,6 +168,10 @@ impl ControlLoop {
     const WRITE_NS: f64 = 1e6;
     const CHANGED_NS: f64 = 0.5e9;
     const HIGHEST_GAIN: f32 = 256.0;
+    /// Parts of the picture that make a scene wide. Three quarters of each keep it so. Measured on a Galaxy
+    /// A52: at least 1.3 % and 15 % with large white parts in dark surroundings, and at most 0.7 % white without.
+    const WHITE_CELLS: f32 = 0.01;
+    const DARK_CELLS: f32 = 0.1;
 
     /// Meter only ISP gain and white balance. One whole frame is the exposure unit.
     /// No settings from this loop go to the sensor.
@@ -277,6 +284,7 @@ impl ControlLoop {
             most_lines: limits.max_lines as i32,
             guided: None,
             lens: None,
+            wide: start.is_some_and(|s| s.wide),
         };
         let settings = new.settings();
         new.written.push_back(Written { after: i64::MIN / 2, at: f64::MIN, settings, decision: None, series: None });
@@ -333,6 +341,7 @@ impl ControlLoop {
             exposure: self.want,
             white_balance: self.white_balance.gains.filter(|_| self.whole),
             focus: self.guided.map_or_else(|| self.focus.as_ref().and_then(ContrastFocus::settled), found),
+            wide: self.wide,
         }
     }
 
@@ -629,6 +638,11 @@ impl ControlLoop {
         }
     }
 
+    /// Whether the scene has more range than one exposure: white parts and dark ones.
+    pub fn wide(&self) -> bool {
+        self.wide
+    }
+
     pub fn manual(&self) -> &Manual {
         &self.manual
     }
@@ -844,6 +858,12 @@ impl ControlLoop {
         if self.measured % self.every != 0 {
             return;
         }
+        let part = |is: fn(&[f32; 3]) -> bool| {
+            stats.cells.rgb.iter().filter(|cell| is(cell)).count() as f32 / stats.cells.rgb.len().max(1) as f32
+        };
+        let (white, dark) = (part(|c| c.iter().any(|v| *v > 0.9)), part(|c| c.iter().sum::<f32>() < 0.06));
+        let enough = if self.wide { 0.75 } else { 1.0 };
+        self.wide = white >= enough * Self::WHITE_CELLS && dark >= enough * Self::DARK_CELLS;
         if self.outside().is_none() {
             self.expose(stats, used);
         }
@@ -888,6 +908,7 @@ impl ControlLoop {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Cells;
 
     const RANGE: SensorRange = SensorRange {
         height: 1136,
@@ -955,6 +976,42 @@ mod tests {
             output
         });
         shown.collect()
+    }
+
+    #[test]
+    fn white_and_dark_parts_together_are_a_wide_range() {
+        let mut control = ControlLoop::new(RANGE, Some(&tuning(2, 2)), FRAME_NS, None).unwrap();
+        let used = control.processing(0);
+        let black = FrameStats {
+            sequence: 0,
+            luma_histogram: vec![],
+            mean_rgb: [0.16; 3],
+            sharpness: 0.0,
+            cells: Cells::default(),
+        };
+        let mut wide = |white: usize, dark: usize| {
+            let cell = |i| {
+                if i < white {
+                    [0.95; 3]
+                } else if i < white + dark {
+                    [0.01; 3]
+                } else {
+                    [0.16; 3]
+                }
+            };
+            let cells = Cells { columns: 40, rgb: (0..1000).map(cell).collect() };
+            for _ in 0..control.every {
+                let stats = FrameStats { luma_histogram: vec![0, 1, 0], cells: cells.clone(), ..black.clone() };
+                control.measured(&stats, &used);
+            }
+            control.wide()
+        };
+        assert!(!wide(300, 0) && !wide(0, 300) && !wide(8, 300) && !wide(300, 90));
+        assert!(wide(12, 120) && wide(8, 120) && wide(12, 80), "flips near the limits");
+        assert!(!wide(6, 120) && !wide(8, 120) && !wide(12, 80));
+        assert!(wide(12, 120));
+        let again = ControlLoop::new(RANGE, Some(&tuning(2, 2)), FRAME_NS, Some(control.reached())).unwrap();
+        assert!(again.wide(), "a restart forgets it");
     }
 
     #[test]

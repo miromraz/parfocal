@@ -357,6 +357,20 @@ pressed into a raw frame again by the brightness of the surroundings, after
 [He and others, 2010](https://doi.org/10.1007/978-3-642-15549-9_1). Brightness up to a quarter of white stays as it is.
 The rest of the way is that of every photo.
 
+`auto` makes such a photo when the viewfinder has enough white and enough dark parts: of its 64x48 cells, 1 % have a
+colour above 0.9 of white and 10 % less light than 0.02. Once chosen, three quarters of both are enough, so that it does
+not flip. `plain` never makes one, and neither does a photo beside a recording. Counted on 2 January 2027, the recorded
+frames at the brightness of our viewfinder:
+
+| Scene | White cells | Dark cells | HDR |
+|-|-|-|-|
+| Four recorded scenes with large white parts, 5000 K | 1.8 to 2.2 % | 20 to 29 % | all |
+| 17 other recorded scenes, by lamp light, by day, at night and with flash | 0 to 0.6 % | 0 to 3 % | none |
+| Live in a dark room with a small light, with the LED and without it, four cameras | 0 to 0.7 % | 0 to 22 % | 0 of 975 frames |
+| The same with the ultra-wide camera, 1.5 and 1.7 stops brighter | 1.4 to 2.3 % | 12 to 14 % | all, once the brightness was reached |
+
+Not tried live yet: a window by day and the sun.
+
 Measured on 2 January 2027 on raw frames of a dark room with a lamp, against the mean of three darker frames:
 
 | | Main | Ultra-wide |
