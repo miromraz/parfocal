@@ -373,7 +373,7 @@ front photo had two more, which were not recorded:
 Noise is the standard deviation of brightness in flat parts of the finished photo, in steps of 255, from dark to
 bright. Android keeps more coarse detail, by 7 to 58 %, and less colour noise on the main and front cameras. In the raw
 frames, five at gain 116 leave 40 to 49 % of the noise (ideal: 45 %). A piece moved by 4 to 134 pixels per frame
-leaves up to 4 % of a difference that is itself hidden in noise, and under 2 % of a visible one.
+leaves up to 4 % of a difference that is itself hidden in noise, and up to 2 % of a visible one.
 
 ## Hardware limits
 
