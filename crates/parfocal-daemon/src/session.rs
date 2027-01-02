@@ -86,6 +86,7 @@ impl Session {
         eprintln!("{name}: {} decides the exposure", path.display());
         control.share(exposure.halves);
         let decision = control.follow(exposure.first);
+        control.settle_again();
         let mut focus = None;
         if let (Some(service), Some((min, max, _))) = (&service.focus, control.lens_range()) {
             let path = service.video.as_ref().filter(|_| video).unwrap_or(&service.socket);

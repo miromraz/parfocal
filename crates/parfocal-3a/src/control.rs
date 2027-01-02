@@ -650,6 +650,11 @@ impl ControlLoop {
         self.settled
     }
 
+    /// A control service starts with an exposure of its own.
+    pub fn settle_again(&mut self) {
+        (self.settled, self.steady) = (false, 0);
+    }
+
     /// Whether the scene has more range than one exposure: white parts and dark ones.
     pub fn wide(&self) -> bool {
         self.wide
@@ -1522,6 +1527,21 @@ mod tests {
         control.frame_done(1, 0.0);
         control.measured(&FrameStats { luma_histogram: vec![0; 256], ..stats(1, 0) }, &control.processing(1));
         assert_eq!(control.want, dark);
+    }
+
+    #[test]
+    fn an_exposure_settles_once_for_each_start() {
+        let mut control = ControlLoop::new(RANGE, Some(&tuning(2, 2)), FRAME_NS, None).unwrap();
+        for settled in [false, true] {
+            assert!(!control.settled());
+            for n in 0..7 {
+                control.follow(Decision { settled, ..decision(n, 1000) });
+            }
+        }
+        control.follow(Decision { settled: false, ..decision(7, 1000) });
+        assert!(control.settled() && control.reached().settled);
+        control.settle_again();
+        assert!(!control.settled());
     }
 
     #[test]
