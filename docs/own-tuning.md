@@ -336,12 +336,18 @@ structures of about 8 and 5 pixels. The colour error is the difference from Andr
 |Main by day, 1|.67 / .69 → .87 / .92|6 → 12 (13) %|1.5 / 1.7 → 1.4 / 1.6 (2.7 / 2.5)|.85 → .73|
 |Ultra-wide, 4, 3|.63 / .64 → .84 / .88|7 → 13 (13) %|2.9 / 2.5 → 2.0 / 1.7 (4.4 / 4.3)|.78 → .57|
 |Ultra-wide by day, 1|.67 / .79 → .82 / 1.00|8 → 12 (13) %|2.5 / 2.2 → 2.2 / 2.1 (3.2 / 2.4)|.85 → .69|
-|Macro, 2, 3|.61 / .59 → .72 / .78|—|1.0 / 1.0 → 0.9 / 0.8 (2.7 / 2.5)|.86 → .66|
+|Macro, 2, 3|.61 / .59 → .69 / .82|—|1.0 / 1.0 → 1.5 / 1.4 (2.7 / 2.5)|.86 → .66|
 |Front, 12, 3 (Android 5)|.71 / .73 → .83 / .82|10 → 11 (11) %|2.1 / 2.0 → 1.4 / 1.3 (2.8 / 2.3)|.90 → .76|
 |Front, 39, 1|.81 / 1.22 → .90 / 1.25|19 → 20 (11) %|3.6 / 3.2 → 2.5 / 2.3 (3.4 / 2.9)|.95 → .82|
 
 * Changed one at a time on the same frames, the sharpening was too narrow, and the colours were mixed with the smaller
   sizes too often. The tones and the noise filter were not the cause.
+* The Macro recording has hardly any structures of 8 pixels and less: what two raw frames have in common there is a
+  quarter of the noise of each. So these shares mostly compare noise, which Android keeps beside edges. Counting only
+  what goes together with the mean of the raw frames, structures of 8 to 14 pixels had .81 to .86 of Android's contrast.
+  The noise filter took most of that, so `luma` is 0.8 for this camera, which gives .90 to .93. At a gain of 17 that
+  leaves 4.8 levels of noise, Android 6.2. Sharpening with a mean of 3 pixels instead of 2 would give another .07, but on
+  the other cameras the overshoot then exceeds Android's.
 * `chroma` of photos is 6 instead of 3. With the same mixing that takes away 10 to 30 % of the colour noise, and
   coloured edges get at most 4 % wider.
 * Coloured edges are still 12 to 14 colour pixels wide, Android's 7 to 9. Less mixing in the largest size makes them
