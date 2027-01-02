@@ -2416,7 +2416,6 @@ pub(crate) mod tests {
     fn running() -> Running<FakeCapture, FakeIsp> {
         let range = range();
         let frame_ns = (1e9 / 30.0, SLOW_FRAME_NS);
-        let exposure = Exposure { lines: 1000, gain: 1.0 };
         Running {
             mode: output_modes(&[(1920, 1080)])[0],
             parts: Some(Parts {
@@ -2424,7 +2423,7 @@ pub(crate) mod tests {
                 capture: FakeCapture::default(),
                 session: None,
                 started: Started {
-                    control: ControlLoop::new(range, None, frame_ns, Some(exposure.into())).unwrap(),
+                    control: ControlLoop::new(range, None, frame_ns, None).unwrap(),
                     line_ns: range.line_ns,
                     processed: false,
                     direct: false,
@@ -2584,22 +2583,22 @@ pub(crate) mod tests {
         assert!([2, 5, 8].iter().all(|frame| given.contains(frame)), "{given:?}");
     }
 
+    fn settle(r: &mut Running<FakeCapture, FakeIsp>) {
+        let control = &mut parts(r).started.control;
+        let start = Reached { settled: true, ..control.reached() };
+        *control = ControlLoop::new(range(), None, (1e9 / 30.0, SLOW_FRAME_NS), Some(start)).unwrap();
+    }
+
     #[test]
     fn a_photo_leaves_buffers_for_the_stream() {
         let mut r = running();
         let (tx, rx) = mpsc::channel();
         parts(&mut r).capture.raws =
             (0..3).map(|_| DmaBuf::from_fd(fs::File::open("/proc/self/exe").unwrap().into()).unwrap()).collect();
-        let reached = parts(&mut r).started.control.reached();
-        let settled = |r: &mut Running<_, _>, settled| {
-            let start = Some(Reached { settled, ..reached });
-            parts(r).started.control = ControlLoop::new(range(), None, (1e9 / 30.0, SLOW_FRAME_NS), start).unwrap();
-        };
-        settled(&mut r, false);
         r.photos.ask(Box::new(move |photo| tx.send(photo.unwrap_err().kind()).unwrap()), false, vec![]);
         r.advance(None, &mut vec![]).unwrap();
         assert!(rx.try_recv().is_err() && r.photos.collecting(), "waits for the first exposure");
-        settled(&mut r, true);
+        settle(&mut r);
         parts(&mut r).capture.raws_ready.extend(0..3);
         r.advance(None, &mut vec![]).unwrap();
         assert_eq!(rx.try_recv(), Ok(io::ErrorKind::ResourceBusy));
@@ -2610,6 +2609,7 @@ pub(crate) mod tests {
     #[test]
     fn a_photo_without_raw_frames_fails() {
         let mut r = running();
+        settle(&mut r);
         let (tx, rx) = mpsc::channel();
         parts(&mut r).capture.raws =
             (0..RAWS).map(|_| DmaBuf::from_fd(fs::File::open("/proc/self/exe").unwrap().into()).unwrap()).collect();
