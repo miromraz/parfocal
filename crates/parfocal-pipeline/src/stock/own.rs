@@ -110,7 +110,9 @@ const PHOTO: Shares =
     Shares { luma: 0.67, chroma: 0.53, smaller: 0.25, smaller_chroma: [112.0, 64.0, 0.0], width: 2.0, left: 0.15 };
 
 /// The same without joining pixels of one colour. What the sensor does to get a normal mosaic makes the noise coarser.
-const ALL_PIXELS: Shares = Shares { luma: 0.6, smaller: 0.35, ..PHOTO };
+/// Sharpening as broad as in [`PHOTO`] brought no more contrast here, and less in common with the scene.
+const ALL_PIXELS: Shares =
+    Shares { luma: 0.6, chroma: 0.53, smaller: 0.35, smaller_chroma: [112.0; 3], width: 1.0, left: 0.087 };
 
 /// The noise of this gain and its doubles is calculated, the rest lies between.
 const GAINS: [f64; 8] = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0];
